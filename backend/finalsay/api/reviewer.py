@@ -13,13 +13,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
 from finalsay.db import get_db
@@ -50,10 +51,18 @@ router = APIRouter(prefix="/api/reviewer", tags=["reviewer"])
 
 
 def _benchmark_pair_output(
-    db: Session, pair: BenchmarkPair, *, your_label: str | None
+    db: Session,
+    pair: BenchmarkPair,
+    *,
+    your_label: str | None,
+    notice_map: dict[int, Notice] | None = None,
 ) -> BenchmarkPairOut:
-    left = db.get(Notice, pair.submission_id)
-    right = db.get(Notice, pair.official_id)
+    if notice_map is not None:
+        left = notice_map.get(pair.submission_id)
+        right = notice_map.get(pair.official_id)
+    else:
+        left = db.get(Notice, pair.submission_id)
+        right = db.get(Notice, pair.official_id)
     is_source_revision = bool(
         left is not None and right is not None
         and left.kind == "official" and right.kind == "official"
@@ -82,14 +91,39 @@ def queue(db: Session = Depends(get_db)) -> list[ReviewQueueItem]:
     cases = db.scalars(
         select(ReviewCase).where(ReviewCase.status == "open").order_by(ReviewCase.id)
     ).all()
+    if not cases:
+        return []
+
+    edge_ids = {case.edge_id for case in cases}
+    edges = {
+        edge.id: edge
+        for edge in db.scalars(
+            select(RelationEdge).where(RelationEdge.id.in_(edge_ids))
+        ).all()
+    }
+    notice_ids = {edge.src_notice_id for edge in edges.values()} | {
+        edge.dst_notice_id for edge in edges.values()
+    }
+    notices = (
+        {
+            notice.id: notice
+            for notice in db.scalars(
+                select(Notice).where(Notice.id.in_(notice_ids))
+            ).all()
+        }
+        if notice_ids
+        else {}
+    )
 
     items: list[ReviewQueueItem] = []
     for case in cases:
-        edge = db.get(RelationEdge, case.edge_id)
+        edge = edges.get(case.edge_id)
         if edge is None:
             continue
-        submission = db.get(Notice, edge.src_notice_id)
-        candidate = db.get(Notice, edge.dst_notice_id)
+        submission = notices.get(edge.src_notice_id)
+        if submission is None:
+            continue
+        candidate = notices.get(edge.dst_notice_id)
         # For a no-candidate edge, src == dst; show no candidate in that case.
         candidate_summary = (
             NoticeSummary.model_validate(candidate)
@@ -133,6 +167,11 @@ def resolve(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"review case {case_id} not found",
         )
+    if case.status != "open":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"review case {case_id} is already {case.status}",
+        )
     edge = db.get(RelationEdge, case.edge_id)
     if edge is None:
         raise HTTPException(
@@ -144,6 +183,10 @@ def resolve(
     edge_status = "confirmed" if payload.label == edge.label else "corrected"
     edge.label = payload.label
     edge.status = edge_status
+    if edge_status == "corrected":
+        base_rationale = (edge.rationale or "").strip()
+        prefix = f"Reviewer resolved as '{payload.label}'."
+        edge.rationale = f"{prefix} {base_rationale}".strip() if base_rationale else prefix
 
     case.status = "closed"
     case.resolved_by = current_user.id
@@ -170,15 +213,35 @@ def benchmark_pairs(
 ) -> list[BenchmarkPairOut]:
     """Return the corpus and only the signed-in reviewer's own saved labels."""
     pairs, fingerprint = _benchmark_corpus(db)
-    own_annotations = db.scalars(
-        select(BenchmarkAnnotation).where(
-            BenchmarkAnnotation.user_id == current_user.id,
-            BenchmarkAnnotation.pair_id.in_([pair.id for pair in pairs] or [-1]),
-        )
-    ).all()
+    pair_ids = [pair.id for pair in pairs]
+    own_annotations = (
+        db.scalars(
+            select(BenchmarkAnnotation).where(
+                BenchmarkAnnotation.user_id == current_user.id,
+                BenchmarkAnnotation.pair_id.in_(pair_ids),
+            )
+        ).all()
+        if pair_ids
+        else []
+    )
     own_labels = {annotation.pair_id: annotation.label for annotation in own_annotations}
+    notice_ids = {pair.submission_id for pair in pairs} | {pair.official_id for pair in pairs}
+    notice_map = (
+        {
+            notice.id: notice
+            for notice in db.scalars(
+                select(Notice)
+                .options(joinedload(Notice.institution))
+                .where(Notice.id.in_(notice_ids))
+            ).all()
+        }
+        if notice_ids
+        else {}
+    )
     return [
-        _benchmark_pair_output(db, pair, your_label=own_labels.get(pair.id))
+        _benchmark_pair_output(
+            db, pair, your_label=own_labels.get(pair.id), notice_map=notice_map
+        )
         for pair in pairs
     ]
 
@@ -318,16 +381,24 @@ def benchmark_complete(
         select(BenchmarkCompletion).where(BenchmarkCompletion.user_id == current_user.id)
     )
     if prior_completion is not None:
-        db.delete(prior_completion)
-
-    db.add(
-        BenchmarkCompletion(
-            user_id=current_user.id,
-            pair_count=len(pairs),
-            pair_fingerprint=fingerprint,
+        prior_completion.pair_count = len(pairs)
+        prior_completion.pair_fingerprint = fingerprint
+        prior_completion.completed_at = datetime.now(timezone.utc)
+    else:
+        db.add(
+            BenchmarkCompletion(
+                user_id=current_user.id,
+                pair_count=len(pairs),
+                pair_fingerprint=fingerprint,
+            )
         )
-    )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = _current_completion(db, current_user.id, len(pairs), fingerprint)
+        if existing is None:
+            raise
     return BenchmarkCompletionOut(
         completed=True, pair_count=len(pairs), annotated_count=len(pairs)
     )

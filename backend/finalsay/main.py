@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from threading import Event, Thread
+import sys
+from threading import Event
 import time
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+
+from finalsay import __version__
 
 from finalsay.api import auth as auth_api
 from finalsay.api import alerts as alerts_api
@@ -40,19 +44,29 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from finalsay.db import SessionLocal
+        from finalsay.models import ApplicationSetting
+        from finalsay.services.scrape_runtime import ensure_scheduler_started
+
         interval = settings.scrape_interval_seconds
+        if "pytest" not in sys.modules:
+            with SessionLocal() as db:
+                setting = db.get(ApplicationSetting, "scrape_interval_seconds")
+                if setting is not None:
+                    try:
+                        saved = int(setting.value)
+                        if saved > 0:
+                            interval = saved
+                    except ValueError:
+                        logger.warning(
+                            "Ignoring invalid scrape_interval_seconds setting %r",
+                            setting.value,
+                        )
         stop_event = Event()
-        worker: Thread | None = None
-        if interval > 0:
-            worker = Thread(
-                target=scheduled_scrape_loop,
-                args=(stop_event, interval, logger),
-                name="finalsay-notice-scraper",
-                daemon=True,
-            )
-            worker.start()
-            logger.info("Scheduled notice polling enabled (every %d seconds)", interval)
-        else:
+        app.state.scrape_stop_event = stop_event
+        app.state.scrape_logger = logger
+        worker = ensure_scheduler_started(stop_event, interval, logger) if interval > 0 else None
+        if worker is None:
             logger.info("Scheduled notice polling disabled")
         try:
             yield
@@ -61,19 +75,20 @@ def create_app() -> FastAPI:
             if worker is not None:
                 worker.join(timeout=2)
 
-    from finalsay.services.scrape_runtime import scheduled_scrape_loop
-
-    app = FastAPI(title="FinalSay", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="FinalSay", version=__version__, lifespan=lifespan)
 
     # CORS for split deployment (e.g. GitHub Pages frontend talking to an EC2
     # backend). Auth rides in the Authorization header, not cookies, so
     # credentialed requests are never needed — which is what lets a deployment
     # keep the wildcard default without the browser rejecting the response.
-    origins = [o.strip() for o in get_settings().cors_origins.split(",") if o.strip()]
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    allow_origin_regex = (
+        r"^https://.*\.azurestaticapps\.net$" if settings.environment != "production" else None
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_origin_regex=r"^https://.*\.azurestaticapps\.net$",
+        allow_origin_regex=allow_origin_regex,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -97,37 +112,59 @@ def create_app() -> FastAPI:
                 )
                 db.commit()
                 logger.info("Provisioned initial administrator %s", settings.initial_admin_email)
-            except ValueError:
+            except ValueError as exc:
+                db.rollback()
+                logger.warning("Skipping initial admin provisioning: %s", exc)
+            except IntegrityError:
                 db.rollback()
 
-        # Provision fallback demo accounts so logins are always available out of the box
-        admin_email = "admin@finalsay.local"
-        existing_admin = db.scalar(select(User).where(User.email == admin_email))
-        if existing_admin is None:
-            demo_admin = User(
-                email=admin_email,
-                hashed_password=hash_password("AdminPass12345678!"),
-                role="admin",
-                display_name="Administrator",
+        # Provision fallback demo accounts in non-production environments only.
+        if settings.environment != "production":
+            admin_email = "admin@finalsay.local"
+            existing_admin = db.scalar(
+                select(User).where(func.lower(User.email) == admin_email)
             )
-            db.add(demo_admin)
-            db.commit()
-            logger.info("Provisioned demo admin %s", admin_email)
+            if existing_admin is None:
+                try:
+                    demo_admin = User(
+                        email=admin_email,
+                        hashed_password=hash_password("AdminPass12345678!"),
+                        role="admin",
+                        display_name="Administrator",
+                    )
+                    db.add(demo_admin)
+                    db.commit()
+                    logger.info("Provisioned demo admin %s", admin_email)
+                except IntegrityError:
+                    db.rollback()
 
-        student_email = "student@finalsay.local"
-        existing_student = db.scalar(select(User).where(User.email == student_email))
-        if existing_student is None:
-            first_inst = db.scalar(select(Institution).where(Institution.active.is_(True)).order_by(Institution.id))
-            demo_student = User(
-                email=student_email,
-                hashed_password=hash_password("Student123!"),
-                role="student",
-                display_name="Sample Student",
-                institution_id=first_inst.id if first_inst else None,
+            student_email = "student@finalsay.local"
+            existing_student = db.scalar(
+                select(User).where(func.lower(User.email) == student_email)
             )
-            db.add(demo_student)
-            db.commit()
-            logger.info("Provisioned demo student %s (institution: %s)", student_email, first_inst.name if first_inst else None)
+            if existing_student is None:
+                try:
+                    first_inst = db.scalar(
+                        select(Institution)
+                        .where(Institution.active.is_(True))
+                        .order_by(Institution.id)
+                    )
+                    demo_student = User(
+                        email=student_email,
+                        hashed_password=hash_password("Student123!"),
+                        role="student",
+                        display_name="Sample Student",
+                        institution_id=first_inst.id if first_inst else None,
+                    )
+                    db.add(demo_student)
+                    db.commit()
+                    logger.info(
+                        "Provisioned demo student %s (institution: %s)",
+                        student_email,
+                        first_inst.name if first_inst else None,
+                    )
+                except IntegrityError:
+                    db.rollback()
 
     @app.middleware("http")
     async def request_logging_middleware(request: Request, call_next):
@@ -146,9 +183,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         logger.exception("Unhandled error processing %s %s: %s", request.method, request.url.path, exc)
+        detail = (
+            "Internal server error"
+            if settings.environment == "production"
+            else f"Server processing error: {str(exc)}"
+        )
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Server processing error: {str(exc)}"},
+            content={"detail": detail},
         )
 
     @app.get("/api/health", response_model=HealthResponse, tags=["health"])
@@ -156,9 +198,13 @@ def create_app() -> FastAPI:
         return HealthResponse(status="ok")
 
     @app.get("/api/health/ready", response_model=HealthResponse, tags=["health"])
-    def health_ready(db: Session = Depends(get_db)) -> HealthResponse:
+    def health_ready(db: Session = Depends(get_db)) -> HealthResponse | JSONResponse:
         """Readiness probe: fails while the database is unreachable."""
-        db.execute(text("SELECT 1"))
+        try:
+            db.execute(text("SELECT 1"))
+        except SQLAlchemyError as exc:
+            logger.warning("Readiness check failed: %s", exc)
+            return JSONResponse(status_code=503, content={"status": "unavailable"})
         return HealthResponse(status="ok")
 
     app.include_router(auth_api.router)

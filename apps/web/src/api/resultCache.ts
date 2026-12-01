@@ -9,6 +9,8 @@ const KEY = 'finalsay_results'
 
 type Cache = Record<string, ComparisonResponse>
 
+const MAX_CACHED_RESULTS = 20
+
 function read(): Cache {
   try {
     return JSON.parse(sessionStorage.getItem(KEY) || '{}') as Cache
@@ -18,11 +20,31 @@ function read(): Cache {
 }
 
 export function saveResult(result: ComparisonResponse): void {
-  const cache = read()
-  cache[String(result.submission_id)] = result
-  sessionStorage.setItem(KEY, JSON.stringify(cache))
+  try {
+    const cache = read()
+    const key = String(result.submission_id)
+    delete cache[key]
+    cache[key] = result
+    const keys = Object.keys(cache)
+    if (keys.length > MAX_CACHED_RESULTS) {
+      for (const oldest of keys.slice(0, keys.length - MAX_CACHED_RESULTS)) {
+        delete cache[oldest]
+      }
+    }
+    sessionStorage.setItem(KEY, JSON.stringify(cache))
+  } catch {
+    // Ignore storage quota or private browsing restrictions.
+  }
 }
 
 export function loadResult(submissionId: number): ComparisonResponse | null {
   return read()[String(submissionId)] ?? null
+}
+
+export function clearResultCache(): void {
+  try {
+    sessionStorage.removeItem(KEY)
+  } catch {
+    // Ignore storage restrictions.
+  }
 }

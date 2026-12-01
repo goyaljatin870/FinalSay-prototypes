@@ -32,15 +32,19 @@ from finalsay.seed.seed import load_gold_submissions
 
 
 def _fixtures() -> tuple[list[dict], dict[str, dict]]:
+    gold = load_gold_submissions()
     root = Path(__file__).resolve().parents[1] / "seed" / "fixtures"
     officials: dict[str, dict] = {}
     for institution in dataset.INSTITUTIONS:
         path = root / f"{institution['slug']}_official.json"
         if path.exists():
             officials.update(
-                {record["external_id"]: record for record in json.loads(path.read_text())}
+                {
+                    record["external_id"]: record
+                    for record in json.loads(path.read_text(encoding="utf-8"))
+                }
             )
-    return load_gold_submissions(), officials
+    return gold, officials
 
 
 def _as_notice(record: dict) -> SimpleNamespace:
@@ -242,7 +246,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.report:
         path = Path(args.report)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# Semantic model validation and holdout results\n\n```json\n" + json.dumps(printable, indent=2) + "\n```\n")
+        path.write_text(
+            "# Semantic model validation and holdout results\n\n```json\n"
+            + json.dumps(printable, indent=2)
+            + "\n```\n",
+            encoding="utf-8",
+        )
         print(f"Wrote {path}")
     return 0
 

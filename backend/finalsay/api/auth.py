@@ -95,8 +95,12 @@ def login(
     """OAuth2 password-flow login. ``username`` is the email address."""
     try:
         email = normalize_email_address(form_data.username)
-    except ValueError:
-        email = form_data.username.strip().lower()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
     user = authenticate_user(db, email, form_data.password)
     if user is None:
         raise HTTPException(

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { AxiosError } from 'axios'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
 import type { BenchmarkCandidateOut, FetchResponse, InstitutionOut, IssuerMembershipOut, ScrapeRunOut, ScrapeSchedule } from '../../api/types'
@@ -40,9 +41,25 @@ export default function SourcesPage() {
   const [schedule, setSchedule] = useState<ScrapeSchedule | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [pollingActive, setPollingActive] = useState(false)
+  const wasPollingRef = useRef(false)
+  const inFlightLoadRef = useRef(false)
+  const mountedRef = useRef(true)
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const load = useCallback(async (silent = false) => {
+    if (silent && inFlightLoadRef.current) return
+    inFlightLoadRef.current = true
+    if (!silent) {
+      setError('')
+      setLoading(true)
+    }
     try {
       const [sourcesRes, runsRes, grantsRes, benchmarkRes, scheduleRes] = await Promise.all([
         api.get<InstitutionOut[]>('/ingest/sources'),
@@ -51,32 +68,71 @@ export default function SourcesPage() {
         api.get<BenchmarkCandidateOut[]>('/admin/benchmark/candidates'),
         api.get<ScrapeSchedule>('/ingest/schedule'),
       ])
+      if (!mountedRef.current) return
       setSources(sourcesRes.data)
       setRuns(runsRes.data)
       setIssuerGrants(grantsRes.data)
       setBenchmarkCandidates(benchmarkRes.data)
-      setPollInterval(scheduleRes.data.interval_seconds)
+      const allowedIntervals = [1800, 3600, 7200, 21600]
+      setPollInterval(
+        allowedIntervals.includes(scheduleRes.data.interval_seconds)
+          ? scheduleRes.data.interval_seconds
+          : 3600,
+      )
       setSchedule(scheduleRes.data)
+      const isRunning = scheduleRes.data.status === 'running'
+      if (isRunning) {
+        wasPollingRef.current = true
+        setPollingActive(true)
+      } else if (wasPollingRef.current) {
+        wasPollingRef.current = false
+        setPollingActive(false)
+        setMessage(
+          scheduleRes.data.last_error
+            ? 'Source poll finished with warnings. See Latest poll warnings and errors below.'
+            : 'Source poll complete. All configured sources updated cleanly.',
+        )
+      }
     } catch (err) {
-      setError(errorMessage(err))
+      if (mountedRef.current) {
+        setError(errorMessage(err))
+        setPollingActive(false)
+      }
     } finally {
-      setLoading(false)
+      inFlightLoadRef.current = false
+      if (!silent && mountedRef.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => { void load() }, [load])
 
+  useEffect(() => {
+    if (!pollingActive && schedule?.status !== 'running') return
+    const timer = window.setInterval(() => {
+      void load(true)
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [load, pollingActive, schedule?.status])
+
   const addSource = async (ev: React.FormEvent) => {
     ev.preventDefault()
+    if (busy) return
+    const trimmedName = name.trim()
+    const trimmedSlug = slug.trim()
+    const trimmedUrl = sourceUrl.trim()
+    if (!trimmedName || !trimmedSlug || !trimmedUrl) {
+      setError('Name, slug, and listing URL are required.')
+      return
+    }
     setError('')
     setMessage('')
     setBusy(true)
     const finalScrapeType = scrapeType === 'custom' ? (customScrapeType.trim() || 'generic_html') : scrapeType
     try {
       await api.post('/ingest/sources', {
-        name,
-        slug,
-        source_url: sourceUrl || null,
+        name: trimmedName,
+        slug: trimmedSlug,
+        source_url: trimmedUrl,
         scrape_type: finalScrapeType,
         scrape_enabled: true,
         active: true,
@@ -106,13 +162,14 @@ export default function SourcesPage() {
   }
 
   const saveSource = async (source: InstitutionOut) => {
+    if (busy) return
     setError('')
     setMessage('')
     setBusy(true)
     const finalEditType = editType === 'custom' ? (editCustomScrapeType.trim() || 'generic_html') : editType
     try {
       await api.put(`/ingest/sources/${source.id}`, {
-        source_url: editUrl || null,
+        source_url: editUrl.trim() || null,
         scrape_type: finalEditType,
         scrape_enabled: editEnabled,
         active: editActive,
@@ -128,7 +185,7 @@ export default function SourcesPage() {
   }
 
   const removeSource = async (source: InstitutionOut) => {
-    if (!window.confirm(`Delete or deactivate source "${source.name}" (${source.slug})?`)) return
+    if (busy || !window.confirm(`Delete or deactivate source "${source.name}" (${source.slug})?`)) return
     setError('')
     setMessage('')
     setBusy(true)
@@ -145,21 +202,39 @@ export default function SourcesPage() {
   }
 
   const triggerFetch = async () => {
+    if (busy) return
     setError('')
     setMessage('')
     setFetchResult(null)
     setBusy(true)
     try {
-      const res = await api.post<FetchResponse>('/ingest/fetch')
-      setFetchResult(res.data)
-      setMessage(
-        `Poll complete: ${res.data.created} new, ${res.data.modified} revised, ` +
-        `${res.data.skipped} unchanged, ${res.data.removed} removed from live listings, ` +
-        `${res.data.errors} source errors.`,
-      )
-      await load()
+      await api.post('/ingest/fetch/start')
+      wasPollingRef.current = true
+      setPollingActive(true)
+      setMessage('Polling configured sources in the background… Status updates automatically.')
+      await load(true)
     } catch (err) {
-      setError(errorMessage(err))
+      if (err instanceof AxiosError && err.response?.status === 409) {
+        wasPollingRef.current = true
+        setPollingActive(true)
+        setMessage('A source poll is already running in the background. Tracking live progress…')
+        await load(true)
+      } else if (err instanceof AxiosError && (err.response?.status === 404 || err.response?.status === 405)) {
+        try {
+          const res = await api.post<FetchResponse>('/ingest/fetch')
+          setFetchResult(res.data)
+          setMessage(
+            `Poll complete: ${res.data.created} new, ${res.data.modified} revised, ` +
+            `${res.data.skipped} unchanged, ${res.data.removed} removed from live listings, ` +
+            `${res.data.errors} source errors.`,
+          )
+          await load(true)
+        } catch (fallbackErr) {
+          setError(errorMessage(fallbackErr))
+        }
+      } else {
+        setError(errorMessage(err))
+      }
     } finally {
       setBusy(false)
     }
@@ -187,12 +262,15 @@ export default function SourcesPage() {
 
   const grantIssuer = async (ev: React.FormEvent) => {
     ev.preventDefault()
+    if (busy) return
+    const trimmedEmail = issuerEmail.trim()
+    if (!trimmedEmail || !grantInstitutionId) return
     setError('')
     setMessage('')
     setBusy(true)
     try {
       await api.post('/issuer-memberships', {
-        issuer_email: issuerEmail,
+        issuer_email: trimmedEmail,
         institution_id: Number(grantInstitutionId),
       })
       setIssuerEmail('')
@@ -206,6 +284,7 @@ export default function SourcesPage() {
   }
 
   const revokeIssuer = async (grant: IssuerMembershipOut) => {
+    if (busy) return
     setError('')
     setMessage('')
     setBusy(true)
@@ -221,6 +300,7 @@ export default function SourcesPage() {
   }
 
   const addBenchmarkCandidate = async (candidate: BenchmarkCandidateOut) => {
+    if (busy) return
     setError('')
     setMessage('')
     setBusy(true)
@@ -237,6 +317,8 @@ export default function SourcesPage() {
       setBusy(false)
     }
   }
+
+  const activeGrants = issuerGrants.filter((grant) => grant.active)
 
   return (
     <div className="stack">
@@ -280,8 +362,8 @@ export default function SourcesPage() {
           </details>
         )}
         <div className="row">
-          <button onClick={triggerFetch} disabled={busy}>
-            {busy ? 'Polling sources…' : 'Poll configured sources'}
+          <button onClick={triggerFetch} disabled={busy || pollingActive || schedule?.status === 'running'}>
+            {busy || pollingActive || schedule?.status === 'running' ? 'Polling sources…' : 'Poll configured sources'}
           </button>
         </div>
         {message && <p className="banner banner-ok">{message}</p>}
@@ -305,52 +387,54 @@ export default function SourcesPage() {
         {loading ? (
           <p className="muted">Loading…</p>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Name</th><th>Slug</th><th>Listing URL</th><th>Scraper</th><th>Active</th><th>Polling</th><th>Backfill</th><th>Last successful poll</th><th>Latest poll result</th><th>Extraction</th><th>Notices</th><th />
-              </tr>
-            </thead>
-            <tbody>
-              {sources.map((source) => {
-                const latestRun = runs.find((run) => run.institution_id === source.id)
-                return (
-                <tr key={source.id}>
-                  <td>{source.name}</td>
-                  <td>{source.slug}</td>
-                  <td>{source.source_url ?? '—'}</td>
-                  <td>{SCRAPERS.find((item) => item.value === source.scrape_type)?.label ?? source.scrape_type}</td>
-                  <td>{source.active ? 'yes' : 'no'}</td>
-                  <td>{source.scrape_enabled ? 'yes' : 'no'}</td>
-                  <td>{source.backfill_complete ? 'complete' : 'in progress' + (source.backfill_cursor ? ' · ' + source.backfill_cursor : '')}</td>
-                  <td>
-                    {source.last_successful_fetch
-                      ? `${new Date(source.last_successful_fetch).toLocaleString()} · ${source.last_successful_created} new, ${source.last_successful_modified} revised, ${source.last_successful_unchanged} unchanged`
-                      : 'No successful poll yet'}
-                  </td>
-                  <td>
-                    {latestRun ? (
-                      <>
-                        <div>{latestRun.status} · {latestRun.started_at ? new Date(latestRun.started_at).toLocaleString() : 'time unknown'}</div>
-                        {latestRun.error && <details className="error-details"><summary>View warnings</summary><p className="error">{latestRun.error}</p></details>}
-                      </>
-                    ) : 'No recent poll in the latest 50 runs'}
-                  </td>
-                  <td>
-                    {source.extracted_count}/{source.current_notice_count} extracted ·{' '}
-                    {source.listing_only_count} listing-only · {source.unextractable_count} unextractable ·{' '}
-                    {source.unknown_extraction_count} unknown
-                  </td>
-                  <td><Link to={`/notices?institution_id=${source.id}`}>Browse notices</Link></td>
-                  <td>
-                    <button type="button" onClick={() => beginEdit(source)}>Configure</button>{' '}
-                    <button type="button" className="btn-secondary" disabled={busy} onClick={() => void removeSource(source)}>Remove</button>
-                  </td>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th><th>Slug</th><th>Listing URL</th><th>Scraper</th><th>Active</th><th>Polling</th><th>Backfill</th><th>Last successful poll</th><th>Latest poll result</th><th>Extraction</th><th>Notices</th><th />
                 </tr>
-                )
-              })}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {sources.map((source) => {
+                  const latestRun = runs.find((run) => run.institution_id === source.id)
+                  return (
+                  <tr key={source.id}>
+                    <td>{source.name}</td>
+                    <td>{source.slug}</td>
+                    <td>{source.source_url ?? '—'}</td>
+                    <td>{SCRAPERS.find((item) => item.value === source.scrape_type)?.label ?? source.scrape_type}</td>
+                    <td>{source.active ? 'yes' : 'no'}</td>
+                    <td>{source.scrape_enabled ? 'yes' : 'no'}</td>
+                    <td>{source.backfill_complete ? 'complete' : 'in progress' + (source.backfill_cursor ? ' · ' + source.backfill_cursor : '')}</td>
+                    <td>
+                      {source.last_successful_fetch
+                        ? `${new Date(source.last_successful_fetch).toLocaleString()} · ${source.last_successful_created} new, ${source.last_successful_modified} revised, ${source.last_successful_unchanged} unchanged`
+                        : 'No successful poll yet'}
+                    </td>
+                    <td>
+                      {latestRun ? (
+                        <>
+                          <div>{latestRun.status} · {latestRun.started_at ? new Date(latestRun.started_at).toLocaleString() : 'time unknown'}</div>
+                          {latestRun.error && <details className="error-details"><summary>View warnings</summary><p className="error">{latestRun.error}</p></details>}
+                        </>
+                      ) : 'No recent poll in the latest 50 runs'}
+                    </td>
+                    <td>
+                      {source.extracted_count}/{source.current_notice_count} extracted ·{' '}
+                      {source.listing_only_count} listing-only · {source.unextractable_count} unextractable ·{' '}
+                      {source.unknown_extraction_count} unknown
+                    </td>
+                    <td><Link to={`/admin/notices?institution_id=${source.id}`}>Browse notices</Link></td>
+                    <td>
+                      <button type="button" onClick={() => beginEdit(source)}>Configure</button>{' '}
+                      <button type="button" className="btn-secondary" disabled={busy} onClick={() => void removeSource(source)}>Remove</button>
+                    </td>
+                  </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
         {editingId != null && (
           <form className="stack-sm" onSubmit={(ev) => { ev.preventDefault(); const source = sources.find((item) => item.id === editingId); if (source) void saveSource(source) }}>
@@ -399,18 +483,20 @@ export default function SourcesPage() {
         {benchmarkCandidates.length === 0 ? (
           <p className="muted">No uncurated real student comparisons are available yet.</p>
         ) : (
-          <table>
-            <thead><tr><th>Institution</th><th>Student submission</th><th>Current official notice</th><th>Notice date</th><th /></tr></thead>
-            <tbody>{benchmarkCandidates.map((candidate) => (
-              <tr key={`${candidate.submission_id}-${candidate.official_id}`}>
-                <td>{candidate.institution_name}</td>
-                <td>#{candidate.submission_id} · {candidate.submission_title || 'Untitled submission'}</td>
-                <td>#{candidate.official_id} · {candidate.official_title || 'Untitled official notice'}</td>
-                <td>{candidate.official_published_date || '—'}</td>
-                <td><button type="button" disabled={busy} onClick={() => void addBenchmarkCandidate(candidate)}>Add blind pair</button></td>
-              </tr>
-            ))}</tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Institution</th><th>Student submission</th><th>Current official notice</th><th>Notice date</th><th /></tr></thead>
+              <tbody>{benchmarkCandidates.map((candidate) => (
+                <tr key={`${candidate.submission_id}-${candidate.official_id}`}>
+                  <td>{candidate.institution_name}</td>
+                  <td>#{candidate.submission_id} · {candidate.submission_title || 'Untitled submission'}</td>
+                  <td>#{candidate.official_id} · {candidate.official_title || 'Untitled official notice'}</td>
+                  <td>{candidate.official_published_date || '—'}</td>
+                  <td><button type="button" disabled={busy} onClick={() => void addBenchmarkCandidate(candidate)}>Add blind pair</button></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -427,34 +513,38 @@ export default function SourcesPage() {
           </label>
           <button type="submit" disabled={busy || !grantInstitutionId}>Grant access</button>
         </form>
-        {issuerGrants.length === 0 ? <p className="muted">No active issuer grants.</p> : (
-          <table>
-            <thead><tr><th>Issuer</th><th>Institution</th><th /></tr></thead>
-            <tbody>{issuerGrants.filter((grant) => grant.active).map((grant) => (
-              <tr key={`${grant.user_id}-${grant.institution_id}`}>
-                <td>{grant.display_name ? `${grant.display_name} · ` : ''}{grant.issuer_email}</td>
-                <td>{grant.institution_name}</td>
-                <td><button type="button" disabled={busy} onClick={() => void revokeIssuer(grant)}>Revoke</button></td>
-              </tr>
-            ))}</tbody>
-          </table>
+        {activeGrants.length === 0 ? <p className="muted">No active issuer grants.</p> : (
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Issuer</th><th>Institution</th><th /></tr></thead>
+              <tbody>{activeGrants.map((grant) => (
+                <tr key={`${grant.user_id}-${grant.institution_id}`}>
+                  <td>{grant.display_name ? `${grant.display_name} · ` : ''}{grant.issuer_email}</td>
+                  <td>{grant.institution_name}</td>
+                  <td><button type="button" disabled={busy} onClick={() => void revokeIssuer(grant)}>Revoke</button></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
         )}
       </div>
 
       <div className="card">
         <h2>Recent scrape runs</h2>
         {runs.length === 0 ? <p className="muted">No live source polls recorded yet.</p> : (
-          <table>
-            <thead><tr><th>Started</th><th>Institution</th><th>Status</th><th>Found</th><th>New</th><th>Revised</th><th>Unchanged</th><th>Error</th></tr></thead>
-            <tbody>{runs.map((run) => {
-              const source = sources.find((item) => item.id === run.institution_id)
-              return <tr key={run.id}>
-                <td>{run.started_at ? new Date(run.started_at).toLocaleString() : '—'}</td>
-                <td>{source?.name ?? `#${run.institution_id}`}</td>
-                <td>{run.status}</td><td>{run.found}</td><td>{run.created}</td><td>{run.modified}</td><td>{run.unchanged}</td><td>{run.error ? <details className="error-details"><summary>View details</summary><p className="error">{run.error}</p></details> : '—'}</td>
-              </tr>
-            })}</tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Started</th><th>Institution</th><th>Status</th><th>Found</th><th>New</th><th>Revised</th><th>Unchanged</th><th>Error</th></tr></thead>
+              <tbody>{runs.map((run) => {
+                const source = sources.find((item) => item.id === run.institution_id)
+                return <tr key={run.id}>
+                  <td>{run.started_at ? new Date(run.started_at).toLocaleString() : '—'}</td>
+                  <td>{source?.name ?? `#${run.institution_id}`}</td>
+                  <td>{run.status}</td><td>{run.found}</td><td>{run.created}</td><td>{run.modified}</td><td>{run.unchanged}</td><td>{run.error ? <details className="error-details"><summary>View details</summary><p className="error">{run.error}</p></details> : '—'}</td>
+                </tr>
+              })}</tbody>
+            </table>
+          </div>
         )}
       </div>
 

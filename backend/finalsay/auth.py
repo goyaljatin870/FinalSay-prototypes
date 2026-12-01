@@ -6,18 +6,17 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-from pydantic import EmailStr, TypeAdapter, ValidationError
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from finalsay.config import get_settings
 from finalsay.db import get_db
 from finalsay.models import Notice, User
+from finalsay.schemas import normalize_email_address
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-_EMAIL_ADAPTER = TypeAdapter(EmailStr)
 
 # tokenUrl points at the login endpoint so /docs "Authorize" works.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=True)
@@ -29,21 +28,6 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
-
-
-def normalize_email_address(email: str) -> str:
-    """Apply the same email validation used by API schemas to provisioners."""
-    clean = email.strip().lower()
-    if "@" in clean:
-        parts = clean.split("@")
-        if len(parts) == 2 and parts[0] and parts[1]:
-            # Permit internal/demo domains such as .local, .internal, or localhost
-            if parts[1].endswith(".local") or parts[1].endswith(".internal") or parts[1] == "localhost":
-                return clean
-    try:
-        return str(_EMAIL_ADAPTER.validate_python(email.strip())).lower()
-    except ValidationError as exc:
-        raise ValueError("provide a valid email address") from exc
 
 
 def create_access_token(subject: str, role: str) -> str:
@@ -77,12 +61,15 @@ def get_current_user(
     try:
         payload = decode_token(token)
         subject = payload.get("sub")
-        if subject is None:
+        if subject is None or isinstance(subject, bool):
             raise credentials_error
-    except JWTError as exc:  # noqa: PERF203
+        user_id = int(subject)
+        if user_id <= 0:
+            raise credentials_error
+    except (JWTError, ValueError, TypeError) as exc:  # noqa: PERF203
         raise credentials_error from exc
 
-    user = db.get(User, int(subject))
+    user = db.get(User, user_id)
     if user is None:
         raise credentials_error
     return user
@@ -108,7 +95,7 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     except ValueError:
         return None
     user = db.scalar(
-        select(User).where(User.email == normalized_email)
+        select(User).where(func.lower(User.email) == normalized_email)
     )
     if user is None or not verify_password(password, user.hashed_password):
         return None
@@ -116,9 +103,12 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
 
 
 def ensure_notice_access(notice: Notice, user: User) -> None:
-    """Prevent students and issuers from reading another student's submission."""
+    """Prevent unauthorized users from reading private submissions or moderated notices."""
     if notice.kind == "submission" and user.role not in {"admin", "reviewer"}:
         if notice.submitted_by != user.id:
+            raise HTTPException(status_code=404, detail="notice not found")
+    elif notice.kind == "official" and user.role != "admin":
+        if notice.admin_status in {"rejected", "flagged"}:
             raise HTTPException(status_code=404, detail="notice not found")
     elif notice.kind not in {"official", "submission"} and user.role != "admin":
         raise HTTPException(status_code=404, detail="notice not found")

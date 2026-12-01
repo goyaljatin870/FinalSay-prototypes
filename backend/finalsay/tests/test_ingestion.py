@@ -1212,6 +1212,50 @@ def test_manual_poll_returns_conflict_if_a_poll_is_already_running(client: TestC
     assert response.status_code == 409
 
 
+def test_manual_fetch_clears_stale_schedule_error_and_fetch_start_runs_async(
+    client: TestClient, make_user, db_session, monkeypatch
+):
+    from finalsay.models import ScrapeScheduleState
+
+    admin = _token(client, make_user, "schedule-sync-admin@example.com", "s3cret1", "admin")
+    db_session.add(
+        ScrapeScheduleState(
+            id=1,
+            status="partial",
+            last_error="stale error from old run",
+        )
+    )
+    db_session.commit()
+
+    monkeypatch.setattr(
+        "finalsay.services.ingestion.fetch_all",
+        lambda _db, **_kw: {
+            "created": 1,
+            "modified": 0,
+            "skipped": 2,
+            "removed": 0,
+            "errors": 0,
+            "institutions": [{"slug": "thapar", "name": "Thapar", "status": "ok", "error": None}],
+        },
+    )
+    res = client.post("/api/ingest/fetch", headers=_auth(admin))
+    assert res.status_code == 200, res.text
+
+    sched = client.get("/api/ingest/schedule", headers=_auth(admin))
+    assert sched.status_code == 200
+    assert sched.json()["status"] == "ok"
+    assert sched.json()["last_error"] is None
+    assert sched.json()["last_completed_at"] is not None
+
+    monkeypatch.setattr(
+        "finalsay.services.scrape_runtime.start_background_scrape",
+        lambda _interval, _logger: True,
+    )
+    started = client.post("/api/ingest/fetch/start", headers=_auth(admin))
+    assert started.status_code == 202
+    assert started.json()["started"] is True
+
+
 def test_issuer_publish_creates_official(client: TestClient, make_user):
     admin = _token(client, make_user, "admin4@example.com", "s3cret1", "admin")
     source = client.post(
@@ -1632,3 +1676,49 @@ def test_listing_fallback_cannot_downgrade_extracted_current_notice(db_session):
     assert new_current.version_no == 2
     assert new_current.previous_version_id == original_id
     assert new_current.extraction_quality == "extracted"
+
+
+def test_submit_empty_text_with_file_and_delete_source_with_notices(client, make_user, db_session, monkeypatch):
+    inst = Institution(name="Delete Guard University", slug="delete-guard-u", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    notice = Notice(
+        kind="official",
+        institution_id=inst.id,
+        title="Official exam notice",
+        redacted_text="Examination starts on 12 December 2026.",
+        extraction_quality="extracted",
+    )
+    db_session.add(notice)
+    db_session.commit()
+
+    student_token = _token(client, make_user, "upload-empty-txt@example.com", "secret123", "student")
+    student_user = db_session.query(User).filter(User.email == "upload-empty-txt@example.com").one()
+    student_user.institution_id = inst.id
+    db_session.commit()
+    admin_token = _token(client, make_user, "del-guard-admin@example.com", "secret123", "admin")
+
+    monkeypatch.setattr(
+        "finalsay.services.extraction.text_from_pdf",
+        lambda _data: "Official exam notice: Examination starts on 12 December 2026.",
+    )
+    res_upload = client.post(
+        "/api/ingest/submit",
+        data={"text": "", "institution_id": str(inst.id)},
+        files={"file": ("notice.pdf", b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF", "application/pdf")},
+        headers=_auth(student_token),
+    )
+    assert res_upload.status_code == 200, res_upload.text
+
+    # Null scrape_type in update_source returns 422 instead of DB IntegrityError.
+    bad_update = client.put(
+        f"/api/ingest/sources/{inst.id}",
+        json={"scrape_type": None},
+        headers=_auth(admin_token),
+    )
+    assert bad_update.status_code == 422
+
+    # Deleting source with existing notices deactivates instead of FK failure.
+    deleted = client.delete(f"/api/ingest/sources/{inst.id}", headers=_auth(admin_token))
+    assert deleted.status_code == 200
+    assert deleted.json()["status"] == "deactivated"

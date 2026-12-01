@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
@@ -76,17 +77,24 @@ def create_admin_notice(
     institution = db.get(Institution, payload.institution_id)
     if institution is None or not institution.active or institution.scrape_type == "fixture":
         raise HTTPException(status_code=404, detail="active supported institution not found")
-    notice = ingestion.publish_official(
-        db,
-        text=payload.text,
-        institution=institution,
-        source_url=payload.source_url,
-        source_key=f"admin:{institution.slug}:{uuid4().hex}",
-        title=payload.title,
-        published_date=payload.published_date,
-    )
-    provenance.build_daily_merkle(db, notice.created_at.strftime("%Y-%m-%d"))
-    db.commit()
+    try:
+        notice = ingestion.publish_official(
+            db,
+            text=payload.text,
+            institution=institution,
+            source_url=payload.source_url,
+            source_key=f"admin:{institution.slug}:{uuid4().hex}",
+            title=payload.title,
+            published_date=payload.published_date,
+        )
+        provenance.build_daily_merkle(db, notice.created_at.strftime("%Y-%m-%d"))
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="notice conflict") from exc
     db.refresh(notice)
     return notice
 
@@ -141,7 +149,8 @@ def review_notice(
     notice.admin_review_note = payload.note.strip() if payload.note else None
     notice.admin_reviewed_at = datetime.now(timezone.utc)
     notice.admin_reviewed_by = current_user.id
-    alerts.notify_review_status_change(db, notice, previous_status, payload.status)
+    if notice.is_current and previous_status != payload.status:
+        alerts.notify_review_status_change(db, notice, previous_status, payload.status)
     db.commit()
     db.refresh(notice)
     return notice

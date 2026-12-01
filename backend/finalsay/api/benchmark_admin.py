@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import aliased
 
@@ -170,7 +171,25 @@ def create_real_benchmark_pair(
         gold_label=None,
     )
     db.add(pair)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(BenchmarkPair).where(
+                BenchmarkPair.submission_id == submission.id,
+                BenchmarkPair.official_id == official.id,
+            )
+        )
+        if existing is None:
+            raise
+        response.status_code = status.HTTP_200_OK
+        return BenchmarkPairCreateResponse(
+            id=existing.id,
+            submission_id=existing.submission_id,
+            official_id=existing.official_id,
+            created=False,
+        )
     db.refresh(pair)
     return BenchmarkPairCreateResponse(
         id=pair.id,

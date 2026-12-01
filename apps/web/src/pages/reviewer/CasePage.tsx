@@ -26,11 +26,21 @@ export default function CasePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (isCancelled?: () => boolean) => {
     setLoading(true)
     setError('')
+    setItem(null)
+    setSubmission(null)
+    setCandidate(null)
+    setResolved(null)
+    if (!Number.isInteger(caseId) || caseId <= 0) {
+      setError('Invalid review case ID.')
+      setLoading(false)
+      return
+    }
     try {
       const queue = await api.get<ReviewQueueItem[]>('/reviewer/queue')
+      if (isCancelled?.()) return
       const found = queue.data.find((c) => c.case_id === caseId) ?? null
       setItem(found)
       if (found) {
@@ -38,29 +48,38 @@ export default function CasePage() {
         const detailReqs: Promise<unknown>[] = [
           api
             .get<NoticeDetail>(`/notices/${found.submission.id}`)
-            .then((r) => setSubmission(r.data)),
+            .then((r) => {
+              if (!isCancelled?.()) setSubmission(r.data)
+            }),
         ]
         if (found.candidate) {
           detailReqs.push(
             api
               .get<NoticeDetail>(`/notices/${found.candidate.id}`)
-              .then((r) => setCandidate(r.data)),
+              .then((r) => {
+                if (!isCancelled?.()) setCandidate(r.data)
+              }),
           )
         }
         await Promise.all(detailReqs)
       }
     } catch (err) {
-      setError(errorMessage(err))
+      if (!isCancelled?.()) setError(errorMessage(err))
     } finally {
-      setLoading(false)
+      if (!isCancelled?.()) setLoading(false)
     }
   }, [caseId])
 
   useEffect(() => {
-    void load()
+    let cancelled = false
+    void load(() => cancelled)
+    return () => {
+      cancelled = true
+    }
   }, [load])
 
   const resolve = async () => {
+    if (busy || !Number.isInteger(caseId) || caseId <= 0) return
     setBusy(true)
     setError('')
     try {
@@ -85,7 +104,9 @@ export default function CasePage() {
             Edge now labeled <LabelBadge label={resolved.label} /> (edge status:{' '}
             {resolved.edge_status}, case: {resolved.case_status}).
           </p>
-          <button onClick={() => navigate('/reviewer/queue')}>Back to queue</button>
+          <button type="button" className="btn-secondary" onClick={() => navigate('/reviewer/queue')}>
+            Back to queue
+          </button>
         </div>
       </div>
     )

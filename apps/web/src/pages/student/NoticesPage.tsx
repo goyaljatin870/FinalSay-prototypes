@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../../auth/AuthContext'
 import { api, errorMessage } from '../../api/client'
@@ -9,9 +9,11 @@ const PAGE_SIZE = 20
 
 function formatMonth(value: string): string {
   const [year, month] = value.split('-').map(Number)
-  return new Intl.DateTimeFormat('en-IN', { month: 'long', year: 'numeric' }).format(
-    new Date(year, month - 1, 1),
-  )
+  return new Intl.DateTimeFormat('en-IN', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(Date.UTC(year, month - 1, 1)))
 }
 
 function formatPublishedDate(notice: StudentNoticeItem): string {
@@ -20,20 +22,78 @@ function formatPublishedDate(notice: StudentNoticeItem): string {
     day: 'numeric',
     month: 'short',
     year: 'numeric',
-  }).format(new Date(`${notice.published_on}T00:00:00`))
+    timeZone: 'UTC',
+  }).format(new Date(`${notice.published_on}T00:00:00Z`))
+}
+
+function NoticeDetailCard({
+  detail,
+  isStudent,
+  following,
+  followBusy,
+  onToggleFollow,
+  onClose,
+}: {
+  detail: NoticeDetail
+  isStudent: boolean
+  following: boolean
+  followBusy: boolean
+  onToggleFollow: (id: number) => void
+  onClose?: () => void
+}) {
+  return (
+    <section className="card notice-detail-card" aria-label="Notice details">
+      <div className="notice-browser-head">
+        <div>
+          <p className="eyebrow">Official source detail</p>
+          <h2>{detail.title || `Notice #${detail.id}`}</h2>
+        </div>
+        <div className="row">
+          {isStudent && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={followBusy}
+              onClick={() => onToggleFollow(detail.id)}
+            >
+              {followBusy ? 'Saving…' : following ? 'Following' : 'Follow notice'}
+            </button>
+          )}
+          {onClose && (
+            <button type="button" className="btn-secondary" onClick={onClose}>
+              Close
+            </button>
+          )}
+        </div>
+      </div>
+      <dl className="kv">
+        <dt>Issuer</dt><dd>{detail.issuer ?? '—'}</dd>
+        <dt>Notice date</dt><dd>{detail.notice_date ?? '—'}</dd>
+        <dt>Publication date</dt><dd>{detail.published_date ?? 'Not listed by the source'}</dd>
+        <dt>Deadline</dt><dd>{detail.deadline ?? '—'}</dd>
+        <dt>Audience</dt><dd>{detail.audience ?? '—'}</dd>
+        <dt>Action</dt><dd>{detail.action ?? '—'}</dd>
+        <dt>Source</dt>
+        <dd>
+          {detail.source_url ? (
+            <a href={detail.source_url} target="_blank" rel="noreferrer">Open official source</a>
+          ) : '—'}
+        </dd>
+        <dt>SHA-256</dt><dd className="mono">{detail.sha256 ?? '—'}</dd>
+      </dl>
+      {detail.redacted_text && <pre className="pre">{detail.redacted_text}</pre>}
+    </section>
+  )
 }
 
 export default function NoticesPage() {
   const { user } = useAuth()
-  if (user && user.role !== 'student') {
-    if (user.role === 'admin') return <Navigate to="/admin/notices" replace />
-    if (user.role === 'reviewer') return <Navigate to="/reviewer/queue" replace />
-    if (user.role === 'issuer') return <Navigate to="/issuer/publish" replace />
-  }
+  const isStudent = user?.role === 'student'
   const institutionId = user?.institution_id ?? null
   const [searchParams, setSearchParams] = useSearchParams()
   const month = searchParams.get('month') ?? ''
   const query = searchParams.get('q') ?? ''
+  const noticeParam = searchParams.get('notice')
   const parsedPage = Number(searchParams.get('page') ?? '1')
   const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1
   const [searchInput, setSearchInput] = useState(query)
@@ -44,10 +104,13 @@ export default function NoticesPage() {
   const [detailErrorId, setDetailErrorId] = useState<number | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
-  const { noticeIds, busyIds, toggle: toggleFollow } = useNoticeFollows(user?.role === 'student')
+  const [reloadCount, setReloadCount] = useState(0)
+  const { noticeIds, busyIds, toggle: toggleFollow } = useNoticeFollows(isStudent)
   const [followError, setFollowError] = useState('')
+  const detailRequestSeq = useRef(0)
 
   useEffect(() => {
+    if (!isStudent) return
     let current = true
     setLoading(true)
     setError('')
@@ -73,7 +136,7 @@ export default function NoticesPage() {
     return () => {
       current = false
     }
-  }, [institutionId, month, query, page])
+  }, [isStudent, institutionId, month, query, page, reloadCount])
 
   useEffect(() => setSearchInput(query), [query])
 
@@ -85,11 +148,47 @@ export default function NoticesPage() {
     }
   }, [feed, page, searchParams, setSearchParams])
 
+  const openDetail = useCallback(async (noticeId: number) => {
+    const reqId = ++detailRequestSeq.current
+    setSelected(null)
+    setDetailError('')
+    setDetailErrorId(null)
+    setDetailLoadingId(noticeId)
+    try {
+      const res = await api.get<NoticeDetail>(`/notices/${noticeId}`)
+      if (reqId === detailRequestSeq.current) {
+        setSelected(res.data)
+      }
+    } catch (err) {
+      if (reqId === detailRequestSeq.current) {
+        setDetailError(errorMessage(err))
+        setDetailErrorId(noticeId)
+      }
+    } finally {
+      if (reqId === detailRequestSeq.current) {
+        setDetailLoadingId(null)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isStudent || !noticeParam) return
+    const noticeId = Number(noticeParam)
+    if (Number.isInteger(noticeId) && noticeId > 0) void openDetail(noticeId)
+  }, [isStudent, noticeParam, openDetail])
+
+  if (user && user.role !== 'student') {
+    if (user.role === 'admin') return <Navigate to="/admin/notices" replace />
+    if (user.role === 'reviewer') return <Navigate to="/reviewer/queue" replace />
+    if (user.role === 'issuer') return <Navigate to="/issuer/publish" replace />
+  }
+
   const updateFilter = (key: string, value: string) => {
     const next = new URLSearchParams(searchParams)
     if (value) next.set(key, value)
     else next.delete(key)
     next.delete('page')
+    next.delete('notice')
     setSearchParams(next)
     setSelected(null)
   }
@@ -105,31 +204,19 @@ export default function NoticesPage() {
     setSelected(null)
   }
 
-  const openDetail = async (noticeId: number) => {
-    setSelected(null)
-    setDetailError('')
-    setDetailErrorId(null)
-    setDetailLoadingId(noticeId)
-    try {
-      const res = await api.get<NoticeDetail>(`/notices/${noticeId}`)
-      setSelected(res.data)
-    } catch (err) {
-      setDetailError(errorMessage(err))
-      setDetailErrorId(noticeId)
-    } finally {
-      setDetailLoadingId(null)
-    }
-  }
-
-  useEffect(() => {
-    const noticeId = Number(searchParams.get('notice'))
-    if (Number.isInteger(noticeId) && noticeId > 0) void openDetail(noticeId)
-  }, [searchParams])
+  const handleToggleFollow = useCallback(
+    (noticeId: number) => {
+      setFollowError('')
+      void toggleFollow(noticeId).catch((err) => setFollowError(errorMessage(err)))
+    },
+    [toggleFollow],
+  )
 
   const goToPage = (targetPage: number) => {
     const next = new URLSearchParams(searchParams)
     if (targetPage <= 1) next.delete('page')
     else next.set('page', String(targetPage))
+    next.delete('notice')
     setSearchParams(next)
     setSelected(null)
   }
@@ -219,12 +306,30 @@ export default function NoticesPage() {
           <div className="feed-empty" role="alert">
             <strong>We couldn’t load the notice feed.</strong>
             <p>{error}</p>
-            <button type="button" className="btn-secondary" onClick={() => setSearchParams(new URLSearchParams(searchParams))}>
+            <button type="button" className="btn-secondary" onClick={() => setReloadCount((c) => c + 1)}>
               Try again
             </button>
           </div>
         ) : feed?.items.length ? (
           <>
+            {selected && !feed.items.some((item) => item.id === selected.id) && (
+              <NoticeDetailCard
+                detail={selected}
+                isStudent={isStudent}
+                following={noticeIds.has(selected.id)}
+                followBusy={busyIds.has(selected.id)}
+                onToggleFollow={handleToggleFollow}
+                onClose={() => setSelected(null)}
+              />
+            )}
+            {detailLoadingId !== null && !feed.items.some((item) => item.id === detailLoadingId) && (
+              <section className="card notice-detail-card" role="status" aria-live="polite">
+                Loading notice details…
+              </section>
+            )}
+            {detailErrorId !== null && !feed.items.some((item) => item.id === detailErrorId) && detailError && (
+              <p className="error notice-detail-error" role="alert">{detailError}</p>
+            )}
             <div className="notice-list">
               {feed.items.map((notice) => (
                 <article className="notice-item" key={notice.id}>
@@ -232,14 +337,16 @@ export default function NoticesPage() {
                     {notice.published_on ? (
                       <>
                         <strong>
-                          {new Intl.DateTimeFormat('en-IN', { day: '2-digit' }).format(
-                            new Date(`${notice.published_on}T00:00:00`),
-                          )}
+                          {new Intl.DateTimeFormat('en-IN', {
+                            day: '2-digit',
+                            timeZone: 'UTC',
+                          }).format(new Date(`${notice.published_on}T00:00:00Z`))}
                         </strong>
                         <span>
-                          {new Intl.DateTimeFormat('en-IN', { month: 'short' }).format(
-                            new Date(`${notice.published_on}T00:00:00`),
-                          )}
+                          {new Intl.DateTimeFormat('en-IN', {
+                            month: 'short',
+                            timeZone: 'UTC',
+                          }).format(new Date(`${notice.published_on}T00:00:00Z`))}
                         </span>
                       </>
                     ) : (
@@ -293,41 +400,13 @@ export default function NoticesPage() {
                     <p className="error notice-detail-error" role="alert">{detailError}</p>
                   )}
                   {selected?.id === notice.id && (
-                    <section className="card notice-detail-card" aria-label="Notice details">
-                      <div className="notice-browser-head">
-                        <div>
-                          <p className="eyebrow">Official source detail</p>
-                          <h2>{selected.title || `Notice #${selected.id}`}</h2>
-                        </div>
-                        {user?.role === 'student' && <button
-                          type="button"
-                          className="btn-secondary"
-                          disabled={busyIds.has(selected.id)}
-                          onClick={() => {
-                            setFollowError('')
-                            void toggleFollow(selected.id).catch((err) => setFollowError(errorMessage(err)))
-                          }}
-                        >
-                          {busyIds.has(selected.id) ? 'Saving…' : noticeIds.has(selected.id) ? 'Following' : 'Follow notice'}
-                        </button>}
-                      </div>
-                      <dl className="kv">
-                        <dt>Issuer</dt><dd>{selected.issuer ?? '—'}</dd>
-                        <dt>Notice date</dt><dd>{selected.notice_date ?? '—'}</dd>
-                        <dt>Publication date</dt><dd>{selected.published_date ?? 'Not listed by the source'}</dd>
-                        <dt>Deadline</dt><dd>{selected.deadline ?? '—'}</dd>
-                        <dt>Audience</dt><dd>{selected.audience ?? '—'}</dd>
-                        <dt>Action</dt><dd>{selected.action ?? '—'}</dd>
-                        <dt>Source</dt>
-                        <dd>
-                          {selected.source_url ? (
-                            <a href={selected.source_url} target="_blank" rel="noreferrer">Open official source</a>
-                          ) : '—'}
-                        </dd>
-                        <dt>SHA-256</dt><dd className="mono">{selected.sha256 ?? '—'}</dd>
-                      </dl>
-                      {selected.redacted_text && <pre className="pre">{selected.redacted_text}</pre>}
-                    </section>
+                    <NoticeDetailCard
+                      detail={selected}
+                      isStudent={isStudent}
+                      following={noticeIds.has(selected.id)}
+                      followBusy={busyIds.has(selected.id)}
+                      onToggleFollow={handleToggleFollow}
+                    />
                   )}
                 </article>
               ))}
@@ -379,7 +458,6 @@ export default function NoticesPage() {
             )}
           </div>
         )}
-        {error && <p className="error">{error}</p>}
         {followError && <p className="error" role="alert">{followError}</p>}
       </section>
 

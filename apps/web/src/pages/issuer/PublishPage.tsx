@@ -9,28 +9,52 @@ export default function PublishPage() {
   const [institutionId, setInstitutionId] = useState('')
   const [sourceUrl, setSourceUrl] = useState('')
   const [published, setPublished] = useState<NoticeDetail | null>(null)
+  const [loadingInstitutions, setLoadingInstitutions] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    let cancelled = false
+    setLoadingInstitutions(true)
     api.get<InstitutionOut[]>('/issuer/institutions')
-      .then((res) => setInstitutions(res.data))
-      .catch((err) => setError(errorMessage(err)))
+      .then((res) => {
+        if (cancelled) return
+        setInstitutions(res.data)
+        if (res.data.length === 1) {
+          setInstitutionId((current) => current || String(res.data[0].id))
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInstitutions(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
+    if (busy) return
+    const trimmedText = text.trim()
+    if (!trimmedText) {
+      setError('Notice text is required.')
+      return
+    }
     setError('')
     setPublished(null)
     setBusy(true)
     try {
       const res = await api.post<NoticeDetail>('/issuer/publish', {
-        text,
+        text: trimmedText,
         institution_id: institutionId ? Number(institutionId) : null,
-        source_url: sourceUrl || null,
+        source_url: sourceUrl.trim() || null,
       })
       setPublished(res.data)
       setText('')
+      setSourceUrl('')
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -71,11 +95,11 @@ export default function PublishPage() {
             <input value={sourceUrl} onChange={(ev) => setSourceUrl(ev.target.value)} />
           </label>
           {error && <p className="error">{error}</p>}
-          <button type="submit" disabled={busy || institutions.length === 0}>
+          <button type="submit" disabled={busy || loadingInstitutions || institutions.length === 0}>
             {busy ? 'Publishing…' : 'Publish'}
           </button>
         </form>
-        {institutions.length === 0 && !error && (
+        {!loadingInstitutions && institutions.length === 0 && !error && (
           <p className="muted">No institution has been granted to this issuer yet. Ask an administrator to add a publishing grant.</p>
         )}
       </div>

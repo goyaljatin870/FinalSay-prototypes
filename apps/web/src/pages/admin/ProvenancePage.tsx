@@ -9,6 +9,11 @@ export default function ProvenancePage() {
   const [day, setDay] = useState(() => new Date().toISOString().slice(0, 10))
 
   const buildToday = async () => {
+    if (busy) return
+    if (!day) {
+      setError('Select a UTC date first.')
+      return
+    }
     setBusy(true)
     setError('')
     setResult(null)
@@ -50,7 +55,7 @@ export default function ProvenancePage() {
           <span>Notice creation date (UTC)</span>
           <input type="date" value={day} onChange={(event) => setDay(event.target.value)} />
         </label>
-        <button onClick={buildToday} disabled={busy}>
+        <button onClick={buildToday} disabled={busy || !day}>
           {busy ? 'Building root…' : 'Build selected date’s root'}
         </button>
         {error && <p className="error">{error}</p>}

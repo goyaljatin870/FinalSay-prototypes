@@ -29,6 +29,8 @@ class SemanticModelUnavailable(RuntimeError):
 
 _MODEL_LOCK = threading.RLock()
 _EMBEDDING_CACHE_LOCK = threading.RLock()
+_PAIR_CACHE_LOCK = threading.RLock()
+_MAX_EMBEDDING_CACHE = 4096
 _MONTHS = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3,
     "march": 3, "apr": 4, "april": 4, "may": 5, "jun": 6,
@@ -43,12 +45,15 @@ _MONTH_PATTERN = "|".join(
 _SEMANTIC_RANK_WEIGHT = 0.8
 _MAX_CONTENT_CLAIMS = 64
 _DATE_RE = re.compile(
-    rf"\b(?:(\d{{1,2}})\s+({_MONTH_PATTERN})|({_MONTH_PATTERN})\s+(\d{{1,2}}))"
+    rf"\b(?:(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PATTERN})\.?|({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?)"
     r"(?:,?\s+(\d{4}))?\b",
     re.IGNORECASE,
 )
 _NUMERIC_DMY_DATE_RE = re.compile(
     r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)"
+)
+_NUMERIC_DMY_2DIGIT_RE = re.compile(
+    r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{2})(?!\d|[-./]\d)"
 )
 _NUMERIC_YMD_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
 _SUPERSESSION_RE = re.compile(
@@ -64,8 +69,9 @@ _SPECIAL_RELATIONS = (
     ("extended", re.compile(r"\b(extend|extension)\w*\b", re.IGNORECASE)),
 )
 _BOILERPLATE_RE = re.compile(
-    r"^(?:issued\s+by\b|from\s*:|subject\s*:|date\s*:|to all\b|"
-    r"attention\s*:|for queries\b|contact (?:the )?(?:office|registrar)\b|"
+    r"^(?:issued\s+by\b|from\s*:|subject\s*:|department\s*:|circular\s+code\s*:|"
+    r"publication\s+date\s*:|published(?:\s+date|\s+on)?\s*:|official\s+listing\s*:|"
+    r"date\s*:|to all\b|attention\s*:|for queries\b|contact (?:the )?(?:office|registrar)\b|"
     r"office of\b|notification$|circular$|reg\.?$|"
     r"ref(?:erence)?(?:\s+no\.?|\s*:)|no\.?\s*(?:exam\b|[a-z0-9/.-]{5,})|"
     r"exam\s+[a-z0-9]+\s*\(conduct\)\s*/|"
@@ -90,6 +96,10 @@ def _date_values(text: str) -> set[tuple[int, int, int | None]]:
         day, month, year = (int(part) for part in match.groups())
         if 1 <= month <= 12 and 1 <= day <= 31:
             dates.add((month, day, year))
+    for match in _NUMERIC_DMY_2DIGIT_RE.finditer(text):
+        day, month, raw_year = (int(part) for part in match.groups())
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            dates.add((month, day, 2000 + raw_year))
     for match in _NUMERIC_YMD_DATE_RE.finditer(text):
         year, month, day = (int(part) for part in match.groups())
         if 1 <= month <= 12 and 1 <= day <= 31:
@@ -235,14 +245,20 @@ class SemanticComparisonModel(ComparisonModel):
             if missing:
                 text_by_key = {key: text for key, text in zip(keys, texts)}
                 encoded = self.embed([text_by_key[key] for key in missing])
-                self._official_embedding_cache.update(zip(missing, encoded))
+                for cache_key, vector in zip(missing, encoded):
+                    self._official_embedding_cache[cache_key] = vector
+                while len(self._official_embedding_cache) > _MAX_EMBEDDING_CACHE:
+                    self._official_embedding_cache.pop(
+                        next(iter(self._official_embedding_cache))
+                    )
             return np.stack([self._official_embedding_cache[key] for key in keys])
 
     def _pair_probabilities(self, premise: str, hypothesis: str) -> dict[str, float]:
         key = (premise, hypothesis)
-        cached = self._pair_score_cache.get(key)
-        if cached is not None:
-            return cached
+        with _PAIR_CACHE_LOCK:
+            cached = self._pair_score_cache.get(key)
+            if cached is not None:
+                return cached
         _embedding, cross_encoder = self._models()
         with _MODEL_LOCK:
             scores = cross_encoder.predict(
@@ -253,9 +269,10 @@ class SemanticComparisonModel(ComparisonModel):
         config = cross_encoder.model.config
         labels = {int(index): str(label).lower() for index, label in config.id2label.items()}
         result = {labels[i]: float(scores[i]) for i in range(len(scores))}
-        self._pair_score_cache[key] = result
-        if len(self._pair_score_cache) > 512:
-            self._pair_score_cache.pop(next(iter(self._pair_score_cache)))
+        with _PAIR_CACHE_LOCK:
+            self._pair_score_cache[key] = result
+            if len(self._pair_score_cache) > 512:
+                self._pair_score_cache.pop(next(iter(self._pair_score_cache)))
         return result
 
     def classify(self, premise: str, hypothesis: str):
@@ -317,8 +334,16 @@ class SemanticComparisonModel(ComparisonModel):
         # notice publication date must not be mistaken for the event date.
         official_dates = _date_values(official_claim)
         forwarded_dates = _date_values(forwarded_claim)
-        replacement_dates = forwarded_dates - official_dates
-        dates_conflict = bool(official_dates and replacement_dates)
+        official_md = {(month, day) for month, day, _year in official_dates}
+        official_years = {(month, day): year for month, day, year in official_dates if year is not None}
+        dates_conflict = bool(
+            official_dates
+            and any(
+                (month, day) not in official_md
+                or (year is not None and (month, day) in official_years and official_years[(month, day)] != year)
+                for month, day, year in forwarded_dates
+            )
+        )
         # Restrict revision cues to extracted substantive claims. A title such
         # as "Revised Schedule" is not evidence that the event date changed;
         # otherwise the UI can report a replacement when both dates match.
@@ -341,7 +366,9 @@ class SemanticComparisonModel(ComparisonModel):
         elif top_nli == "entailment":
             label = "consistent"
         elif top_nli == "contradiction":
-            if update_language and (dates_conflict or official_revision):
+            if special_relation in {"cancelled", "corrected", "extended"}:
+                label = special_relation
+            elif update_language and (dates_conflict or official_revision):
                 label = "superseded"
             else:
                 label = special_relation or "contradictory"
@@ -429,7 +456,9 @@ def _content_sentences(text: str) -> list[str]:
             previous = joined_lines[-1]
             wrap = (
                 not re.search(r"[.!?;:]$", previous)
+                and not _BOILERPLATE_RE.match(previous)
                 and not _BOILERPLATE_RE.match(line)
+                and not re.match(r"^(?:date|ref|subject|title|from|issued|deadline)\b\s*[:\-]", line, re.IGNORECASE)
                 and (continuation_start.match(line) or incomplete_end.search(previous))
             )
             if wrap:

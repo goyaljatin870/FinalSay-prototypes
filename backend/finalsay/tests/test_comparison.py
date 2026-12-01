@@ -7,7 +7,7 @@ from datetime import date
 
 from sqlalchemy import select
 
-from finalsay.models import RelationEdge, ReviewCase, Notice
+from finalsay.models import Institution, Notice, RelationEdge, ReviewCase
 from finalsay.models_iface.comparison_model import (
     MockComparisonModel,
     get_comparison_model,
@@ -44,7 +44,20 @@ def test_matching_notice_with_negation_words_is_consistent():
     assert confidence >= 0.8
 
 
+def _ensure_institution(db, institution_id: int) -> None:
+    if db.get(Institution, institution_id) is None:
+        db.add(
+            Institution(
+                id=institution_id,
+                name=f"Comparison Test Institution {institution_id}",
+                slug=f"comparison-test-inst-{institution_id}",
+            )
+        )
+        db.flush()
+
+
 def _make_notice(db, kind, text, institution_id=1, action=None, audience=None):
+    _ensure_institution(db, institution_id)
     notice = Notice(
         kind=kind,
         institution_id=institution_id,
@@ -744,3 +757,159 @@ def test_unavailable_semantic_models_keep_candidate_and_route_to_review(db_sessi
     assert outcome.confidence == 0.0
     assert outcome.review_case is not None
     assert "could not be loaded" in outcome.rationale
+
+
+def test_mock_model_symmetric_negation_and_multidate_shift_detected():
+    model = MockComparisonModel()
+    label, _conf, _rat = model.classify(
+        "The end-semester examinations will NOT be postponed this week.",
+        "The end-semester examinations will be postponed this week.",
+    )
+    assert label == "contradictory"
+
+    multi_label, _mconf, mrat = model.classify(
+        "Theory exam on 10th Nov. 2026 and Practical viva on 18th Nov. 2026.",
+        "Theory exam on 10th Nov. 2026 and Practical viva on 12th Nov. 2026.",
+    )
+    assert multi_label == "contradictory"
+    assert "date" in mrat.lower()
+
+
+def test_iso_date_not_misread_as_academic_year_and_recompare_closes_open_cases(db_session):
+    from finalsay.models import ReviewCase
+
+    official = _make_notice(
+        db_session,
+        "official",
+        "Dated 2026-11-25. Schedule for first-year B.Tech examinations.",
+    )
+    official.title = "Schedule for first-year B.Tech examinations"
+    submission = _make_notice(
+        db_session,
+        "submission",
+        "Dated 2026-11-25. Schedule for 1st year B.Tech examinations.",
+    )
+    submission.title = "Schedule for 1st year B.Tech examinations"
+
+    assert comparison._ACADEMIC_YEAR_RE.search("Dated 2026-11-25 notice") is None
+
+    class _AlwaysUnresolved(MockComparisonModel):
+        def rank_candidates(self, _submission, _officials):
+            return [(official, 0.4, 0.4)]
+
+        def classify(self, _premise, _hypothesis):
+            return "unresolved", 0.4, "Uncertain."
+
+    first = comparison.classify_submission(db_session, submission, model=_AlwaysUnresolved())
+    assert first.review_case is not None
+    first_case_id = first.review_case.id
+
+    second = comparison.classify_submission(db_session, submission, model=_AlwaysUnresolved())
+    db_session.expire_all()
+    prior_case = db_session.get(ReviewCase, first_case_id)
+    assert prior_case is not None and prior_case.status == "superseded"
+    assert second.review_case is not None and second.review_case.id != first_case_id
+
+
+def test_posted_header_dates_ignored_when_physical_body_matches(db_session):
+    official = _make_notice(
+        db_session,
+        "official",
+        (
+            "Issued by: Thapar University\n"
+            "Subject: Hostel Retention Notice\n"
+            "Publication date: 20/11/2026\n"
+            "Date: 12 Nov 2026\n"
+            "All eligible students must complete hostel retention and fee payment through the Fretbox App by 25 November 2026.\n"
+            "Rooms will be vacated on 22 December 2026 if fees are unpaid."
+        ),
+    )
+    official.title = "Hostel Retention Notice"
+    official.published_date = "20/11/2026"
+    official.extraction_quality = "extracted"
+    submission = _make_notice(
+        db_session,
+        "submission",
+        (
+            "Date: 13 Nov 2026\n"
+            "All eligible students must complete hostel retention and fee payment through the Fretbox App by 25 November 2026.\n"
+            "Rooms will be vacated on 22 December 2026 if fees are unpaid."
+        ),
+    )
+
+    outcome = comparison.classify_submission(
+        db_session, submission, model=MockComparisonModel()
+    )
+    assert outcome.label == "consistent", (outcome.label, outcome.rationale)
+    assert outcome.student_verdict == "CONFIRMED"
+
+
+def test_physical_fee_and_policy_tampering_detected_with_same_dates():
+    model = MockComparisonModel()
+    official_text = (
+        "Issued by: Registrar\n"
+        "Subject: Hostel retention fee schedule\n"
+        "All eligible undergraduate students must submit the hostel fee of Rs 5000 through the official portal before 25 November 2026.\n"
+        "Registration for retention is mandatory for continuing hostellers."
+    )
+    tampered_fee = (
+        "All eligible undergraduate students must submit the hostel fee of Rs 9500 through the official portal before 25 November 2026.\n"
+        "Registration for retention is mandatory for continuing hostellers."
+    )
+    fee_label, _conf, fee_rat = model.classify(official_text, tampered_fee)
+    assert fee_label == "contradictory", (fee_label, fee_rat)
+
+    tampered_policy = (
+        "All eligible undergraduate students must submit the hostel fee of Rs 5000 through the official portal before 25 November 2026.\n"
+        "Registration for retention is optional for continuing hostellers."
+    )
+    pol_label, _pconf, pol_rat = model.classify(official_text, tampered_policy)
+    assert pol_label == "contradictory", (pol_label, pol_rat)
+
+
+def test_unrelated_long_notices_not_classified_contradictory_from_dates():
+    model = MockComparisonModel()
+    notice_a = (
+        "THAPAR INSTITUTE OF ENGINEERING AND TECHNOLOGY\n"
+        "NOTICE - Minor Specialization in Computer Science and Engineering for Non-CSE Branches\n"
+        "Dated: July 21, 2025\n"
+        "Students admitted in session 2024-25 interested in pursuing optional Minor courses in Algorithms, Database Management Systems, "
+        "Operating Systems, and Artificial Intelligence must register on the academic portal between 31 July 2025 and 4 August 2025."
+    )
+    notice_b = (
+        "Office of the Dean Student Affairs\n"
+        "NOTICE - Hostel Retention and Mess Fee Payment Schedule for Even Semester 2026-27\n"
+        "Date: 12 November 2026\n"
+        "Tejas Hall East Wing residents will be relocated for maintenance beginning 10 December 2026. "
+        "Retention charges for first year and second year hostellers open on 15 November 2026 through Fretbox App."
+    )
+    label, conf, rationale = model.classify(notice_a, notice_b)
+    assert label == "unresolved", (label, conf, rationale)
+    assert conf < 0.5
+
+
+def test_partial_page_screenshot_with_differing_dated_header_matches_physically():
+    model = MockComparisonModel()
+    full_official = (
+        "Issued by: Thapar Institute\n"
+        "Subject: Notice for Minor-in-ECE (VLSI Design)\n"
+        "Dated: August 13, 2026\n"
+        "The following Electronics based courses shall be offered as optional courses to all "
+        "students of Non-Electronics branches admitted in session 2025-2026 and 2024-2025 "
+        "(presently in 3rd or 5th semester). The courses shall be offered preferably during "
+        "regular semesters alongside mandatory core courses listed below.\n"
+        "Course table entries: UEC101 Digital Design, UEC202 Analog Circuits, UEC303 CMOS VLSI.\n"
+        "Apply by 22 August 2026. Final list displayed on 24 August 2026."
+    )
+    page1_scan = (
+        "THAPAR INSTITUTE OF ENGINEERING AND TECHNOLOGY\n"
+        "Dated: August 20, 2026\n"
+        "NOTICE\n"
+        "The following Electronics based courses shall be offered as optional courses to all "
+        "students of Non-Electronics branches admitted in session 2025-2026 and 2024-2025 "
+        "(presently in 3rd or 5th semester). The courses shall be offered preferably during "
+        "regular semesters alongside mandatory core courses listed below."
+    )
+    label, conf, rationale = model.classify(full_official, page1_scan)
+    assert label == "consistent", (label, conf, rationale)
+    assert conf >= 0.8

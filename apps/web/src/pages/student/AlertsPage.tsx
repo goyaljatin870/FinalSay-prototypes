@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
 import type { StudentFollows, StudentNotification, StudentNotificationPage } from '../../api/types'
@@ -17,22 +17,32 @@ export default function AlertsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<number | string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const load = useCallback(async () => {
     setError('')
+    setLoading(true)
     try {
       const [alertResponse, followsResponse] = await Promise.all([
         api.get<StudentNotificationPage>('/alerts', { params: { page, page_size: 20 } }),
         api.get<StudentFollows>('/alerts/follows'),
       ])
+      if (!mountedRef.current) return
       setNotifications(alertResponse.data.items)
       setUnread(alertResponse.data.unread_count)
       setTotal(alertResponse.data.total)
       setFollows(followsResponse.data)
     } catch (err) {
-      setError(errorMessage(err))
+      if (mountedRef.current) setError(errorMessage(err))
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [page])
 
@@ -41,7 +51,7 @@ export default function AlertsPage() {
   const addCategory = async (event: FormEvent) => {
     event.preventDefault()
     const label = category.trim()
-    if (!label) return
+    if (!label || busy !== null) return
     setBusy('category')
     setError('')
     try {
@@ -56,7 +66,9 @@ export default function AlertsPage() {
   }
 
   const removeCategory = async (id: number) => {
+    if (busy !== null) return
     setBusy(`category-${id}`)
+    setError('')
     try {
       await api.delete(`/alerts/categories/${id}`)
       await load()
@@ -68,7 +80,9 @@ export default function AlertsPage() {
   }
 
   const unfollowNotice = async (id: number) => {
+    if (busy !== null) return
     setBusy(id)
+    setError('')
     try {
       await api.delete(`/alerts/notices/${id}/follow`)
       await load()
@@ -81,11 +95,16 @@ export default function AlertsPage() {
   }
 
   const markRead = async (id: number) => {
+    if (busy !== null) return
+    const target = notifications.find((item) => item.id === id)
     setBusy(id)
+    setError('')
     try {
       await api.patch(`/alerts/${id}/read`)
-      setNotifications((current) => current.map((item) => item.id === id ? { ...item, read_at: new Date().toISOString() } : item))
-      setUnread((count) => Math.max(0, count - 1))
+      setNotifications((current) => current.map((item) => item.id === id ? { ...item, read_at: item.read_at ?? new Date().toISOString() } : item))
+      if (target && !target.read_at) {
+        setUnread((count) => Math.max(0, count - 1))
+      }
       window.dispatchEvent(new CustomEvent('finalsay-alerts-updated'))
     } catch (err) {
       setError(errorMessage(err))
@@ -95,7 +114,9 @@ export default function AlertsPage() {
   }
 
   const markAllRead = async () => {
+    if (busy !== null) return
     setBusy('all')
+    setError('')
     try {
       await api.patch('/alerts/read-all')
       const now = new Date().toISOString()
@@ -110,13 +131,22 @@ export default function AlertsPage() {
   }
 
   const dismiss = async (id: number) => {
+    if (busy !== null) return
     const item = notifications.find((notice) => notice.id === id)
     setBusy(id)
+    setError('')
     try {
       await api.delete(`/alerts/${id}`)
-      setNotifications((current) => current.filter((notice) => notice.id !== id))
+      const remaining = notifications.filter((notice) => notice.id !== id)
+      setNotifications(remaining)
+      setTotal((count) => Math.max(0, count - 1))
       if (item && !item.read_at) setUnread((count) => Math.max(0, count - 1))
       window.dispatchEvent(new CustomEvent('finalsay-alerts-updated'))
+      if (remaining.length === 0 && page > 1) {
+        setPage((current) => Math.max(1, current - 1))
+      } else {
+        await load()
+      }
     } catch (err) {
       setError(errorMessage(err))
     } finally {

@@ -113,7 +113,8 @@ def refresh_unknown_document_extractions(
 
             try:
                 prior_error_count = len(getattr(adapter, "errors", []))
-                if institution.scrape_type == "vtu_examination":
+                clean_path = urlsplit(source_url).path.lower()
+                if institution.scrape_type == "vtu_examination" and not clean_path.endswith(".pdf"):
                     raw = adapter.fetch_post(
                         source_url, notice.title or "", listing_text=""
                     )

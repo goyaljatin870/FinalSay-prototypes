@@ -430,6 +430,10 @@ class BenchmarkPair(Base):
         back_populates="pair", cascade="all, delete-orphan"
     )
 
+    __table_args__ = (
+        UniqueConstraint("submission_id", "official_id", name="uq_benchmark_pair_notices"),
+    )
+
 
 class BenchmarkAnnotation(Base):
     __tablename__ = "benchmark_annotation"

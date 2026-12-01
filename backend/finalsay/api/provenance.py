@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -48,10 +48,17 @@ def build_daily_root(
     db: Session = Depends(get_db),
 ) -> MerkleBuildResponse:
     day = (
-        payload.day
+        payload.day.strip()
         if payload and payload.day
         else datetime.now(timezone.utc).strftime("%Y-%m-%d")
     )
+    try:
+        date.fromisoformat(day)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="day must be YYYY-MM-DD",
+        ) from exc
     try:
         result = provenance.build_daily_merkle(db, day)
     except ValueError as exc:
@@ -82,6 +89,8 @@ def retry_root_anchor(
         )
         raise HTTPException(status_code=code, detail=str(exc)) from exc
     root = db.get(MerkleRoot, root_id)
+    if root is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="merkle root not found")
     db.commit()
     return _build_response(result, root.day)
 

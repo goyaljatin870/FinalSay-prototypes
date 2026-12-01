@@ -24,6 +24,8 @@ def institution_choices(db: Session = Depends(get_db)) -> list[InstitutionChoice
                 Notice.institution_id == Institution.id,
                 Notice.kind == "official",
                 Notice.is_current.is_(True),
+                Notice.admin_status == "active",
+                Notice.source_state == "active",
             ),
         )
         .where(Institution.active.is_(True), Institution.scrape_type != "fixture")

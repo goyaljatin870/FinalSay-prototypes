@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
-from threading import Event, Lock, local
+from threading import Event, Lock, Thread, local
 
 if sys.platform == "win32":
     import msvcrt
@@ -42,6 +42,8 @@ from finalsay.services.document_extraction_backfill import (
 from finalsay.services.ingestion import fetch_all
 
 _SCRAPE_LOCK = Lock()
+_SCHEDULER_THREAD_LOCK = Lock()
+_SCHEDULER_THREAD: Thread | None = None
 _DATABASE_LOCK = local()
 _POSTGRES_ADVISORY_LOCK_KEY = 0x46494E414C534159  # stable ASCII key: "FINALSAY"
 _SOURCE_RETRY_BASE_SECONDS = 300
@@ -257,6 +259,182 @@ def release_scrape_slot() -> None:
                 del _DATABASE_LOCK.file_descriptor
     finally:
         _SCRAPE_LOCK.release()
+
+
+def is_scrape_running() -> bool:
+    """Return True if a poll lock is currently held in this or another local process."""
+    if not _SCRAPE_LOCK.acquire(blocking=False):
+        return True
+    try:
+        if engine.dialect.name == "sqlite":
+            database_path = engine.url.database
+            if database_path and database_path != ":memory:":
+                absolute_path = os.path.abspath(database_path)
+                lock_name = hashlib.sha256(absolute_path.encode()).hexdigest()
+                lock_path = os.path.join(
+                    tempfile.gettempdir(), f"finalsay-scrape-{lock_name}.lock"
+                )
+                if os.path.exists(lock_path):
+                    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            return True
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    finally:
+                        os.close(fd)
+        return False
+    finally:
+        _SCRAPE_LOCK.release()
+
+
+def record_schedule_running(db: Session) -> ScrapeScheduleState:
+    """Persist that a source poll has started."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    state = db.get(ScrapeScheduleState, 1)
+    if state is None:
+        state = ScrapeScheduleState(id=1, status="running", next_scheduled_at=now)
+        db.add(state)
+    state.status = "running"
+    state.last_attempted_at = now
+    state.last_error = None
+    db.flush()
+    return state
+
+
+def record_schedule_result(
+    db: Session,
+    summary: dict,
+    extraction_refresh: dict | None,
+    interval_seconds: int,
+    logger: logging.Logger,
+) -> ScrapeScheduleState:
+    """Update persistent schedule state and error summary after any poll."""
+    extraction_summary = extraction_refresh or {"stored": 0, "errors": []}
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    state = db.get(ScrapeScheduleState, 1)
+    if state is None:
+        state = ScrapeScheduleState(id=1, status="idle")
+        db.add(state)
+        db.flush()
+
+    failure_streak = state.failure_streak or 0
+    if interval_seconds > 0 and _has_transient_source_errors(summary, extraction_summary):
+        failure_streak += 1
+        next_delay = _source_retry_delay(interval_seconds, failure_streak)
+        logger.warning(
+            "Source poll had transient errors; retrying in %d seconds (failure streak %d)",
+            next_delay,
+            failure_streak,
+        )
+    else:
+        failure_streak = 0
+        next_delay = interval_seconds
+
+    state.status = (
+        "partial"
+        if summary.get("errors") or extraction_summary.get("errors")
+        else "ok"
+    )
+    state.last_completed_at = now
+    state.failure_streak = failure_streak
+    state.next_scheduled_at = (
+        now + timedelta(seconds=next_delay) if interval_seconds > 0 else None
+    )
+    errors = [
+        f"{item.get('name') or item.get('slug')}: {item['error']}"
+        for item in summary.get("institutions", [])
+        if item.get("error")
+    ]
+    errors.extend(str(error) for error in extraction_summary.get("errors", []))
+    state.last_error = " | ".join(errors)[:4_000] or None
+    db.flush()
+    return state
+
+
+def start_background_scrape(interval_seconds: int, logger: logging.Logger) -> bool:
+    """Start an immediate one-off poll on a background thread; return False if busy."""
+    startup_done = Event()
+    outcome: dict[str, bool] = {"acquired": False}
+
+    def _worker() -> None:
+        acquired = False
+        try:
+            acquired = acquire_scrape_slot()
+            outcome["acquired"] = acquired
+        except Exception:  # noqa: BLE001
+            outcome["acquired"] = False
+            logger.exception("Could not acquire scrape lock for manual background poll")
+        finally:
+            startup_done.set()
+        if not acquired:
+            return
+
+        db = SessionLocal()
+        try:
+            record_schedule_running(db)
+            db.commit()
+            summary = fetch_all(db, include_fixtures=False, commit_each_source=True)
+            extraction_refresh = refresh_unknown_document_extractions(
+                db, per_institution=2
+            )
+            _persist_document_extraction_errors(db, extraction_refresh, logger)
+            configured = _configured_interval_seconds(interval_seconds)
+            record_schedule_result(db, summary, extraction_refresh, configured, logger)
+            db.commit()
+            logger.info(
+                "Manual background poll completed: created=%d modified=%d unchanged=%d errors=%d",
+                summary["created"],
+                summary["modified"],
+                summary["skipped"],
+                summary["errors"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.exception("Manual background poll failed")
+            try:
+                state = db.get(ScrapeScheduleState, 1)
+                if state is not None:
+                    now = datetime.now(timezone.utc).replace(tzinfo=None)
+                    state.status = "error"
+                    state.last_completed_at = now
+                    state.last_error = f"Source poll failed: {type(exc).__name__}: {str(exc)[:300]}"
+                    db.commit()
+            except Exception:
+                db.rollback()
+        finally:
+            db.close()
+            release_scrape_slot()
+
+    Thread(target=_worker, name="finalsay-manual-poll", daemon=True).start()
+    startup_done.wait(timeout=5.0)
+    return outcome["acquired"]
+
+
+def ensure_scheduler_started(
+    stop_event: Event, interval_seconds: int, logger: logging.Logger
+) -> Thread | None:
+    """Start the background scheduled poller once when interval > 0."""
+    global _SCHEDULER_THREAD
+    if interval_seconds <= 0:
+        return None
+    with _SCHEDULER_THREAD_LOCK:
+        if _SCHEDULER_THREAD is not None and _SCHEDULER_THREAD.is_alive():
+            return _SCHEDULER_THREAD
+        worker = Thread(
+            target=scheduled_scrape_loop,
+            args=(stop_event, interval_seconds, logger),
+            name="finalsay-notice-scraper",
+            daemon=True,
+        )
+        worker.start()
+        _SCHEDULER_THREAD = worker
+        logger.info("Scheduled notice polling enabled (every %d seconds)", interval_seconds)
+        return worker
 
 
 def scheduled_scrape_loop(stop_event: Event, interval_seconds: int, logger: logging.Logger) -> None:

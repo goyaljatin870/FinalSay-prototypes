@@ -16,17 +16,19 @@ _FORMATS = (
     "%Y-%m-%d",
     "%d %b %Y",
     "%d %B %Y",
+    "%d %b, %Y",
+    "%d %B, %Y",
     "%d-%m-%Y",
     "%d/%m/%Y",
     "%d.%m.%Y",
     "%b %d, %Y",
     "%B %d, %Y",
     "%b. %d, %Y",
-    "%B %d, %Y",
 )
 _DATE_TIME_SUFFIX = re.compile(r"\s+(?:\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]M)?|\d{1,2}\s+[AP]M)$", re.I)
 _LABEL_PREFIX = re.compile(r"^(?:published(?:\s+date)?|publication\s+date|date|dated)\s*[:\-]\s*", re.I)
 _ORDINAL_DAY = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b", re.I)
+_SEPT_RE = re.compile(r"\bSept\.?\b", re.I)
 
 
 def parse_publication_date(value: str | date | datetime | None) -> date | None:
@@ -42,6 +44,7 @@ def parse_publication_date(value: str | date | datetime | None) -> date | None:
     candidate = _LABEL_PREFIX.sub("", candidate).strip().rstrip(".,")
     candidate = _DATE_TIME_SUFFIX.sub("", candidate).strip().rstrip(".,")
     candidate = _ORDINAL_DAY.sub(r"\1", candidate)
+    candidate = _SEPT_RE.sub("Sep", candidate)
     if not candidate:
         return None
 

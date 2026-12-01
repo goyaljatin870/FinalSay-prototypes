@@ -434,7 +434,11 @@ def evaluate(split: str, model_name: str) -> dict:
     field_f1 = field_extraction_f1(gold_all, officials)
     kappa = benchmark_kappa()
 
-    model = MockComparisonModel() if model_name == "mock" else get_comparison_model()
+    model = (
+        MockComparisonModel()
+        if model_name == "mock"
+        else get_comparison_model(model_name)
+    )
 
     systems: dict[str, dict] = {}
 

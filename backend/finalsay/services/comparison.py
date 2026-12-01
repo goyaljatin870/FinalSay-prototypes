@@ -64,7 +64,7 @@ _TITLE_TOPIC_STOPWORDS = {
 }
 
 _SEMESTER_RE = re.compile(r"\b(even|odd)\s*(?:semester|sem)\b", re.IGNORECASE)
-_ACADEMIC_YEAR_RE = re.compile(r"\b(20\d{2})\s*[-–/]\s*(\d{2,4})\b")
+_ACADEMIC_YEAR_RE = re.compile(r"(?<!\d[-/])\b(20\d{2})\s*[-–/]\s*(\d{2,4})\b(?!\s*[-–/]\s*\d{1,2}\b)")
 _ACADEMIC_LEVEL_RE = re.compile(
     r"\b(1st|2nd|3rd|4th|first|second|third|fourth)(?:\s*-\s*|\s+)year\b",
     re.IGNORECASE,
@@ -96,18 +96,9 @@ def _likely_typed_claim(notice: Notice) -> bool:
         return True
     if submission_mode == "document":
         return False
-    text = notice.redacted_text or ""
-    if len(text) > 900 or notice.title:
-        return False
-    if re.search(r"\b(?:notice|notification|circular|ref(?:erence)?\s*(?:no|number)|"
-                 r"issued by|university|registrar|subject:)\b", text, re.IGNORECASE):
-        return False
-    return bool(re.search(
-        r"\b(?:deadline|due|payment|fee|exam|hostel|application|scholarship|"
-        r"admission|class|registration|rumou?r|heard|says|said)\b",
-        text,
-        re.IGNORECASE,
-    ))
+    from finalsay.services.extraction import looks_like_typed_claim
+
+    return looks_like_typed_claim(notice.redacted_text, title=notice.title)
 
 
 def _claim_context_score(submission: Notice, official: Notice) -> tuple[float, bool]:
@@ -175,7 +166,7 @@ def _claim_context_score(submission: Notice, official: Notice) -> tuple[float, b
             "3rd": ("3rd", "third"), "third": ("3rd", "third"),
             "4th": ("4th", "fourth"), "fourth": ("4th", "fourth"),
         }[level]
-        found_level = any(re.search(rf"\b{word}\s+year\b", content) for word in alternatives)
+        found_level = any(re.search(rf"\b{word}(?:\s*-\s*|\s+)year\b", content) for word in alternatives)
         score += 0.14 if found_level else -0.12
         if re.search(r"\b(?:ug|undergraduate)\b", query):
             score += 0.10 if re.search(r"\b(?:ug|undergraduate)\b", content) else -0.08
@@ -258,7 +249,7 @@ def _candidate_conflicts_with_claim(submission: Notice, official: Notice) -> boo
             scoped = re.search(r"\b(?:pg|postgraduate|phd)\b", content)
         else:
             scoped = None
-        if scoped and not any(re.search(rf"\b{word}\s+year\b", content) for word in words):
+        if scoped and not any(re.search(rf"\b{word}(?:\s*-\s*|\s+)year\b", content) for word in words):
             return True
 
     # A hostel payment deadline in a retention claim is not interchangeable
@@ -370,7 +361,16 @@ def _claim_schedule_check(submission: Notice, official: Notice) -> tuple[str | N
     claim = submission.redacted_text or ""
     if not _DEADLINE_INTENT_RE.search(claim):
         return None, None
-    official_text = "\n".join((official.title or "", official.redacted_text or "", official.action or ""))
+    official_text = "\n".join(
+        part
+        for part in (
+            official.title or "",
+            official.redacted_text or "",
+            official.action or "",
+            getattr(official, "supplemental_extracted_text", "") or "",
+        )
+        if part
+    )
     semester = _SEMESTER_RE.search(claim)
     if semester:
         source_semesters = {match.group(1).casefold() for match in _SEMESTER_RE.finditer(official_text)}
@@ -411,14 +411,14 @@ def _claim_schedule_check(submission: Notice, official: Notice) -> tuple[str | N
     )
     from finalsay.models_iface.semantic_model import _MONTHS
     month_names = {month: name.title() for name, month in _MONTHS.items() if len(name) > 3}
-    ordered_dates = sorted(official_dates)
-    if len(ordered_dates) == 2 and ordered_dates[1][0] - ordered_dates[0][0] > 6:
+    ordered_dates = sorted(official_dates, key=lambda d: (d[2] or 0, d[0], d[1]))
+    if len(ordered_dates) == 2 and ordered_dates[1][0] - ordered_dates[0][0] > 6 and (ordered_dates[0][2] or 0) == (ordered_dates[1][2] or 0):
         ordered_dates.reverse()
     observed = " to ".join(
         f"{day} {month_names.get(month, str(month))}{f' {year}' if year else ''}"
         for month, day, year in ordered_dates
     )
-    category_scope = "The notice does not specify a girls-only rule." if re.search(r"\bgirls?\b", claim, re.I) and not re.search(r"\bgirls?\b", official.redacted_text or "", re.I) else ""
+    category_scope = "The notice does not specify a girls-only rule." if re.search(r"\bgirls?\b", claim, re.I) and not re.search(r"\bgirls?\b", official_text, re.I) else ""
     claim_month, claim_day = claim_month_day
     year_by_date = {
         (month, day): year
@@ -651,7 +651,9 @@ class Candidate:
 
 
 def retrieve_candidates(
-    db: Session, submission: Notice, top_k: int = TOP_K,
+    db: Session,
+    submission: Notice,
+    top_k: int = TOP_K,
     model: ComparisonModel | None = None,
 ) -> list[Candidate]:
     """Return top-K relevant official notices using semantic or lexical ranking."""
@@ -660,7 +662,10 @@ def retrieve_candidates(
         # parser; recover the title from their already-redacted stored text.
         from finalsay.services.ingestion import _extract_title
 
-        submission.title = _extract_title(submission.redacted_text)
+        recovered_title = _extract_title(submission.redacted_text)
+        if recovered_title:
+            submission.title = recovered_title
+    effective_submission_title = submission.title
 
     query = select(Notice).where(
         Notice.kind == "official",
@@ -713,15 +718,18 @@ def retrieve_candidates(
             ranked = None
         if ranked is not None:
             minimum = get_settings().semantic_candidate_threshold
+            non_conflicting = [
+                (notice, rank_score, similarity)
+                for notice, rank_score, similarity in ranked
+                if not _candidate_conflicts_with_claim(submission, notice)
+            ]
             title_scores = {
-                notice.id: _title_topic_similarity(submission.title, notice.title)
-                for notice, _rank_score, _similarity in ranked
+                notice.id: _title_topic_similarity(effective_submission_title, notice.title)
+                for notice, _rank_score, _similarity in non_conflicting
             }
             strong_title_matches = any(score >= 0.45 for score in title_scores.values())
             candidates = []
-            for notice, rank_score, similarity in ranked:
-                if _candidate_conflicts_with_claim(submission, notice):
-                    continue
+            for notice, rank_score, similarity in non_conflicting:
                 title_similarity = title_scores[notice.id]
                 context_score, has_topic = (
                     _claim_context_score(submission, notice)
@@ -762,7 +770,7 @@ def retrieve_candidates(
         if _candidate_conflicts_with_claim(submission, official):
             continue
         score = _overlap(sub_tokens, _tokens(_submission_text(official)))
-        title_similarity = _title_topic_similarity(submission.title, official.title)
+        title_similarity = _title_topic_similarity(effective_submission_title, official.title)
         score = 0.45 * score + 0.55 * title_similarity if title_similarity > 0 else score
         if _likely_typed_claim(submission):
             context_score, _has_topic = _claim_context_score(submission, official)
@@ -893,7 +901,7 @@ def classify_submission(
                 from finalsay.models_iface.semantic_model import _MONTHS
                 rendered = ", ".join(
                     f"{day} {next((name.title() for name, number in _MONTHS.items() if number == month and len(name) > 3), str(month))}{f' {year}' if year else ''}"
-                    for month, day, year in sorted(dates)
+                    for month, day, year in sorted(dates, key=lambda d: (d[2] or 0, d[0], d[1]))
                 )
                 evidence.append(f"Schedule evidence for {category}: {rendered}.")
             evidence.append(
@@ -914,20 +922,28 @@ def classify_submission(
             evidence.append("Claim check: no sufficiently specific official evidence was identified for this claim.")
             gated = True
         else:
-            sub_norm = re.sub(r"\s+", " ", submission.redacted_text or "").strip()
-            best_norm = re.sub(r"\s+", " ", best.redacted_text or "").strip()
+            from finalsay.models_iface.comparison_model import _strip_posted_headers
+
+            sub_body_raw = _strip_posted_headers(submission.redacted_text or "")
+            best_source_text = best.redacted_text or ""
+            supplemental = getattr(best, "supplemental_extracted_text", "") or ""
+            if supplemental and len(_strip_posted_headers(best_source_text)) < len(supplemental):
+                best_source_text = supplemental
+            best_body_raw = _strip_posted_headers(best_source_text)
+            sub_norm = re.sub(r"\s+", " ", sub_body_raw).strip()
+            best_norm = re.sub(r"\s+", " ", best_body_raw).strip()
             has_contradict_words = bool(re.search(r"\b(cancel|postpon|reschedul|delay|extend|fake|rumou?r)", sub_norm.lower()))
 
-            if sub_norm and best_norm and (sub_norm == best_norm or ((sub_norm in best_norm or best_norm in sub_norm) and not has_contradict_words)):
+            if sub_norm and best_norm and sub_norm == best_norm and not has_contradict_words:
                 label, confidence, rationale = (
                     "consistent",
-                    0.99 if sub_norm == best_norm else 0.88,
-                    "The submitted notice text matches the readable official notice." if sub_norm == best_norm else "The submitted notice text is contained in the readable official notice.",
+                    0.99,
+                    "The submitted notice body matches the readable official notice.",
                 )
                 gated = False
                 student_verdict = "CONFIRMED"
-                student_summary = "The text in your copy is the same as the readable official notice." if sub_norm == best_norm else "No important difference was found in the readable official notice."
-                evidence.append("Exact match: submitted text matches the official notice." if sub_norm == best_norm else "Content match: submitted text is contained in the official notice.")
+                student_summary = "The physical text in your copy matches the readable official notice."
+                evidence.append("Physical match: submitted notice body is identical to the official notice (portal header/posted metadata excluded).")
             else:
                 detailed = getattr(model, "classify_with_evidence", None)
                 try:
@@ -970,8 +986,8 @@ def classify_submission(
                 for category, (official_dates, submitted_dates) in sorted(schedule_conflicts.items()):
                     evidence.append(
                         f"Date safety check ({category}): official notice contains "
-                        f"{sorted(official_dates)}; submitted notice contains "
-                        f"{sorted(submitted_dates)}."
+                        f"{sorted(official_dates, key=lambda d: (d[2] or 0, d[0], d[1]))}; submitted notice contains "
+                        f"{sorted(submitted_dates, key=lambda d: (d[2] or 0, d[0], d[1]))}."
                     )
                 if _official_revision_explains_conflict(best, submission, schedule_conflicts):
                     label = "superseded"
@@ -979,6 +995,7 @@ def classify_submission(
                         "The current official notice explicitly revises a schedule "
                         "date in the submitted copy. The submitted notice is superseded."
                     )
+                    student_verdict = student_verdict_for(submission, best, label, rationale)
                 else:
                     rationale = (
                         "The model found the notices semantically similar, but their "
@@ -987,6 +1004,7 @@ def classify_submission(
                     )
                     label = "unresolved"
                     gated = True
+                    student_verdict = "NEEDS_MANUAL_VERIFICATION"
 
         if _has_listing_only_evidence(best):
             evidence.append(
@@ -1013,7 +1031,30 @@ def classify_submission(
             gated = True
 
         if student_verdict == "NEEDS_MANUAL_VERIFICATION":
-            student_verdict = student_verdict_for(submission, best, label, rationale)
+            if (
+                best_score is not None
+                and best_score == 0.0
+                and candidates
+                and candidates[0].semantic_similarity is None
+                and label == "unresolved"
+                and not _likely_typed_claim(submission)
+                and "threshold" not in rationale.lower()
+            ):
+                student_verdict = "NOT_FOUND"
+                student_summary = "No notice in your selected college shared matching subject content with your submission."
+            else:
+                student_verdict = student_verdict_for(submission, best, label, rationale)
+
+    prior_open_cases = db.scalars(
+        select(ReviewCase)
+        .join(RelationEdge, RelationEdge.id == ReviewCase.edge_id)
+        .where(
+            RelationEdge.src_notice_id == submission.id,
+            ReviewCase.status == "open",
+        )
+    ).all()
+    for old_case in prior_open_cases:
+        old_case.status = "superseded"
 
     status = "unresolved" if label == "unresolved" else "auto"
     edge = RelationEdge(

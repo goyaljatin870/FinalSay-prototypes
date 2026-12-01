@@ -2,23 +2,55 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import re
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
-
-_EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, TypeAdapter, ValidationError
 
 
-def _validate_app_email(val: str) -> str:
+def _ensure_utc(val: datetime | None) -> datetime | None:
+    if val is not None and val.tzinfo is None:
+        return val.replace(tzinfo=timezone.utc)
+    return val
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_ensure_utc)]
+
+_EMAIL_ADAPTER = TypeAdapter(EmailStr)
+_LOCAL_EMAIL_REGEX = re.compile(
+    r"^[a-zA-Z0-9_.+-]+@(?:localhost|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:local|internal))$"
+)
+
+
+def normalize_email_address(val: str) -> str:
+    """Validate and canonicalize an application email address."""
     cleaned = str(val).strip().lower()
-    if not _EMAIL_REGEX.match(cleaned):
-        raise ValueError("Invalid email address format")
-    return cleaned
+    if not cleaned or len(cleaned) > 255:
+        raise ValueError("provide a valid email address")
+    if _LOCAL_EMAIL_REGEX.match(cleaned):
+        return cleaned
+    try:
+        return str(_EMAIL_ADAPTER.validate_python(cleaned)).lower()
+    except ValidationError as exc:
+        raise ValueError("provide a valid email address") from exc
 
 
-AppEmail = Annotated[str, AfterValidator(_validate_app_email)]
+def _strip_string(val: object) -> object:
+    if isinstance(val, str):
+        return val.strip()
+    return val
+
+
+def _strip_optional_string(val: object) -> object:
+    if isinstance(val, str):
+        return val.strip() or None
+    return val
+
+
+AppEmail = Annotated[str, AfterValidator(normalize_email_address)]
+CleanStr = Annotated[str, BeforeValidator(_strip_string)]
+CleanOptionalStr = Annotated[str | None, BeforeValidator(_strip_optional_string)]
 
 
 class HealthResponse(BaseModel):
@@ -31,18 +63,13 @@ class UserRegister(BaseModel):
     # No ``role`` field: public self-registration always creates a student
     # account. Privileged roles are provisioned only by trusted operator tools.
     email: AppEmail
-    password: str = Field(min_length=6)
-    display_name: str | None = None
+    password: str = Field(min_length=6, max_length=200)
+    display_name: CleanOptionalStr = Field(default=None, max_length=120)
     institution_id: int | None = None
 
 
 class StudentInstitutionUpdate(BaseModel):
     institution_id: int
-
-
-class UserLogin(BaseModel):
-    email: AppEmail
-    password: str
 
 
 class Token(BaseModel):
@@ -85,8 +112,8 @@ class MerkleBuildResponse(BaseModel):
     anchor_issuer_address: str | None = None
     anchor_issuer_id: str | None = None
     anchor_batch_id: str | None = None
-    anchor_timestamp: datetime | None = None
-    anchor_submitted_at: datetime | None = None
+    anchor_timestamp: UtcDatetime | None = None
+    anchor_submitted_at: UtcDatetime | None = None
     anchor_status: str = "local"
     anchor_error: str | None = None
     leaf_count: int
@@ -109,7 +136,7 @@ class NoticeDocumentExtractionOut(BaseModel):
     extracted_text_sha256: str
     extraction_quality: str
     extraction_method: str
-    extracted_at: datetime
+    extracted_at: UtcDatetime
 
 class ComparisonResponse(BaseModel):
     submission_id: int
@@ -165,14 +192,14 @@ class NoticeSummary(BaseModel):
     source_key: str | None = None
     extraction_quality: str = "unknown"
     source_state: str = "active"
-    source_last_seen_at: datetime | None = None
-    source_removed_at: datetime | None = None
+    source_last_seen_at: UtcDatetime | None = None
+    source_removed_at: UtcDatetime | None = None
     admin_status: str = "active"
     version_no: int = 1
     is_current: bool = True
     previous_version_id: int | None = None
     sha256: str | None = None
-    retrieved_at: datetime | None = None
+    retrieved_at: UtcDatetime | None = None
 
 
 class NoticeDetail(NoticeSummary):
@@ -194,7 +221,7 @@ class NoticeMonthCount(BaseModel):
 
 class FollowedNoticeOut(BaseModel):
     notice: NoticeSummary
-    followed_at: datetime
+    followed_at: UtcDatetime
 
 
 class CategoryFollowOut(BaseModel):
@@ -204,11 +231,11 @@ class CategoryFollowOut(BaseModel):
     institution_id: int
     category_key: str
     category_label: str
-    created_at: datetime
+    created_at: UtcDatetime
 
 
 class CategoryFollowCreate(BaseModel):
-    category_label: str = Field(min_length=2, max_length=120)
+    category_label: CleanStr = Field(min_length=2, max_length=120)
 
 
 class StudentNotificationOut(BaseModel):
@@ -221,8 +248,8 @@ class StudentNotificationOut(BaseModel):
     notice_title: str | None = None
     previous_notice_title: str | None = None
     source_url: str | None = None
-    created_at: datetime
-    read_at: datetime | None = None
+    created_at: UtcDatetime
+    read_at: UtcDatetime | None = None
     old_value: str | None = None
     new_value: str | None = None
 
@@ -260,11 +287,6 @@ class CandidateOut(BaseModel):
 
 # --- Ingestion ---
 
-class SubmitTextRequest(BaseModel):
-    text: str = Field(min_length=1)
-    institution_id: int | None = None
-
-
 class FetchResponse(BaseModel):
     created: int
     modified: int = 0
@@ -277,9 +299,9 @@ class FetchResponse(BaseModel):
 class ScrapeScheduleOut(BaseModel):
     interval_seconds: int
     status: str = "idle"
-    last_attempted_at: datetime | None = None
-    last_completed_at: datetime | None = None
-    next_scheduled_at: datetime | None = None
+    last_attempted_at: UtcDatetime | None = None
+    last_completed_at: UtcDatetime | None = None
+    next_scheduled_at: UtcDatetime | None = None
     last_error: str | None = None
 
 
@@ -290,7 +312,7 @@ class ScrapeScheduleUpdate(BaseModel):
 class AdminNoticeOut(NoticeSummary):
     redacted_text: str | None = None
     admin_review_note: str | None = None
-    admin_reviewed_at: datetime | None = None
+    admin_reviewed_at: UtcDatetime | None = None
     admin_reviewed_by: int | None = None
 
 
@@ -303,37 +325,37 @@ class AdminNoticePage(BaseModel):
 
 class AdminNoticeReviewUpdate(BaseModel):
     status: Literal["active", "flagged", "archived", "rejected"]
-    note: str | None = Field(default=None, max_length=1_000)
+    note: CleanOptionalStr = Field(default=None, max_length=1_000)
 
 
 class AdminOfficialNoticeWrite(BaseModel):
     institution_id: int = Field(ge=1)
-    title: str = Field(min_length=3, max_length=500)
-    text: str = Field(min_length=1, max_length=100_000)
-    source_url: str | None = Field(default=None, max_length=500)
-    published_date: str | None = Field(default=None, max_length=80)
+    title: CleanStr = Field(min_length=3, max_length=500)
+    text: CleanStr = Field(min_length=1, max_length=100_000)
+    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    published_date: CleanOptionalStr = Field(default=None, max_length=80)
 
 
 class AdminOfficialNoticeRevision(BaseModel):
-    title: str | None = Field(default=None, min_length=3, max_length=500)
-    text: str = Field(min_length=1, max_length=100_000)
-    source_url: str | None = Field(default=None, max_length=500)
-    published_date: str | None = Field(default=None, max_length=80)
+    title: CleanOptionalStr = Field(default=None, min_length=3, max_length=500)
+    text: CleanStr = Field(min_length=1, max_length=100_000)
+    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    published_date: CleanOptionalStr = Field(default=None, max_length=80)
 
 
 class InstitutionCreate(BaseModel):
-    name: str
-    slug: str
-    source_url: str | None = None
-    scrape_type: str = "generic_html"
+    name: CleanStr = Field(min_length=1, max_length=255)
+    slug: CleanStr = Field(min_length=1, max_length=100)
+    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    scrape_type: CleanStr = Field(default="generic_html", min_length=1, max_length=50)
     scrape_enabled: bool = False
     active: bool = True
 
 
 class InstitutionUpdate(BaseModel):
-    name: str | None = None
-    source_url: str | None = None
-    scrape_type: str | None = None
+    name: CleanOptionalStr = Field(default=None, min_length=1, max_length=255)
+    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    scrape_type: CleanOptionalStr = Field(default=None, min_length=1, max_length=50)
     scrape_enabled: bool | None = None
     active: bool | None = None
 
@@ -350,7 +372,7 @@ class InstitutionOut(BaseModel):
     active: bool
     backfill_complete: bool = False
     backfill_cursor: str | None = None
-    last_successful_fetch: datetime | None = None
+    last_successful_fetch: UtcDatetime | None = None
     last_successful_created: int = 0
     last_successful_modified: int = 0
     last_successful_unchanged: int = 0
@@ -387,17 +409,17 @@ class ScrapeRunOut(BaseModel):
     modified: int
     unchanged: int
     error: str | None = None
-    started_at: datetime | None = None
-    completed_at: datetime | None = None
+    started_at: UtcDatetime | None = None
+    completed_at: UtcDatetime | None = None
 
 
 # --- Issuer ---
 
 class IssuerPublishRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: CleanStr = Field(min_length=1, max_length=100_000)
     institution_id: int | None = None
-    institution_slug: str | None = None
-    source_url: str | None = None
+    institution_slug: CleanOptionalStr = Field(default=None, max_length=100)
+    source_url: CleanOptionalStr = Field(default=None, max_length=500)
 
 
 # --- Reviewer ---
@@ -464,7 +486,7 @@ class BenchmarkCandidateOut(BaseModel):
     institution_name: str
     submission_title: str | None = None
     official_title: str | None = None
-    submission_created_at: datetime
+    submission_created_at: UtcDatetime
     official_published_date: str | None = None
 
 

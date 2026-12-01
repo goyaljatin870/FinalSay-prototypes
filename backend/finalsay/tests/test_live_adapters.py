@@ -1043,3 +1043,96 @@ def test_generic_scraper_allows_public_https_and_extracts_notices(monkeypatch):
     assert len(notices) == 1
     assert notices[0].metadata["title"] == "Final Examination Schedule 2026"
     assert notices[0].source_url == "https://newuniv.edu.in/docs/exam_schedule.pdf"
+
+
+def test_generic_scraper_filters_nav_links_and_handles_304_without_errors(monkeypatch):
+    import finalsay.adapters.live as live
+    from finalsay.adapters.live import GenericHtmlNoticeAdapter
+
+    adapter = GenericHtmlNoticeAdapter(
+        "new-univ",
+        "New University",
+        "https://newuniv.edu.in/notices",
+        {"newuniv.edu.in"},
+    )
+    nav_links = "".join(f'<a href="/page-{i}">Nav {i}</a>' for i in range(60))
+    html_bytes = (
+        f"<html><body>{nav_links}"
+        '<a href="/docs/unchanged.pdf">Unchanged Schedule</a>'
+        '<a href="/docs/latest.pdf">Latest Schedule</a>'
+        "</body></html>"
+    ).encode()
+    adapter.document_validators["https://newuniv.edu.in/docs/unchanged.pdf"] = {
+        "etag": '"e1"',
+        "last_modified": None,
+    }
+
+    class FakeClient:
+        def get(self, url, _max, **_kw):
+            if url == "https://newuniv.edu.in/notices":
+                return url, {"Content-Type": "text/html"}, html_bytes
+            if url.endswith("unchanged.pdf"):
+                raise SourceNotModified(url)
+            return url, {"Content-Type": "application/pdf"}, b"%PDF-1.4 fake"
+
+    adapter.client = FakeClient()
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Official notice body")
+
+    notices = adapter.fetch()
+    assert adapter.errors == []
+    assert adapter.source_listing_count == 2
+    assert adapter.not_modified_count == 1
+    assert len(notices) == 1
+    assert notices[0].source_url == "https://newuniv.edu.in/docs/latest.pdf"
+
+
+def test_validate_scrape_config_skips_dns_when_resolve_host_false(monkeypatch):
+    import finalsay.adapters.live as live
+
+    monkeypatch.setattr(
+        live,
+        "_host_is_public",
+        lambda _host: (_ for _ in ()).throw(AssertionError("DNS must not run when resolve_host=False")),
+    )
+    live.validate_scrape_config(
+        "vtu_examination", "https://vtu.ac.in/category/examination/", resolve_host=False
+    )
+    live.validate_scrape_config(
+        "generic_html", "https://customcollege.edu/notices", resolve_host=False
+    )
+
+
+def test_document_timeout_falls_back_to_listing_only_without_poll_failure():
+    url = "https://vtu.ac.in/wp-content/uploads/2026/12/slow.pdf"
+    adapter = VtuExaminationAdapter(
+        "vtu", "VTU", "https://vtu.ac.in/category/examination/", {"vtu.ac.in"}
+    )
+
+    class TimeoutClient:
+        def get(self, _target, _limit, **_kwargs):
+            raise SourceFetchError("request failed: The read operation timed out")
+
+    adapter.client = TimeoutClient()
+    notice = adapter._document(url, "Slow Timetable")
+    assert notice is not None
+    assert notice.metadata["extraction_quality"] == "listing_only"
+    assert adapter.errors == []
+
+
+def test_soft_404_html_on_pdf_is_skipped_and_deadline_not_treated_as_pub_date():
+    import finalsay.adapters.live as live
+
+    url = "https://vtu.ac.in/wp-content/uploads/2026/12/missing.pdf"
+    adapter = VtuExaminationAdapter(
+        "vtu", "VTU", "https://vtu.ac.in/category/examination/", {"vtu.ac.in"}
+    )
+
+    class Soft404Client:
+        def get(self, target, _limit, **_kwargs):
+            return target, {"Content-Type": "text/html"}, b"<!DOCTYPE html><html><title>404 Not Found</title></html>"
+
+    adapter.client = Soft404Client()
+    notice = adapter._document(url, "Missing Notice")
+    assert notice is None
+    assert any("skipped unsupported notice attachment" in err for err in adapter.errors)
+    assert live._publication_date("Last date for submission: 15.11.2026") is None

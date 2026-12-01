@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
 import { api, errorMessage } from '../api/client'
 import type { InstitutionChoice } from '../api/types'
 
 export default function RegisterPage() {
-  const { register } = useAuth()
+  const { user, loading, register } = useAuth()
   const navigate = useNavigate()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -18,16 +18,34 @@ export default function RegisterPage() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    let cancelled = false
     api
       .get<InstitutionChoice[]>('/institutions')
-      .then((res) => setInstitutions(res.data))
-      .catch((err) => setInstitutionLoadError(errorMessage(err)))
-      .finally(() => setLoadingInstitutions(false))
+      .then((res) => {
+        if (!cancelled) setInstitutions(res.data)
+      })
+      .catch((err) => {
+        if (!cancelled) setInstitutionLoadError(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInstitutions(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
+
+  if (!loading && user) {
+    return <Navigate to="/" replace />
+  }
 
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
     if (busy) return
+    if (!displayName.trim() || !email.trim()) {
+      setError('Display name and email are required.')
+      return
+    }
     setError('')
     setBusy(true)
     try {
@@ -82,9 +100,9 @@ export default function RegisterPage() {
               required
             />
           </label>
-          <label>
-            College
-            {institutions.length > 0 ? (
+          {institutions.length > 0 ? (
+            <label>
+              College
               <select
                 value={institutionId}
                 onChange={(ev) => setInstitutionId(ev.target.value)}
@@ -100,17 +118,20 @@ export default function RegisterPage() {
                   </option>
                 ))}
               </select>
-            ) : (
+            </label>
+          ) : (
+            <div>
+              <span className="muted">College</span>
               <div className="institution-empty">
                 {loadingInstitutions
                   ? 'Loading supported colleges…'
                   : 'College selection will appear once an official source is configured.'}
               </div>
-            )}
-          </label>
+            </div>
+          )}
           {institutionLoadError && <p className="error" role="alert">{institutionLoadError}</p>}
           {error && <p className="error" role="alert">{error}</p>}
-          <button type="submit" disabled={busy}>
+          <button type="submit" disabled={busy || loadingInstitutions}>
             {busy ? 'Creating…' : 'Create account'}
           </button>
         </form>

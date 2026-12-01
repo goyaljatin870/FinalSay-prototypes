@@ -224,14 +224,15 @@ def notice_versions(
     ensure_notice_access(notice, current_user)
     if not notice.source_key:
         return [notice]
+    version_query = select(Notice).where(
+        Notice.kind == notice.kind,
+        Notice.institution_id == notice.institution_id,
+        Notice.source_key == notice.source_key,
+    )
+    if notice.kind == "official" and current_user.role != "admin":
+        version_query = version_query.where(Notice.admin_status.notin_(("rejected", "flagged")))
     versions = db.scalars(
-        select(Notice)
-        .where(
-            Notice.kind == notice.kind,
-            Notice.institution_id == notice.institution_id,
-            Notice.source_key == notice.source_key,
-        )
-        .order_by(Notice.version_no.asc(), Notice.id.asc())
+        version_query.order_by(Notice.version_no.asc(), Notice.id.asc())
     ).all()
     return list(versions)
 

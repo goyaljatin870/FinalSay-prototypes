@@ -14,7 +14,15 @@ export default function ProtectedRoute({ children, roles }: Props) {
   const location = useLocation()
 
   if (loading) return <p className="muted">Loading…</p>
-  if (!user) return <Navigate to="/login" state={{ from: location.pathname }} replace />
+  if (!user) {
+    return (
+      <Navigate
+        to="/login"
+        state={{ from: `${location.pathname}${location.search}` }}
+        replace
+      />
+    )
+  }
   if (
     user.role === 'student' &&
     user.institution_id === null &&

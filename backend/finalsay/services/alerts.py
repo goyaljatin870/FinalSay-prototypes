@@ -39,11 +39,13 @@ _SUPERSEDES = re.compile(
 _TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
 _GENERIC_CATEGORY_WORDS = {"notice", "notices", "department", "dept", "and", "of", "the"}
 _CATEGORY_ALIASES = {
-    "examination": {"examination", "examinations", "exam", "exams", "timetable", "date sheet"},
+    "examination": {"examination", "examinations", "exam", "exams", "timetable", "datesheet", "date sheet"},
     "academic": {"academic", "academics", "semester", "course", "curriculum", "class"},
     "fee": {"fee", "fees", "payment", "tuition", "dues"},
     "placement": {"placement", "placements", "career", "recruitment", "internship"},
     "admission": {"admission", "admissions", "application", "enrollment", "enrolment"},
+    "hostel": {"hostel", "hostels", "retention", "allotment", "mess"},
+    "scholarship": {"scholarship", "scholarships", "fellowship", "stipend"},
 }
 
 
@@ -68,29 +70,44 @@ def _notice_text(notice: Notice) -> str:
     )
 
 
+def _canonical_category(tokens: list[str] | set[str]) -> str | None:
+    sorted_phrase = " ".join(sorted(tokens))
+    single = next(iter(tokens)) if len(tokens) == 1 else None
+    for canonical, aliases in _CATEGORY_ALIASES.items():
+        if sorted_phrase in aliases or (single is not None and single in aliases):
+            return canonical
+    return None
+
+
 def category_key(label: str) -> str:
     tokens = [
         token for token in _TOKEN_RE.findall(label.casefold())
         if token not in _GENERIC_CATEGORY_WORDS
     ]
-    for canonical, aliases in _CATEGORY_ALIASES.items():
-        if len(tokens) == 1 and tokens[0] in {
-            alias for alias in aliases if " " not in alias
-        }:
-            tokens = [canonical]
-            break
+    canonical = _canonical_category(tokens)
+    if canonical is not None:
+        tokens = [canonical]
     return "-".join(tokens)[:120]
 
 
 def category_matches(label: str, notice: Notice) -> bool:
     """Conservative phrase/token match against stored title and notice text."""
-    source_tokens = set(_TOKEN_RE.findall(_notice_text(notice).casefold()))
+    notice_body = _notice_text(notice).casefold()
+    source_tokens = set(_TOKEN_RE.findall(notice_body))
     category_tokens = set(_TOKEN_RE.findall(label.casefold())) - _GENERIC_CATEGORY_WORDS
     if not category_tokens:
         return False
-    canonical = " ".join(sorted(category_tokens))
-    if canonical in _CATEGORY_ALIASES:
-        return bool(source_tokens.intersection(_CATEGORY_ALIASES[canonical]))
+    canonical = _canonical_category(category_tokens)
+    if canonical is not None:
+        aliases = _CATEGORY_ALIASES[canonical]
+        single_aliases = {alias for alias in aliases if " " not in alias}
+        if source_tokens.intersection(single_aliases):
+            return True
+        return any(
+            re.search(rf"\b{re.escape(alias)}\b", notice_body)
+            for alias in aliases
+            if " " in alias
+        )
     return category_tokens.issubset(source_tokens)
 
 
@@ -106,10 +123,14 @@ def _change_values(previous: Notice, current: Notice) -> tuple[str | None, str |
             return label, old_value.strip(), new_value.strip()
 
     currency = re.compile(r"(?:₹|\bINR\b|\bRs\.?\s*)\s*[\d,]+(?:\.\d{1,2})?", re.IGNORECASE)
-    old_amounts = currency.findall(_notice_text(previous))
-    new_amounts = currency.findall(_notice_text(current))
+    old_amounts = [item.strip() for item in currency.findall(_notice_text(previous))]
+    new_amounts = [item.strip() for item in currency.findall(_notice_text(current))]
     if old_amounts and new_amounts and old_amounts != new_amounts:
-        return "fee amount", old_amounts[0].strip(), new_amounts[0].strip()
+        for old_amt, new_amt in zip(old_amounts, new_amounts):
+            if old_amt != new_amt:
+                return "fee amount", old_amt, new_amt
+        idx = min(len(old_amounts), len(new_amounts)) - 1
+        return "fee amount", old_amounts[idx], new_amounts[idx]
     return None, None, None
 
 
@@ -133,8 +154,8 @@ def _canonical_notice_text(value: str) -> str:
         year = parsed.year if has_year else "unspecified"
         return f"date{parsed.month:02d}{parsed.day:02d}{year}"
 
-    dates_normalized = _DATE_RE.sub(canonical_date, value.casefold())
-    dates_normalized = re.sub(r"\b(\d+)(?:st|nd|rd|th)\b", r"\1", dates_normalized)
+    no_ordinals = re.sub(r"\b(\d+)(?:st|nd|rd|th)\b", r"\1", value.casefold())
+    dates_normalized = _DATE_RE.sub(canonical_date, no_ordinals)
     return "".join(_TOKEN_RE.findall(dates_normalized))
 
 
@@ -183,6 +204,16 @@ def _insert_notification(
             db.add(StudentNotification(**values))
 
 
+def _dedupe_follows_by_user(follows: list[NoticeFollow]) -> list[NoticeFollow]:
+    seen_users: set[int] = set()
+    unique: list[NoticeFollow] = []
+    for follow in follows:
+        if follow.user_id not in seen_users:
+            seen_users.add(follow.user_id)
+            unique.append(follow)
+    return unique
+
+
 def _followed_notices(db: Session, current: Notice, previous: Notice | None = None) -> list[NoticeFollow]:
     if previous is None:
         return []
@@ -194,10 +225,11 @@ def _followed_notices(db: Session, current: Notice, previous: Notice | None = No
                 Notice.institution_id == current.institution_id,
                 Notice.source_key == current.source_key,
             )
+            .order_by(NoticeFollow.id)
         )
     else:
         query = select(NoticeFollow).where(NoticeFollow.notice_id == previous.id)
-    return list(db.scalars(query).all())
+    return _dedupe_follows_by_user(list(db.scalars(query).all()))
 
 
 def _followed_subscribers_for_related_notice(db: Session, current: Notice) -> list[tuple[NoticeFollow, Notice]]:
@@ -205,21 +237,28 @@ def _followed_subscribers_for_related_notice(db: Session, current: Notice) -> li
         return []
     current_terms = set(_TOKEN_RE.findall(_notice_text(current).casefold()))
     results: list[tuple[NoticeFollow, Notice]] = []
+    seen_users: set[int] = set()
     follows = db.execute(
         select(NoticeFollow, Notice)
         .join(Notice, Notice.id == NoticeFollow.notice_id)
         .where(
             Notice.institution_id == current.institution_id,
             Notice.kind == "official",
+            Notice.is_current.is_(True),
+            Notice.admin_status == "active",
+            Notice.source_state == "active",
             Notice.id != current.id,
         )
     ).all()
     for follow, old in follows:
+        if follow.user_id in seen_users:
+            continue
         old_title_terms = set(_TOKEN_RE.findall((old.title or "").casefold())) - _GENERIC_CATEGORY_WORDS
         if len(old_title_terms) < 2:
             continue
         overlap = len(old_title_terms & current_terms) / len(old_title_terms)
         if overlap >= 0.5:
+            seen_users.add(follow.user_id)
             results.append((follow, old))
     return results
 

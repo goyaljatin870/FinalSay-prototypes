@@ -17,11 +17,14 @@ class Base(DeclarativeBase):
 def _make_engine(database_url: str):
     """Build an engine, applying SQLite-specific connect args when needed."""
     connect_args: dict = {}
+    engine_kwargs: dict = {"future": True}
     if database_url.startswith("sqlite"):
         # Allow use across FastAPI's threadpool without per-thread checks.
         connect_args["check_same_thread"] = False
         connect_args["timeout"] = 30.0
-    eng = create_engine(database_url, connect_args=connect_args, future=True)
+    else:
+        engine_kwargs["pool_pre_ping"] = True
+    eng = create_engine(database_url, connect_args=connect_args, **engine_kwargs)
     if database_url.startswith("sqlite"):
         from sqlalchemy import event
 
@@ -30,6 +33,7 @@ def _make_engine(database_url: str):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
     return eng
 

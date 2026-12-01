@@ -94,7 +94,7 @@ class Settings(BaseSettings):
 
     # OCR: path to the tesseract binary, if present ("auto" -> autodetect).
     tesseract_cmd: str = "auto"
-    tesseract_languages: str = "eng+hin+kan+mar"
+    tesseract_languages: str = "eng"
 
     @model_validator(mode="after")
     def require_safe_production_configuration(self) -> "Settings":
@@ -136,6 +136,9 @@ class Settings(BaseSettings):
             raise ValueError(
                 "production requires explicit HTTPS origins in FINALSAY_CORS_ORIGINS"
             )
+
+        self.comparison_model = self.comparison_model.strip().lower()
+        self.anchor = self.anchor.strip().lower()
 
         if self.comparison_model == "mock":
             raise ValueError("production cannot use the mock comparison model")

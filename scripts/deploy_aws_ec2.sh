@@ -84,6 +84,7 @@ sudo docker run -d \
   --name finalsay-backend \
   --restart always \
   -p "127.0.0.1:${FINALSAY_PORT:-8000}:8000" \
+  -e FINALSAY_ENVIRONMENT=production \
   -e FINALSAY_JWT_SECRET="${FINALSAY_JWT_SECRET}" \
   -e FINALSAY_CORS_ORIGINS="${FINALSAY_CORS_ORIGINS}" \
   -e FINALSAY_DATABASE_URL="${FINALSAY_DATABASE_URL}" \

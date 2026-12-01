@@ -18,30 +18,49 @@ export default function SubmitPage() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
+    setError('')
+    setInstitution(null)
     if (!user?.institution_id) {
       setLoadingInstitution(false)
       return
     }
+    let cancelled = false
+    setLoadingInstitution(true)
     api
       .get<InstitutionChoice[]>('/institutions')
       .then((res) => {
-        setInstitution(res.data.find((item) => item.id === user.institution_id) ?? null)
+        if (!cancelled) {
+          setInstitution(res.data.find((item) => item.id === user.institution_id) ?? null)
+        }
       })
-      .catch((err) => setError(errorMessage(err)))
-      .finally(() => setLoadingInstitution(false))
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingInstitution(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [user?.institution_id])
 
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
+    if (busy) return
     setError('')
-    if (!text.trim() && !file) {
+    const trimmed = text.trim()
+    if (!trimmed && !file) {
       setError('Provide pasted text or upload a PDF/image.')
+      return
+    }
+    if (file && file.size > 20 * 1024 * 1024) {
+      setError('Uploaded file must be 20 MB or smaller.')
       return
     }
     setBusy(true)
     try {
       const form = new FormData()
-      if (text.trim()) form.append('text', text)
+      if (trimmed) form.append('text', trimmed)
       if (file) form.append('file', file)
       if (user?.institution_id) form.append('institution_id', String(user.institution_id))
       const res = await api.post<ComparisonResponse>('/ingest/submit', form)

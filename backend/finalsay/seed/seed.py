@@ -119,7 +119,7 @@ def _seed_institutions(db: Session) -> dict[str, Institution]:
     result: dict[str, Institution] = {}
     for inst in dataset.INSTITUTIONS:
         institution = ingestion.get_or_create_institution(
-            db, inst["slug"], inst["name"], inst["source_url"]
+            db, inst["slug"], inst["name"], inst["source_url"], scrape_type="fixture"
         )
         result[inst["slug"]] = institution
     # Public, official sources used by the live adapters. They are only added
@@ -244,9 +244,19 @@ def _seed_benchmark(db: Session, submissions: list[Notice], gold: list[dict]) ->
         for n in sorted(submissions, key=lambda x: x.id)
         if n.source_url and n.source_url.startswith("seed://submission/")
     ]
+    fixture_inst_ids = {
+        db.scalar(select(Institution.id).where(Institution.slug == inst["slug"]))
+        for inst in dataset.INSTITUTIONS
+    }
+    fixture_inst_ids.discard(None)
     official_notices = list(
         db.scalars(
-            select(Notice).where(Notice.kind == "official").order_by(Notice.id)
+            select(Notice)
+            .where(
+                Notice.kind == "official",
+                Notice.institution_id.in_(fixture_inst_ids or {-1}),
+            )
+            .order_by(Notice.id)
         ).all()
     )
     if not submission_notices or not official_notices:

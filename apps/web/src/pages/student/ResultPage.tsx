@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
 import type {
@@ -28,18 +28,30 @@ export default function ResultPage() {
   const [verifying, setVerifying] = useState(false)
   const [rechecking, setRechecking] = useState(false)
   const { noticeIds, busyIds, toggle: toggleFollow } = useNoticeFollows(user?.role === 'student')
+  const loadSeqRef = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
+    setSubmission(null)
+    setCandidates([])
+    setVerify(null)
+    setMatchedNoticeDetail(null)
+    if (!Number.isInteger(submissionId) || submissionId <= 0) {
+      setOutcome(null)
+      setError('Invalid submission ID.')
+      setLoading(false)
+      return
+    }
     const cachedOutcome = loadResult(submissionId)
     setOutcome(cachedOutcome)
-    setMatchedNoticeDetail(null)
     try {
       const [sub, cands] = await Promise.all([
         api.get<NoticeDetail>(`/notices/${submissionId}`),
         api.get<CandidateOut[]>(`/notices/${submissionId}/candidates`),
       ])
+      if (seq !== loadSeqRef.current) return
       setSubmission(sub.data)
       setCandidates(cands.data)
       let currentOutcome = cachedOutcome
@@ -47,10 +59,12 @@ export default function ResultPage() {
         const persisted = await api.get<ComparisonResponse>(
           `/ingest/submissions/${submissionId}/result`,
         )
+        if (seq !== loadSeqRef.current) return
         currentOutcome = persisted.data
         setOutcome(currentOutcome)
         saveResult(currentOutcome)
       } catch (err) {
+        if (seq !== loadSeqRef.current) return
         // Keep the immediate local result visible when the persisted-result
         // endpoint is temporarily unavailable or an older backend is running.
         if (!cachedOutcome) setError(errorMessage(err))
@@ -58,21 +72,25 @@ export default function ResultPage() {
       if (currentOutcome?.candidate_id) {
         try {
           const official = await api.get<NoticeDetail>(`/notices/${currentOutcome.candidate_id}`)
+          if (seq !== loadSeqRef.current) return
           setMatchedNoticeDetail(official.data)
         } catch {
           // Candidate title and source still render from the ranked result.
         }
       }
     } catch (err) {
-      setError(errorMessage(err))
+      if (seq === loadSeqRef.current) setError(errorMessage(err))
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }, [submissionId])
 
   useEffect(() => {
     void load()
-  }, [load, submissionId])
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [load])
 
   const runVerify = async (tamper: boolean) => {
     const officialNoticeId = outcome?.candidate_id ?? candidates[0]?.notice.id
@@ -96,8 +114,10 @@ export default function ResultPage() {
   }
 
   const recheckSubmission = async () => {
+    if (rechecking || !Number.isInteger(submissionId) || submissionId <= 0) return
     setRechecking(true)
     setError('')
+    setVerify(null)
     try {
       const refreshed = await api.post<ComparisonResponse>(`/compare/${submissionId}`)
       setOutcome(refreshed.data)
@@ -129,8 +149,11 @@ export default function ResultPage() {
       ? matchedNoticeDetail
       : outcome?.candidate_id ? undefined : topCandidate?.notice
   )
+  const supplementalExtractions = outcome?.candidate_supplemental_extractions?.length
+    ? outcome.candidate_supplemental_extractions
+    : (matchedNoticeDetail?.supplemental_extractions ?? [])
   const hasExtractedSourceDocument = Boolean(
-    outcome?.candidate_supplemental_extractions?.some(
+    supplementalExtractions.some(
       (item) => item.extraction_quality === 'extracted' && item.extracted_text.trim(),
     ),
   )
@@ -158,11 +181,9 @@ export default function ResultPage() {
   const normalizedSubmissionText = (submission.redacted_text || '').replace(/\s+/g, ' ').trim()
   const normalizedOfficialText = (matchedNoticeDetail?.redacted_text || outcome?.candidate_text || '').replace(/\s+/g, ' ').trim()
   const exactTextMatch = Boolean(
-    normalizedSubmissionText && normalizedOfficialText && (
-      normalizedSubmissionText === normalizedOfficialText ||
-      normalizedOfficialText.includes(normalizedSubmissionText) ||
-      normalizedSubmissionText.includes(normalizedOfficialText)
-    ),
+    normalizedSubmissionText &&
+      normalizedOfficialText &&
+      normalizedSubmissionText === normalizedOfficialText,
   )
   const isTypedClaim = Boolean(
     (submission.submission_mode === 'claim' || (submission.submission_mode === 'legacy' && !submission.title &&
@@ -181,10 +202,13 @@ export default function ResultPage() {
     .replace(/\s+/g, ' ')
     .trim()
   const comparedFields = [
-    { key: 'date', label: 'Notice date', submitted: submittedField('date'), official: officialField('date', matchedCandidate?.notice_date) },
+    { key: 'date', label: 'Printed date (in copy)', submitted: submittedField('date'), official: officialField('date', matchedCandidate?.notice_date) },
     { key: 'deadline', label: 'Deadline', submitted: submittedField('deadline'), official: officialField('deadline', matchedCandidate?.deadline) },
     { key: 'audience', label: 'Who it applies to', submitted: submittedField('audience'), official: officialField('audience', matchedCandidate?.audience) },
   ].filter((field) => field.submitted || field.official)
+  const visibleEvidence = (outcome?.evidence ?? []).filter(
+    (item) => !/^Candidate retrieval:/i.test(item.trim()),
+  )
 
   const fieldsWithBoth = comparedFields.filter((field) => Boolean(field.submitted && field.official))
   const hasDifferentField = fieldsWithBoth.some(
@@ -195,36 +219,31 @@ export default function ResultPage() {
   )
   const allComparedSame = fieldsWithBoth.length > 0 && !hasDifferentField && hasSameField
 
-  const effectiveVerdict = (exactTextMatch || allComparedSame || (!hasDifferentField && fieldsWithBoth.length > 0)) && outcome?.student_verdict === 'CONTRADICTED'
-    ? 'CONFIRMED'
-    : outcome?.student_verdict
-
   const resultCopy = (() => {
-    if (effectiveVerdict) {
+    if (outcome?.student_verdict) {
       const copy = {
         CONFIRMED: { heading: 'This information matches the official notice', next: 'Open the official notice to check the full instructions.' },
         CONTRADICTED: { heading: 'This detail conflicts with the official notice', next: 'Follow the official notice. Contact your college if you need clarification.' },
         PARTIALLY_SUPPORTED: { heading: 'Some details are supported; others are unclear', next: 'Check the official notice and confirm the unclear detail with your college.' },
         NOT_FOUND: { heading: 'No matching official notice was found', next: 'Check again later or ask your college office to confirm.' },
         NEEDS_MANUAL_VERIFICATION: { heading: 'A possible notice needs a closer check', next: 'Open the source or ask your college office to confirm.' },
-      }[effectiveVerdict]
+      }[outcome.student_verdict]
       const documentBody = listingOnlyMatch
         ? 'A related portal listing was found, but FinalSay could not read the official document. Its details need manual checking.'
-        : outcome?.label === 'consistent' || exactTextMatch || allComparedSame || !hasDifferentField
+        : outcome.label === 'consistent' || exactTextMatch || allComparedSame || !hasDifferentField
           ? exactTextMatch
             ? 'The text in your copy is the same as the readable official notice.'
             : 'No important difference was found in the readable official notice.'
-          : outcome?.label === 'superseded'
+          : outcome.label === 'superseded'
             ? 'The institution published a newer notice. Follow its latest instructions.'
-            : outcome?.label === 'extended'
+            : outcome.label === 'extended'
               ? 'The institution published a later deadline.'
-              : outcome?.label === 'corrected'
+              : outcome.label === 'corrected'
                 ? 'The institution published a correction. Follow the corrected details.'
                 : 'Review the source below before acting on this result.'
-      const studentSummaryMatchesVerdict = !(effectiveVerdict === 'CONFIRMED' && outcome?.student_verdict === 'CONTRADICTED')
       return {
         ...copy,
-        body: studentSummaryMatchesVerdict && outcome?.student_summary ? outcome.student_summary : documentBody,
+        body: outcome.student_summary || documentBody,
       }
     }
     if (listingOnlyMatch) {
@@ -257,9 +276,7 @@ export default function ResultPage() {
   })()
   const hasOfficialDocumentText = Boolean(
     (matchedNoticeDetail?.extraction_quality === 'extracted' && matchedNoticeDetail.redacted_text?.trim()) ||
-    outcome?.candidate_supplemental_extractions?.some(
-      (item) => item.extraction_quality === 'extracted' && item.extracted_text.trim(),
-    ),
+    hasExtractedSourceDocument,
   )
 
   return (
@@ -269,8 +286,8 @@ export default function ResultPage() {
         <p className="muted result-submission-id">Submission #{submission.id}</p>
         {outcome ? (
           <div className="stack-sm result-summary">
-            {(effectiveVerdict || outcome.student_verdict) && (
-              <p className="eyebrow">{(effectiveVerdict || outcome.student_verdict)?.replace(/_/g, ' ')}</p>
+            {outcome.student_verdict && (
+              <p className="eyebrow">{outcome.student_verdict.replace(/_/g, ' ')}</p>
             )}
             <h2>{resultCopy.heading}</h2>
             <p>{resultCopy.body}</p>
@@ -305,9 +322,16 @@ export default function ResultPage() {
             <blockquote>{submission.redacted_text}</blockquote>
           </section>
         )}
-        {matchedCandidate && !outcome?.student_summary && (
+        {matchedCandidate && !isTypedClaim && (
           <section className="result-differences">
-            <h3>{submission.title ? 'What differs from your copy?' : 'What the official notice says'}</h3>
+            <h3>{submission.title ? 'What differs from your copy?' : 'Physical comparison & notice details'}</h3>
+            {visibleEvidence.length > 0 && (
+              <ul>
+                {visibleEvidence.map((item, index) => (
+                  <li key={index}>{item}</li>
+                ))}
+              </ul>
+            )}
             {listingOnlyMatch ? (
               <>
                 <p>FinalSay recognized the topic, but couldn’t read the official PDF. So it couldn’t verify whether dates or other details in your copy were changed.</p>
@@ -319,7 +343,7 @@ export default function ResultPage() {
               </>
             ) : comparedFields.length > 0 ? (
               <>
-                <p className="muted">These are the fields FinalSay could extract. “Different” means the extracted values differ; OCR can make mistakes.</p>
+                <p className="muted">Extracted document metadata (portal publication dates alone do not control the verdict; full notice text above was compared directly).</p>
                 <div className="table-scroll">
                   <table>
                     <thead><tr><th>Detail</th><th>Your copy</th><th>Official notice</th><th>Check</th></tr></thead>
@@ -375,7 +399,7 @@ export default function ResultPage() {
         )}
         {submission.redacted_text && <><h3>Your notice text (redacted)</h3><pre className="pre">{submission.redacted_text}</pre></>}
         {outcome?.candidate_text && <><h3>Official listing text</h3><pre className="pre">{outcome.candidate_text}</pre></>}
-        {outcome?.candidate_supplemental_extractions?.map((extraction) => (
+        {supplementalExtractions.map((extraction) => (
           <section key={`${extraction.source_url}-${extraction.extracted_text_sha256}`}>
             <h3>Text extracted from the official document</h3>
             <p className="muted">{extraction.extraction_quality} · {extraction.extraction_method}</p>

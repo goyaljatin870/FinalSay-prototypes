@@ -4,6 +4,9 @@ services:
     ports:
       - '127.0.0.1:${FINALSAY_PORT:-8000}:8000'
     environment:
+      FINALSAY_ENVIRONMENT: production
+      FINALSAY_COMPARISON_MODEL: semantic
+      FINALSAY_SCRAPE_INTERVAL_SECONDS: "3600"
       FINALSAY_CORS_ORIGINS: ${FINALSAY_CORS_ORIGINS:?Set the exact HTTPS frontend origin}
       FINALSAY_JWT_SECRET: ${FINALSAY_JWT_SECRET:?Set a random secret with at least 32 characters}
       FINALSAY_DATABASE_URL: postgresql+psycopg2://finalsay:${POSTGRES_PASSWORD:?Set a database password}@db:5432/finalsay

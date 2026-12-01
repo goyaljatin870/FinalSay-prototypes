@@ -16,4 +16,6 @@ def configure_logging(level: int = logging.INFO) -> logging.Logger:
             format="%(asctime)s %(levelname)s %(name)s %(message)s",
         )
         _CONFIGURED = True
-    return logging.getLogger("finalsay")
+    logger = logging.getLogger("finalsay")
+    logger.setLevel(level)
+    return logger

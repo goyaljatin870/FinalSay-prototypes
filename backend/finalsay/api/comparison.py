@@ -8,11 +8,12 @@ apply confidence gating, persist the relation edge, and return the outcome.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from finalsay.auth import ensure_notice_access, require_role
 from finalsay.db import get_db
-from finalsay.models import Notice, User
+from finalsay.models import Notice, NoticeDocumentExtraction, User
 from finalsay.schemas import ComparisonResponse
 from finalsay.services import comparison
 
@@ -41,6 +42,18 @@ def compare(
     outcome = comparison.classify_submission(db, submission)
     db.commit()
 
+    candidate_extractions = (
+        list(
+            db.scalars(
+                select(NoticeDocumentExtraction)
+                .where(NoticeDocumentExtraction.notice_id == outcome.candidate.id)
+                .order_by(NoticeDocumentExtraction.extracted_at.desc())
+            ).all()
+        )
+        if outcome.candidate
+        else []
+    )
+
     return ComparisonResponse(
         submission_id=submission.id,
         candidate_id=outcome.candidate.id if outcome.candidate else None,
@@ -59,6 +72,7 @@ def compare(
         candidate_deadline=outcome.candidate.deadline if outcome.candidate else None,
         candidate_source_url=outcome.candidate.source_url if outcome.candidate else None,
         candidate_text=outcome.candidate.redacted_text if outcome.candidate else None,
+        candidate_supplemental_extractions=candidate_extractions,
         evidence=outcome.evidence,
         student_summary=outcome.student_summary,
         student_verdict=outcome.student_verdict,

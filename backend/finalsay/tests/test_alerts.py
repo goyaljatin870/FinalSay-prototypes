@@ -410,3 +410,41 @@ def test_mark_all_read_updates_unread_count(client, db_session):
     assert result.status_code == 200
     assert result.json()["updated"] == 2
     assert client.get("/api/alerts/unread-count", headers=_headers(token)).json()["unread_count"] == 0
+
+
+def test_category_aliases_fee_diff_and_unfollow_across_versions(client, db_session):
+    from finalsay.services.alerts import _change_values, category_key
+
+    assert category_key("Exams") == category_key("examination")
+    assert category_key("date sheet") == category_key("datesheet")
+    assert category_key("hostel") == "hostel"
+    changed = _change_values(
+        Notice(kind="official", redacted_text="Hostel fee is Rs 5000 per semester."),
+        Notice(kind="official", redacted_text="Hostel fee is Rs 6500 per semester."),
+    )
+    assert changed is not None and "6500" in changed[2]
+
+    institution = _institution(db_session)
+    token = _student(client, "unfollow-v2@example.com", institution.id)
+    v1 = _published(
+        db_session,
+        institution,
+        "Hostel allotment deadline: 20 November 2026.",
+        key="https://university.example/hostel-allotment",
+        title="Hostel allotment",
+    )
+    assert client.post(f"/api/alerts/notices/{v1.id}/follow", headers=_headers(token)).status_code == 201
+
+    v2 = _published(
+        db_session,
+        institution,
+        "Hostel allotment deadline extended to 28 November 2026.",
+        key="https://university.example/hostel-allotment",
+        title="Hostel allotment",
+    )
+    assert v2.previous_version_id == v1.id
+    # Unfollowing v2 removes follows anchored to earlier version v1 with the same source_key.
+    res = client.delete(f"/api/alerts/notices/{v2.id}/follow", headers=_headers(token))
+    assert res.status_code == 200
+    follows = client.get("/api/alerts/follows", headers=_headers(token)).json()
+    assert follows["notices"] == []

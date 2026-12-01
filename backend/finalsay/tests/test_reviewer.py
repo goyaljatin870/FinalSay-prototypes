@@ -5,7 +5,14 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from finalsay.models import BenchmarkAnnotation, BenchmarkPair, Notice, RelationEdge, ReviewCase
+from finalsay.models import (
+    BenchmarkAnnotation,
+    BenchmarkPair,
+    Institution,
+    Notice,
+    RelationEdge,
+    ReviewCase,
+)
 from finalsay.services import comparison
 from finalsay.services.kappa import cohen_kappa
 
@@ -55,9 +62,14 @@ def test_kappa_perfect_agreement():
 
 def _make_unresolved_case(db):
     """Create a submission that gates to unresolved (no candidate -> unresolved)."""
+    institution = db.query(Institution).filter_by(slug="reviewer-test-univ").first()
+    if institution is None:
+        institution = Institution(name="Reviewer Test University", slug="reviewer-test-univ")
+        db.add(institution)
+        db.flush()
     submission = Notice(
         kind="submission",
-        institution_id=999,
+        institution_id=institution.id,
         redacted_text="An ambiguous circular with unclear details.",
     )
     db.add(submission)
@@ -125,10 +137,17 @@ def test_queue_requires_reviewer_role(client: TestClient, make_user):
 
 def test_benchmark_annotate_and_kappa(client: TestClient, db_session, make_user):
     # Both reviewer accounts receive the same corpus; seed labels are not exposed.
+    institution = Institution(name="Benchmark Kappa Univ", slug="benchmark-kappa-univ")
+    db_session.add(institution)
+    db_session.flush()
     officials, subs = [], []
     for i in range(5):
-        off = Notice(kind="official", institution_id=1, redacted_text=f"official {i}")
-        sub = Notice(kind="submission", institution_id=1, redacted_text=f"submission {i}")
+        off = Notice(
+            kind="official", institution_id=institution.id, redacted_text=f"official {i}"
+        )
+        sub = Notice(
+            kind="submission", institution_id=institution.id, redacted_text=f"submission {i}"
+        )
         db_session.add_all([off, sub])
         db_session.flush()
         officials.append(off)
@@ -548,7 +567,7 @@ def test_admin_benchmark_candidate_list_is_real_blind_and_idempotent(
             "institution_name": institution.name,
             "submission_title": submission.title,
             "official_title": official.title,
-            "submission_created_at": submission.created_at.isoformat(),
+            "submission_created_at": submission.created_at.isoformat() + "Z",
             "official_published_date": official.published_date,
         }
     ]
@@ -564,3 +583,72 @@ def test_admin_benchmark_candidate_list_is_real_blind_and_idempotent(
     assert client.get(
         "/api/admin/benchmark/candidates", headers=_auth(admin)
     ).json() == []
+
+
+def test_closed_case_resolve_returns_409_and_benchmark_complete_updates_in_place(
+    client, make_user, db_session
+):
+    from finalsay.models import BenchmarkCompletion, BenchmarkPair, User
+
+    inst = Institution(name="Case Test University", slug="case-test-u", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    official = Notice(
+        kind="official",
+        institution_id=inst.id,
+        title="Exam timetable",
+        redacted_text="Exam starts 10 Dec 2026.",
+    )
+    sub = Notice(
+        kind="submission",
+        institution_id=inst.id,
+        title="Exam copy",
+        redacted_text="Exam starts 10 Dec 2026.",
+    )
+    db_session.add_all([official, sub])
+    db_session.flush()
+    edge = RelationEdge(
+        src_notice_id=sub.id,
+        dst_notice_id=official.id,
+        label="unresolved",
+        confidence=0.4,
+        rationale="initial",
+        model="mock",
+        status="auto",
+    )
+    db_session.add(edge)
+    db_session.flush()
+    rc = ReviewCase(edge_id=edge.id, status="closed", resolved_label="consistent")
+    pair = BenchmarkPair(
+        submission_id=sub.id,
+        official_id=official.id,
+        submission_text="Exam starts 10 Dec 2026.",
+        official_text="Exam starts 10 Dec 2026.",
+    )
+    db_session.add_all([rc, pair])
+    db_session.commit()
+
+    reviewer = _token(client, make_user, "rev-closed@example.com", "s3cret1", "reviewer")
+    conflict = client.post(
+        f"/api/reviewer/cases/{rc.id}/resolve",
+        json={"label": "consistent"},
+        headers=_auth(reviewer),
+    )
+    assert conflict.status_code == 409
+
+    # Annotate pair and complete twice; updating BenchmarkCompletion must not violate UNIQUE.
+    ann = client.post(
+        "/api/reviewer/benchmark/annotate",
+        json={"pair_id": pair.id, "label": "consistent"},
+        headers=_auth(reviewer),
+    )
+    assert ann.status_code == 200
+    first_complete = client.post("/api/reviewer/benchmark/complete", headers=_auth(reviewer))
+    assert first_complete.status_code == 200
+    rev_user = db_session.query(User).filter(User.email == "rev-closed@example.com").one()
+    comp = db_session.query(BenchmarkCompletion).filter(BenchmarkCompletion.user_id == rev_user.id).one()
+    comp.corpus_fingerprint = "stale-fingerprint"
+    db_session.commit()
+    second_complete = client.post("/api/reviewer/benchmark/complete", headers=_auth(reviewer))
+    assert second_complete.status_code == 200
+    assert second_complete.json()["completed"] is True

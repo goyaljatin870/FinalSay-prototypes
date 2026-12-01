@@ -591,31 +591,7 @@ def read_polygon_anchor(
                 "The transaction has not produced a receipt yet.",
                 transaction_status="pending",
             )
-        if not timestamp or int(publisher, 16) == 0:
-            return ChainAnchorRead("missing", "No on-chain record exists for this root.")
-        if (
-            (batch_id and onchain_batch.lower() != batch_id.removeprefix("0x").lower())
-            or (issuer_id and onchain_issuer.lower() != issuer_id.removeprefix("0x").lower())
-        ):
-            return ChainAnchorRead(
-                "mismatch",
-                "The on-chain batch or issuer-set identifier differs from stored metadata.",
-                batch_id=onchain_batch,
-                publisher=publisher,
-                issuer_id=onchain_issuer,
-                anchored_at=datetime.fromtimestamp(timestamp, timezone.utc),
-                block_number=int(receipt.blockNumber) if receipt is not None else None,
-                transaction_status="confirmed" if receipt is not None else None,
-            )
-        return ChainAnchorRead(
-            "confirmed",
-            batch_id=onchain_batch,
-            publisher=publisher,
-            issuer_id=onchain_issuer,
-            anchored_at=datetime.fromtimestamp(timestamp, timezone.utc),
-            block_number=int(receipt.blockNumber) if receipt is not None else None,
-            transaction_status="confirmed" if receipt is not None else None,
-        )
+        return ChainAnchorRead("missing", "No on-chain record exists for this root.")
     except Exception as exc:
         return ChainAnchorRead(
             "unavailable",

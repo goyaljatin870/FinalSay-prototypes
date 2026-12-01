@@ -190,3 +190,27 @@ def test_require_role_403_and_200(client: TestClient, make_user):
         assert allowed.json()["role"] == "admin"
 
     app.dependency_overrides.clear()
+
+
+def test_login_with_invalid_email_returns_401_not_500(db_session):
+    from fastapi.testclient import TestClient
+
+    from finalsay.db import get_db
+    from finalsay.main import app
+
+    def override_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_db
+    with TestClient(app) as tc:
+        res = tc.post(
+            "/api/auth/login",
+            data={"username": "not-an-email", "password": "wrong"},
+        )
+        assert res.status_code == 401
+        res_invalid = tc.post(
+            "/api/auth/login",
+            data={"username": "user@example.invalid", "password": "wrong"},
+        )
+        assert res_invalid.status_code == 401
+    app.dependency_overrides.clear()

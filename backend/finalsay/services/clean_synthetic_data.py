@@ -24,21 +24,31 @@ from finalsay.models import (
     BenchmarkAnnotation,
     BenchmarkCompletion,
     BenchmarkPair,
+    CategoryFollow,
     Institution,
     IssuerMembership,
     MerkleProof,
     MerkleRoot,
     Notice,
+    NoticeDocumentExtraction,
     NoticeField,
+    NoticeFollow,
     RelationEdge,
     ReviewCase,
+    ScrapeProgress,
     ScrapeRun,
+    StudentNotification,
     User,
 )
 from finalsay.services.provenance import build_all_missing_roots
 
 FICTIONAL_INSTITUTION_SLUGS = {"northgate", "riverside", "summit"}
-SELECTED_SOURCE_SLUGS = {"vtu", "university-of-delhi", "university-of-mumbai"}
+SELECTED_SOURCE_SLUGS = {
+    "vtu",
+    "university-of-delhi",
+    "university-of-mumbai",
+    "thapar-institute",
+}
 DEMO_EMAIL_SUFFIX = "@finalsay.demo"
 
 
@@ -195,6 +205,22 @@ def clean() -> dict[str, int]:
                 .where(Notice.previous_version_id.in_(notice_ids))
                 .values(previous_version_id=None)
             )
+            db.query(StudentNotification).filter(
+                or_(
+                    StudentNotification.notice_id.in_(notice_ids),
+                    StudentNotification.previous_notice_id.in_(notice_ids),
+                    StudentNotification.user_id.in_(demo_user_ids or {-1}),
+                )
+            ).delete(synchronize_session=False)
+            db.query(NoticeFollow).filter(
+                or_(
+                    NoticeFollow.notice_id.in_(notice_ids),
+                    NoticeFollow.user_id.in_(demo_user_ids or {-1}),
+                )
+            ).delete(synchronize_session=False)
+            db.query(NoticeDocumentExtraction).filter(
+                NoticeDocumentExtraction.notice_id.in_(notice_ids)
+            ).delete(synchronize_session=False)
             summary["notice_fields"] = db.query(NoticeField).filter(
                 NoticeField.notice_id.in_(notice_ids)
             ).delete(synchronize_session=False)
@@ -202,14 +228,35 @@ def clean() -> dict[str, int]:
                 Notice.id.in_(notice_ids)
             ).delete(synchronize_session=False)
         else:
+            if demo_user_ids:
+                db.query(StudentNotification).filter(
+                    StudentNotification.user_id.in_(demo_user_ids)
+                ).delete(synchronize_session=False)
+                db.query(NoticeFollow).filter(
+                    NoticeFollow.user_id.in_(demo_user_ids)
+                ).delete(synchronize_session=False)
             summary["notice_fields"] = 0
             summary["notices"] = 0
 
         if fictional:
             institution_ids = [institution.id for institution in fictional]
+            db.query(CategoryFollow).filter(
+                CategoryFollow.institution_id.in_(institution_ids)
+            ).delete(synchronize_session=False)
+            db.query(IssuerMembership).filter(
+                IssuerMembership.institution_id.in_(institution_ids)
+            ).delete(synchronize_session=False)
+            db.query(ScrapeProgress).filter(
+                ScrapeProgress.institution_id.in_(institution_ids)
+            ).delete(synchronize_session=False)
             summary["scrape_runs"] = db.query(ScrapeRun).filter(
                 ScrapeRun.institution_id.in_(institution_ids)
             ).delete(synchronize_session=False)
+            db.execute(
+                update(User)
+                .where(User.institution_id.in_(institution_ids))
+                .values(institution_id=None)
+            )
             summary["institutions"] = db.query(Institution).filter(
                 Institution.id.in_(institution_ids)
             ).delete(synchronize_session=False)
@@ -218,6 +265,9 @@ def clean() -> dict[str, int]:
             summary["institutions"] = 0
 
         if demo_user_ids:
+            db.query(CategoryFollow).filter(
+                CategoryFollow.user_id.in_(demo_user_ids)
+            ).delete(synchronize_session=False)
             summary["issuer_memberships"] = db.query(IssuerMembership).filter(
                 IssuerMembership.user_id.in_(demo_user_ids)
             ).delete(synchronize_session=False)

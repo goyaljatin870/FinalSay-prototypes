@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import { api, getToken, setToken } from '../api/client'
+import { clearResultCache } from '../api/resultCache'
 import type { Token, UserOut } from '../api/types'
 
 interface AuthState {
@@ -41,6 +42,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(res.data)
     } catch {
       setToken(null)
+      clearResultCache()
       setUser(null)
     } finally {
       setLoading(false)
@@ -60,6 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     })
     setToken(res.data.access_token)
+    clearResultCache()
     const me = await api.get<UserOut>('/auth/me')
     setUser(me.data)
   }, [])
@@ -89,6 +92,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = useCallback(() => {
     setToken(null)
+    clearResultCache()
     setUser(null)
   }, [])
 

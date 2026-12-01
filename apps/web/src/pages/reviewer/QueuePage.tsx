@@ -11,11 +11,21 @@ export default function QueuePage() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
+    let cancelled = false
     api
       .get<ReviewQueueItem[]>('/reviewer/queue')
-      .then((res) => setItems(res.data))
-      .catch((err) => setError(errorMessage(err)))
-      .finally(() => setLoading(false))
+      .then((res) => {
+        if (!cancelled) setItems(res.data)
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   return (
@@ -28,34 +38,36 @@ export default function QueuePage() {
         ) : items.length === 0 ? (
           <p className="muted">The queue is empty. Nice work.</p>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Case</th>
-                <th>Submission</th>
-                <th>Candidate</th>
-                <th>Current label</th>
-                <th>Raw score (uncalibrated)</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((it) => (
-                <tr key={it.case_id}>
-                  <td>#{it.case_id}</td>
-                  <td>#{it.submission.id}</td>
-                  <td>{it.candidate ? `#${it.candidate.id}` : '—'}</td>
-                  <td>
-                    <LabelBadge label={it.label} />
-                  </td>
-                  <td>{it.confidence.toFixed(3)}</td>
-                  <td>
-                    <Link to={`/reviewer/case/${it.case_id}`}>Open</Link>
-                  </td>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Case</th>
+                  <th>Submission</th>
+                  <th>Candidate</th>
+                  <th>Current label</th>
+                  <th>Raw score (uncalibrated)</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {items.map((it) => (
+                  <tr key={it.case_id}>
+                    <td>#{it.case_id}</td>
+                    <td>#{it.submission.id}</td>
+                    <td>{it.candidate ? `#${it.candidate.id}` : '—'}</td>
+                    <td>
+                      <LabelBadge label={it.label} />
+                    </td>
+                    <td>{it.confidence.toFixed(3)}</td>
+                    <td>
+                      <Link to={`/reviewer/case/${it.case_id}`}>Open</Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
         {error && <p className="error">{error}</p>}
       </div>

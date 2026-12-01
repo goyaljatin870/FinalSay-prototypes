@@ -17,7 +17,7 @@ const NAV: NavItem[] = [
   { to: '/notices', label: 'Notices', roles: ['student'] },
   { to: '/alerts', label: 'Alerts', roles: ['student'] },
   { to: '/reviewer/queue', label: 'Queue', roles: ['reviewer', 'admin'] },
-  { to: '/reviewer/benchmark', label: 'Benchmark', roles: ['reviewer', 'admin'] },
+  { to: '/reviewer/benchmark', label: 'Benchmark', roles: ['reviewer'] },
   { to: '/admin/sources', label: 'Sources', roles: ['admin'] },
   { to: '/admin/notices', label: 'Notice review', roles: ['admin'] },
   { to: '/admin/provenance', label: 'Integrity', roles: ['admin'] },
@@ -34,29 +34,46 @@ export default function NavBar() {
   const [unreadAlerts, setUnreadAlerts] = useState(0)
 
   useEffect(() => {
+    setCampusError('')
     if (user?.role !== 'student') {
       setInstitutions([])
       return
     }
+    let cancelled = false
     api
       .get<InstitutionChoice[]>('/institutions')
-      .then((res) => setInstitutions(res.data))
-      .catch(() => setInstitutions([]))
-  }, [user?.role])
+      .then((res) => {
+        if (!cancelled) setInstitutions(res.data)
+      })
+      .catch(() => {
+        if (!cancelled) setInstitutions([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [user?.id, user?.role])
 
   useEffect(() => {
     if (user?.role !== 'student') {
       setUnreadAlerts(0)
       return
     }
+    let cancelled = false
     const refreshUnread = () => {
       api.get<{ unread_count: number }>('/alerts/unread-count')
-        .then((res) => setUnreadAlerts(res.data.unread_count))
-        .catch(() => setUnreadAlerts(0))
+        .then((res) => {
+          if (!cancelled) setUnreadAlerts(res.data.unread_count)
+        })
+        .catch(() => {
+          if (!cancelled) setUnreadAlerts(0)
+        })
     }
     refreshUnread()
     window.addEventListener('finalsay-alerts-updated', refreshUnread)
-    return () => window.removeEventListener('finalsay-alerts-updated', refreshUnread)
+    return () => {
+      cancelled = true
+      window.removeEventListener('finalsay-alerts-updated', refreshUnread)
+    }
   }, [location.pathname, user?.id, user?.role])
 
   const onInstitutionChange = async (institutionId: number) => {
@@ -74,6 +91,7 @@ export default function NavBar() {
   }
 
   const onLogout = () => {
+    setCampusError('')
     logout()
     navigate('/login')
   }
@@ -106,6 +124,12 @@ export default function NavBar() {
                     disabled={campusBusy}
                     onChange={(event) => void onInstitutionChange(Number(event.target.value))}
                   >
+                    {user.institution_id !== null &&
+                      !institutions.some((i) => i.id === user.institution_id) && (
+                        <option value={user.institution_id}>
+                          Current college (#{user.institution_id})
+                        </option>
+                      )}
                     {institutions.map((institution) => (
                       <option key={institution.id} value={institution.id}>
                         {institution.name}

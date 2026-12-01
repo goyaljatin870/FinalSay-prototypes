@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import logging
+import sys
 
 from fastapi import (
     APIRouter,
@@ -19,10 +21,12 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
     status,
 )
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from finalsay.auth import get_current_user, require_role
@@ -30,7 +34,9 @@ from finalsay.config import get_settings
 from finalsay.db import get_db
 from finalsay.models import (
     ApplicationSetting,
+    CategoryFollow,
     Institution,
+    IssuerMembership,
     Notice,
     NoticeDocumentExtraction,
     RelationEdge,
@@ -55,6 +61,7 @@ from finalsay.services import ingestion
 from finalsay.services.extraction import InvalidDocumentError, OcrUnavailable
 
 router = APIRouter(prefix="/api/ingest", tags=["ingestion"])
+logger = logging.getLogger(__name__)
 _SCRAPE_INTERVAL_SETTING = "scrape_interval_seconds"
 
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}
@@ -88,7 +95,8 @@ async def submit(
     current_user: User = Depends(require_role("student", "admin")),
 ) -> ComparisonResponse:
     """Ingest a student submission (upload or paste) and classify it."""
-    if file is None and (text is None or not text.strip()):
+    has_text = bool(text and text.strip())
+    if file is None and not has_text:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Provide either a file (pdf/image) or pasted text.",
@@ -98,6 +106,7 @@ async def submit(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail="Pasted notice text exceeds the 100,000 character limit.",
         )
+    effective_text = text if has_text else None
 
     # Student verification always uses the college saved on the account. The
     # form cannot silently select a different institution; admins retain the
@@ -166,11 +175,13 @@ async def submit(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail="Uploaded file exceeds the 20 MB limit.",
             )
-        content_type = (file.content_type or "").lower()
-        if content_type in _PDF_TYPES or (file.filename or "").lower().endswith(".pdf"):
+        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+        filename_lower = (file.filename or "").lower()
+        generic_mime = content_type in {"", "application/octet-stream"}
+        if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
             pdf_bytes = data
-        elif content_type in _IMAGE_TYPES or (file.filename or "").lower().endswith(
-            (".png", ".jpg", ".jpeg", ".gif", ".webp")
+        elif content_type in _IMAGE_TYPES or (
+            generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
         ):
             image_bytes = data
         else:
@@ -181,7 +192,7 @@ async def submit(
     try:
         submission = ingestion.create_submission(
             db,
-            text=text,
+            text=effective_text,
             pdf_bytes=pdf_bytes,
             image_bytes=image_bytes,
             institution_id=institution_id,
@@ -323,7 +334,13 @@ def get_submission_result(
 )
 def fetch(db: Session = Depends(get_db)) -> FetchResponse:
     """Run all adapters and upsert official notices by content hash (idempotent)."""
-    from finalsay.services.scrape_runtime import acquire_scrape_slot, release_scrape_slot
+    from finalsay.services.scrape_runtime import (
+        _configured_interval_seconds,
+        acquire_scrape_slot,
+        record_schedule_result,
+        record_schedule_running,
+        release_scrape_slot,
+    )
 
     try:
         acquired = acquire_scrape_slot()
@@ -335,14 +352,48 @@ def fetch(db: Session = Depends(get_db)) -> FetchResponse:
     if not acquired:
         raise HTTPException(status_code=409, detail="a source poll is already running")
     try:
+        record_schedule_running(db)
+        db.commit()
         summary = ingestion.fetch_all(db, include_fixtures=False)
+        interval = _configured_interval_seconds(get_settings().scrape_interval_seconds)
+        record_schedule_result(db, summary, None, interval, logger)
         db.commit()
         return FetchResponse(**summary)
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        try:
+            state = _schedule_state(db)
+            state.status = "idle"
+            state.last_error = str(exc)[:500]
+            db.commit()
+        except Exception:
+            db.rollback()
         raise
     finally:
         release_scrape_slot()
+
+
+@router.post(
+    "/fetch/start",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_role("admin"))],
+)
+def fetch_start() -> dict[str, object]:
+    """Start polling all configured sources in the background and return immediately."""
+    from finalsay.services.scrape_runtime import (
+        _configured_interval_seconds,
+        start_background_scrape,
+    )
+
+    interval = _configured_interval_seconds(get_settings().scrape_interval_seconds)
+    started = start_background_scrape(interval, logger)
+    if not started:
+        raise HTTPException(status_code=409, detail="a source poll is already running")
+    return {
+        "started": True,
+        "status": "running",
+        "message": "Source poll started in the background.",
+    }
 
 
 @router.get(
@@ -352,13 +403,18 @@ def fetch(db: Session = Depends(get_db)) -> FetchResponse:
 )
 def get_scrape_schedule(db: Session = Depends(get_db)) -> ScrapeScheduleOut:
     """Return the persistent interval and the durable scheduler state."""
+    from finalsay.services.scrape_runtime import is_scrape_running
+
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
-    interval = (
-        int(setting.value)
-        if setting is not None
-        else get_settings().scrape_interval_seconds
-    )
+    interval = get_settings().scrape_interval_seconds
+    if setting is not None:
+        try:
+            interval = int(setting.value)
+        except ValueError:
+            logger.warning("Ignoring invalid scrape_interval_seconds value %r", setting.value)
     state = _schedule_state(db)
+    if state.status == "running" and not is_scrape_running():
+        state.status = "idle"
     db.commit()
     return ScrapeScheduleOut(
         interval_seconds=interval,
@@ -377,6 +433,7 @@ def get_scrape_schedule(db: Session = Depends(get_db)) -> ScrapeScheduleOut:
 )
 def set_scrape_schedule(
     payload: ScrapeScheduleUpdate,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> ScrapeScheduleOut:
     """Persist an interval and reschedule the durable poll job."""
@@ -397,6 +454,13 @@ def set_scrape_schedule(
         state.status = "idle"
     db.commit()
     db.refresh(state)
+    if "pytest" not in sys.modules:
+        stop_event = getattr(request.app.state, "scrape_stop_event", None)
+        app_logger = getattr(request.app.state, "scrape_logger", logger)
+        if stop_event is not None:
+            from finalsay.services.scrape_runtime import ensure_scheduler_started
+
+            ensure_scheduler_started(stop_event, payload.interval_seconds, app_logger)
     return ScrapeScheduleOut(
         interval_seconds=payload.interval_seconds,
         status=state.status,
@@ -405,6 +469,61 @@ def set_scrape_schedule(
         next_scheduled_at=state.next_scheduled_at,
         last_error=state.last_error,
     )
+
+
+def _institution_out(
+    db: Session,
+    source: Institution,
+    *,
+    quality_counts: dict[str, int] | None = None,
+) -> dict:
+    if quality_counts is None:
+        rows = db.execute(
+            select(Notice.extraction_quality, func.count())
+            .where(
+                Notice.kind == "official",
+                Notice.is_current.is_(True),
+                Notice.institution_id == source.id,
+            )
+            .group_by(Notice.extraction_quality)
+        ).all()
+        source_quality = {(quality or "unknown"): int(count) for quality, count in rows}
+    else:
+        source_quality = quality_counts
+    progress = db.get(ScrapeProgress, source.id)
+    latest_success = db.scalar(
+        select(ScrapeRun)
+        .where(
+            ScrapeRun.institution_id == source.id,
+            ScrapeRun.status.in_(("ok", "partial")),
+            ScrapeRun.completed_at.is_not(None),
+        )
+        .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+        .limit(1)
+    )
+    return {
+        "id": source.id,
+        "name": source.name,
+        "slug": source.slug,
+        "source_url": source.source_url,
+        "scrape_type": source.scrape_type,
+        "scrape_enabled": source.scrape_enabled,
+        "active": source.active,
+        "backfill_complete": progress.backfill_complete if progress else False,
+        "backfill_cursor": progress.cursor if progress else None,
+        "last_successful_fetch": latest_success.completed_at if latest_success else None,
+        "last_successful_created": latest_success.created if latest_success else 0,
+        "last_successful_modified": latest_success.modified if latest_success else 0,
+        "last_successful_unchanged": latest_success.unchanged if latest_success else 0,
+        "current_notice_count": sum(source_quality.values()),
+        "extracted_count": source_quality.get("extracted", 0),
+        "listing_only_count": source_quality.get("listing_only", 0),
+        "unextractable_count": source_quality.get("unextractable", 0),
+        "unknown_extraction_count": sum(
+            count for quality, count in source_quality.items()
+            if quality not in {"extracted", "listing_only", "unextractable"}
+        ),
+    }
 
 
 @router.get("/sources", response_model=list[InstitutionOut])
@@ -431,44 +550,14 @@ def list_sources(
     for institution_id, quality, count in quality_rows:
         counts = quality_counts.setdefault(institution_id, {})
         counts[quality or "unknown"] = int(count)
-    result = []
-    for source in sources:
-        progress = db.get(ScrapeProgress, source.id)
-        latest_success = db.scalar(
-            select(ScrapeRun)
-            .where(
-                ScrapeRun.institution_id == source.id,
-                ScrapeRun.status.in_(("ok", "partial")),
-                ScrapeRun.completed_at.is_not(None),
-            )
-            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
-            .limit(1)
+    return [
+        _institution_out(
+            db,
+            source,
+            quality_counts=quality_counts.get(source.id, {}),
         )
-        source_quality = quality_counts.get(source.id, {})
-        result.append({
-            "id": source.id,
-            "name": source.name,
-            "slug": source.slug,
-            "source_url": source.source_url,
-            "scrape_type": source.scrape_type,
-            "scrape_enabled": source.scrape_enabled,
-            "active": source.active,
-            "backfill_complete": progress.backfill_complete if progress else False,
-            "backfill_cursor": progress.cursor if progress else None,
-            "last_successful_fetch": latest_success.completed_at if latest_success else None,
-            "last_successful_created": latest_success.created if latest_success else 0,
-            "last_successful_modified": latest_success.modified if latest_success else 0,
-            "last_successful_unchanged": latest_success.unchanged if latest_success else 0,
-            "current_notice_count": sum(source_quality.values()),
-            "extracted_count": source_quality.get("extracted", 0),
-            "listing_only_count": source_quality.get("listing_only", 0),
-            "unextractable_count": source_quality.get("unextractable", 0),
-            "unknown_extraction_count": sum(
-                count for quality, count in source_quality.items()
-                if quality not in {"extracted", "listing_only", "unextractable"}
-            ),
-        })
-    return result
+        for source in sources
+    ]
 
 
 @router.post(
@@ -479,7 +568,7 @@ def list_sources(
 )
 def create_source(
     payload: InstitutionCreate, db: Session = Depends(get_db)
-) -> Institution:
+) -> dict:
     from finalsay.adapters.live import SourceFetchError, validate_scrape_config
 
     try:
@@ -503,9 +592,16 @@ def create_source(
         active=payload.active,
     )
     db.add(institution)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"institution '{payload.slug}' conflicts with an existing source",
+        ) from exc
     db.refresh(institution)
-    return institution
+    return _institution_out(db, institution, quality_counts={})
 
 
 @router.put(
@@ -517,13 +613,19 @@ def update_source(
     institution_id: int,
     payload: InstitutionUpdate,
     db: Session = Depends(get_db),
-) -> Institution:
+) -> dict:
     from finalsay.adapters.live import SourceFetchError, validate_scrape_config
 
     institution = db.get(Institution, institution_id)
     if institution is None:
         raise HTTPException(status_code=404, detail="institution source not found")
     updates = payload.model_dump(exclude_unset=True)
+    for required_field in ("name", "scrape_type", "scrape_enabled", "active"):
+        if required_field in updates and updates[required_field] is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{required_field} cannot be null",
+            )
     scrape_type = updates.get("scrape_type", institution.scrape_type)
     source_url = updates.get("source_url", institution.source_url)
     try:
@@ -532,9 +634,16 @@ def update_source(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     for key, value in updates.items():
         setattr(institution, key, value)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="institution update conflicts with an existing source",
+        ) from exc
     db.refresh(institution)
-    return institution
+    return _institution_out(db, institution)
 
 
 @router.delete(
@@ -552,11 +661,26 @@ def delete_source(
     notice_count = db.scalar(
         select(func.count(Notice.id)).where(Notice.institution_id == institution_id)
     ) or 0
-    if notice_count > 0:
+    other_refs = (
+        (db.scalar(select(func.count(ScrapeRun.id)).where(ScrapeRun.institution_id == institution_id)) or 0)
+        + (db.scalar(select(func.count(User.id)).where(User.institution_id == institution_id)) or 0)
+        + (db.scalar(select(func.count(IssuerMembership.id)).where(IssuerMembership.institution_id == institution_id)) or 0)
+        + (db.scalar(select(func.count(CategoryFollow.id)).where(CategoryFollow.institution_id == institution_id)) or 0)
+    )
+    if notice_count > 0 or other_refs > 0:
         institution.active = False
         institution.scrape_enabled = False
         db.commit()
-        return {"status": "deactivated", "message": f"Source '{institution.slug}' deactivated ({notice_count} notices preserved)."}
+        if notice_count > 0:
+            return {
+                "status": "deactivated",
+                "message": f"Source '{institution.slug}' deactivated ({notice_count} notices preserved).",
+            }
+        return {
+            "status": "deactivated",
+            "message": f"Source '{institution.slug}' deactivated (referenced history preserved).",
+        }
+    db.execute(delete(ScrapeProgress).where(ScrapeProgress.institution_id == institution_id))
     db.delete(institution)
     db.commit()
     return {"status": "deleted", "message": f"Source '{institution.slug}' deleted."}

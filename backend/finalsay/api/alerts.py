@@ -5,9 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
 from finalsay.db import get_db
@@ -78,37 +78,55 @@ def list_follows(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("student")),
 ) -> StudentFollowsOut:
-    followed_notices = db.scalars(
+    follow_query = (
         select(NoticeFollow)
         .join(Notice, Notice.id == NoticeFollow.notice_id)
+        .options(joinedload(NoticeFollow.notice))
         .where(
             NoticeFollow.user_id == current_user.id,
             Notice.kind == "official",
         )
-        .order_by(NoticeFollow.created_at.desc())
+    )
+    if current_user.institution_id is not None:
+        follow_query = follow_query.where(Notice.institution_id == current_user.institution_id)
+    followed_notices = db.scalars(
+        follow_query.order_by(NoticeFollow.created_at.desc())
     ).all()
+
+    key_pairs = {
+        (follow.notice.institution_id, follow.notice.source_key)
+        for follow in followed_notices
+        if follow.notice.source_key and follow.notice.institution_id is not None
+    }
+    latest_by_key: dict[tuple[int | None, str], Notice] = {}
+    if key_pairs:
+        latest_rows = db.scalars(
+            select(Notice).where(
+                Notice.kind == "official",
+                tuple_(Notice.institution_id, Notice.source_key).in_(key_pairs),
+                Notice.is_current.is_(True),
+                Notice.source_state == "active",
+                Notice.admin_status == "active",
+            )
+        ).all()
+        for row in latest_rows:
+            if row.source_key:
+                latest_by_key[(row.institution_id, row.source_key)] = row
+
     items: list[FollowedNoticeOut] = []
+    seen_notice_ids: set[int] = set()
     for follow in followed_notices:
         notice = follow.notice
         if notice.source_key:
-            latest = db.scalar(
-                select(Notice).where(
-                    Notice.kind == "official",
-                    Notice.institution_id == notice.institution_id,
-                    Notice.source_key == notice.source_key,
-                    Notice.is_current.is_(True),
-                    Notice.source_state == "active",
-                    Notice.admin_status == "active",
-                )
-            )
-            if latest is not None:
-                notice = latest
+            notice = latest_by_key.get((notice.institution_id, notice.source_key), notice)
+        if notice.id in seen_notice_ids:
+            continue
+        seen_notice_ids.add(notice.id)
         items.append(FollowedNoticeOut(notice=notice, followed_at=follow.created_at))
-    categories = db.scalars(
-        select(CategoryFollow)
-        .where(CategoryFollow.user_id == current_user.id)
-        .order_by(CategoryFollow.created_at.desc())
-    ).all()
+    cat_query = select(CategoryFollow).where(CategoryFollow.user_id == current_user.id)
+    if current_user.institution_id is not None:
+        cat_query = cat_query.where(CategoryFollow.institution_id == current_user.institution_id)
+    categories = db.scalars(cat_query.order_by(CategoryFollow.created_at.desc())).all()
     return StudentFollowsOut(notices=items, categories=categories)
 
 
@@ -136,6 +154,23 @@ def follow_notice(
         )
     )
     if existing is None:
+        if notice.source_key:
+            same_key_follows = db.scalars(
+                select(NoticeFollow)
+                .join(Notice, Notice.id == NoticeFollow.notice_id)
+                .where(
+                    NoticeFollow.user_id == current_user.id,
+                    Notice.kind == "official",
+                    Notice.institution_id == notice.institution_id,
+                    Notice.source_key == notice.source_key,
+                )
+            ).all()
+            if same_key_follows:
+                same_key_follows[0].notice_id = notice.id
+                for duplicate in same_key_follows[1:]:
+                    db.delete(duplicate)
+                db.commit()
+                return {"followed": True}
         db.add(NoticeFollow(user_id=current_user.id, notice_id=notice.id))
         try:
             db.commit()
@@ -158,16 +193,28 @@ def unfollow_notice(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_role("student")),
 ) -> dict[str, bool]:
-    follow = db.scalar(
-        select(NoticeFollow).join(Notice, Notice.id == NoticeFollow.notice_id).where(
-            NoticeFollow.user_id == current_user.id,
-            NoticeFollow.notice_id == notice_id,
+    target = db.get(Notice, notice_id)
+    if target is None or target.institution_id != current_user.institution_id:
+        return {"followed": False}
+    if target.source_key:
+        matching_notice_ids = select(Notice.id).where(
+            Notice.kind == "official",
             Notice.institution_id == current_user.institution_id,
+            Notice.source_key == target.source_key,
+        )
+        condition = or_(
+            NoticeFollow.notice_id == notice_id,
+            NoticeFollow.notice_id.in_(matching_notice_ids),
+        )
+    else:
+        condition = NoticeFollow.notice_id == notice_id
+    db.execute(
+        delete(NoticeFollow).where(
+            NoticeFollow.user_id == current_user.id,
+            condition,
         )
     )
-    if follow is not None:
-        db.delete(follow)
-        db.commit()
+    db.commit()
     return {"followed": False}
 
 
@@ -272,10 +319,26 @@ def list_notifications(
             StudentNotification.dismissed_at.is_(None),
         )
     ) or 0
+    notice_ids = {
+        nid
+        for row in rows
+        for nid in (row.notice_id, row.previous_notice_id)
+        if nid is not None
+    }
+    notices_by_id = (
+        {
+            notice.id: notice
+            for notice in db.scalars(
+                select(Notice).where(Notice.id.in_(notice_ids))
+            ).all()
+        }
+        if notice_ids
+        else {}
+    )
     items = []
     for row in rows:
-        notice = db.get(Notice, row.notice_id) if row.notice_id else None
-        previous = db.get(Notice, row.previous_notice_id) if row.previous_notice_id else None
+        notice = notices_by_id.get(row.notice_id) if row.notice_id else None
+        previous = notices_by_id.get(row.previous_notice_id) if row.previous_notice_id else None
         items.append(StudentNotificationOut(
             id=row.id,
             kind=row.kind,

@@ -144,3 +144,88 @@ def test_blank_pdf_uses_ocr_fallback_when_available(monkeypatch):
     )
 
     assert extraction.text_from_pdf(payload.getvalue()).startswith("Official examination notice")
+
+
+def test_extraction_masks_spaced_mobile_and_skips_date_phrase_as_issuer():
+    result = extraction.extract(
+        text="From 15 Sept 2026: End-semester examinations scheduled. Helpdesk 98765 43210."
+    )
+    assert "98765 43210" not in result.redacted_text
+    assert "[REDACTED_PHONE]" in result.redacted_text
+    issuer_value, _conf = result.fields["issuer"]
+    assert issuer_value is None or "15 Sept" not in issuer_value
+
+
+def test_extract_fields_prefers_printed_date_over_scraper_publication_date():
+    result = extraction.extract(
+        text=(
+            "Issued by: Thapar University\n"
+            "Publication date: 20/11/2026\n"
+            "Date: 12 November 2026\n"
+            "Hostel retention fee deadline is 25 November 2026."
+        )
+    )
+    assert result.fields["date"][0] == "12 November 2026"
+    assert result.fields["deadline"][0] == "25 November 2026"
+
+
+def test_real_tesseract_ocr_and_hybrid_pdf_scan():
+    import io
+    import pytest
+    from PIL import Image, ImageDraw, ImageFont
+
+    if extraction._tesseract_available() is None:
+        pytest.skip("Tesseract OCR binary not installed")
+
+    def _render_notice_png(lines: list[str], *, rotate_deg: int = 0) -> bytes:
+        img = Image.new("RGB", (900, 420), "white")
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.load_default(size=28)
+        y = 36
+        for line in lines:
+            draw.text((36, y), line, fill="black", font=font)
+            y += 52
+        if rotate_deg:
+            img = img.rotate(rotate_deg, expand=True, fillcolor="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    rotated_png = _render_notice_png(
+        [
+            "OFFICIAL EXAMINATION NOTICE",
+            "End Semester Examinations start 15 December 2026.",
+            "Fee amount: Rs 5000 payable on portal.",
+        ],
+        rotate_deg=90,
+    )
+    ocr_text = extraction.text_from_image(rotated_png, timeout=20)
+    lower = ocr_text.lower()
+    assert "examination" in lower
+    assert "15 december 2026" in lower
+    assert "5000" in lower
+
+    # Hybrid PDF: Page 1 has embedded cover text >= 120 chars; Page 2 is an embedded PNG scan.
+    import pymupdf as fitz
+
+    page2_png = _render_notice_png(
+        [
+            "Hostel Fee Extension Notice",
+            "The last date for hostel fee payment is 28 December 2026.",
+        ]
+    )
+    doc = fitz.open()
+    p1 = doc.new_page()
+    p1.insert_text(
+        (72, 72),
+        "Issued by: Office of Dean Student Affairs\n"
+        "Subject: Hostel fee schedule cover sheet for all registered university students session 2026-27.",
+    )
+    p2 = doc.new_page()
+    p2.insert_image(fitz.Rect(36, 36, 550, 320), stream=page2_png)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    extracted = extraction.text_from_pdf(pdf_bytes)
+    assert "cover sheet" in extracted.lower()
+    assert "28 december 2026" in extracted.lower()

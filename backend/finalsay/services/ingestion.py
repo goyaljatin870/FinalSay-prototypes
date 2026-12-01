@@ -32,6 +32,10 @@ _TITLE_LINE_RE = re.compile(
     r"^\s*['\"`‘’“”*•>\-]*\s*(?:subject|title)\s*[:\-]\s*(.*?)\s*$",
     re.IGNORECASE,
 )
+_NOTICE_HEADING_RE = re.compile(
+    r"^\s*(?:notice|circular|notification|corrigendum|addendum)\s*[–—:\-]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 # Results notices from the DU examination portal commonly have no "Subject:"
 # line. Their OCR begins with a standalone uppercase course heading followed by
 # "EXAMINATION, YYYY"; retaining that heading is essential for matching the
@@ -80,6 +84,11 @@ def _extract_title(text: str | None) -> str | None:
         return title[:500] or None
     for line in lines:
         match = _COURSE_EXAM_HEADING_RE.match(line.strip())
+        if match:
+            title = re.sub(r"\s+", " ", match.group(1)).strip(" \t.,;:-")
+            return title[:500] or None
+    for line in lines:
+        match = _NOTICE_HEADING_RE.match(line.strip())
         if match:
             title = re.sub(r"\s+", " ", match.group(1)).strip(" \t.,;:-")
             return title[:500] or None
@@ -146,13 +155,17 @@ def _store_fields(db: Session, notice: Notice, result: ExtractionResult) -> None
         )
 
 
+def _clip(value: str | None, limit: int) -> str | None:
+    return value[:limit] if value else value
+
+
 def _apply_extraction(notice: Notice, result: ExtractionResult) -> None:
     """Copy extracted fields onto the notice columns and compute its hash."""
     notice.redacted_text = result.redacted_text
-    notice.issuer = result.field_value("issuer")
-    notice.notice_date = result.field_value("date")
-    notice.deadline = result.field_value("deadline")
-    notice.audience = result.field_value("audience")
+    notice.issuer = _clip(result.field_value("issuer"), 200)
+    notice.notice_date = _clip(result.field_value("date"), 80)
+    notice.deadline = _clip(result.field_value("deadline"), 80)
+    notice.audience = _clip(result.field_value("audience"), 200)
     notice.action = result.field_value("action")
     notice.sha256 = sha256_notice(
         notice.redacted_text,
@@ -165,12 +178,21 @@ def _apply_extraction(notice: Notice, result: ExtractionResult) -> None:
 
 
 def get_or_create_institution(
-    db: Session, slug: str, name: str, source_url: str | None = None
+    db: Session,
+    slug: str,
+    name: str,
+    source_url: str | None = None,
+    scrape_type: str | None = None,
 ) -> Institution:
     """Return the institution with ``slug``, creating it if absent (idempotent)."""
     institution = db.scalar(select(Institution).where(Institution.slug == slug))
     if institution is None:
-        institution = Institution(slug=slug, name=name, source_url=source_url)
+        institution = Institution(
+            slug=slug,
+            name=name,
+            source_url=source_url,
+            scrape_type=scrape_type or "unconfigured",
+        )
         db.add(institution)
         db.flush()
     return institution
@@ -195,11 +217,11 @@ def upsert_official(
         result.field_value("action"),
     )
     source_url = (
-        extraction.normalize_unicode_text(raw.source_url) if raw.source_url else None
+        extraction.normalize_unicode_text(raw.source_url)[:1_000] if raw.source_url else None
     )
     source_key_value = raw.external_id or source_url
     source_key = (
-        extraction.normalize_unicode_text(source_key_value)
+        extraction.normalize_unicode_text(source_key_value)[:500]
         if source_key_value else None
     )
     incoming_quality = str(raw.metadata.get("extraction_quality", "unknown"))
@@ -511,62 +533,72 @@ def fetch_all(
             adapter_errors = getattr(adapter, "errors", [])
             if adapter_errors:
                 error = " | ".join(str(item)[:250] for item in adapter_errors[:8])
-            for raw in notices:
-                _notice, outcome = upsert_official(db, raw, institution)
-                attachment_url = raw.metadata.get("attachment_url")
-                if attachment_url:
-                    _notice.source_document_url = str(attachment_url)[:1_000]
-                if raw.metadata.get("source_etag"):
-                    _notice.source_etag = str(raw.metadata["source_etag"])[:500]
-                if raw.metadata.get("source_last_modified"):
-                    _notice.source_last_modified = str(
-                        raw.metadata["source_last_modified"]
-                    )[:200]
-                if outcome == "created":
-                    created += 1
-                    provenance_days.add(_notice.created_at.strftime("%Y-%m-%d"))
-                elif outcome == "modified":
-                    modified += 1
-                    provenance_days.add(_notice.created_at.strftime("%Y-%m-%d"))
-                else:
-                    skipped += 1
-            skipped += int(getattr(adapter, "not_modified_count", 0))
-            progress = None
-            if configured_source is not None and getattr(adapter, "supports_backfill", False):
-                progress = db.get(ScrapeProgress, configured_source.id)
-                if progress is None:
-                    progress = ScrapeProgress(institution_id=configured_source.id)
-                    db.add(progress)
-                    db.flush()
-                try:
-                    prior_snapshot_keys = set(json.loads(progress.snapshot_keys_json or "[]"))
-                except (TypeError, ValueError):
-                    prior_snapshot_keys = set()
-                combined_snapshot_keys = prior_snapshot_keys | set(
-                    getattr(adapter, "source_snapshot_keys", set())
-                )
-                adapter.source_snapshot_keys = combined_snapshot_keys
-            removed = _apply_source_snapshot(db, institution, adapter)
-            if configured_source is not None and getattr(adapter, "supports_backfill", False):
-                assert progress is not None
-                progress.cursor = adapter.backfill_next_cursor
-                progress.backfill_complete = bool(adapter.backfill_complete)
-                if adapter.source_snapshot_complete:
-                    progress.snapshot_cursor = None
-                    progress.snapshot_keys_json = "[]"
-                    progress.snapshot_completed_at = datetime.now(timezone.utc)
-                else:
-                    progress.snapshot_cursor = adapter.source_snapshot_cursor
-                    progress.snapshot_keys_json = json.dumps(
-                        sorted(adapter.source_snapshot_keys), ensure_ascii=False
+            source_days: set[str] = set()
+            savepoint = None if commit_each_source else db.begin_nested()
+            try:
+                for raw in notices:
+                    _notice, outcome = upsert_official(db, raw, institution)
+                    attachment_url = raw.metadata.get("attachment_url")
+                    if attachment_url:
+                        _notice.source_document_url = str(attachment_url)[:1_000]
+                    if raw.metadata.get("source_etag"):
+                        _notice.source_etag = str(raw.metadata["source_etag"])[:500]
+                    if raw.metadata.get("source_last_modified"):
+                        _notice.source_last_modified = str(
+                            raw.metadata["source_last_modified"]
+                        )[:200]
+                    if outcome == "created":
+                        created += 1
+                        source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
+                    elif outcome == "modified":
+                        modified += 1
+                        source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
+                    else:
+                        skipped += 1
+                skipped += int(getattr(adapter, "not_modified_count", 0))
+                progress = None
+                if configured_source is not None and getattr(adapter, "supports_backfill", False):
+                    progress = db.get(ScrapeProgress, configured_source.id)
+                    if progress is None:
+                        progress = ScrapeProgress(institution_id=configured_source.id)
+                        db.add(progress)
+                        db.flush()
+                    try:
+                        prior_snapshot_keys = set(json.loads(progress.snapshot_keys_json or "[]"))
+                    except (TypeError, ValueError):
+                        prior_snapshot_keys = set()
+                    combined_snapshot_keys = prior_snapshot_keys | set(
+                        getattr(adapter, "source_snapshot_keys", set())
                     )
-                progress.updated_at = datetime.now(timezone.utc)
+                    adapter.source_snapshot_keys = combined_snapshot_keys
+                removed = _apply_source_snapshot(db, institution, adapter)
+                if configured_source is not None and getattr(adapter, "supports_backfill", False):
+                    assert progress is not None
+                    progress.cursor = adapter.backfill_next_cursor
+                    progress.backfill_complete = bool(adapter.backfill_complete)
+                    if adapter.source_snapshot_complete:
+                        progress.snapshot_cursor = None
+                        progress.snapshot_keys_json = "[]"
+                        progress.snapshot_completed_at = datetime.now(timezone.utc)
+                    else:
+                        progress.snapshot_cursor = adapter.source_snapshot_cursor
+                        progress.snapshot_keys_json = json.dumps(
+                            sorted(adapter.source_snapshot_keys), ensure_ascii=False
+                        )
+                    progress.updated_at = datetime.now(timezone.utc)
+                if savepoint is not None:
+                    savepoint.commit()
+                provenance_days.update(source_days)
+            except Exception:
+                if savepoint is not None:
+                    savepoint.rollback()
+                raise
         except Exception as exc:  # keep other institution sources running
             error = f"{type(exc).__name__}: {str(exc)[:500]}"
             if commit_each_source:
                 # Keep this source atomic while retaining prior source commits.
                 db.rollback()
-                created = modified = skipped = 0
+            created = modified = skipped = removed = 0
         status = ("partial" if found else "error") if error else "ok"
         summary["created"] += created
         summary["modified"] += modified
@@ -621,21 +653,8 @@ def create_submission(
     title = _extract_title(result.redacted_text)
     normalized_text = result.redacted_text or ""
     has_uploaded_file = pdf_bytes is not None or image_bytes is not None
-    looks_like_typed_claim = bool(
-        not title
-        and len(normalized_text) <= 900
-        and not re.search(
-            r"\b(?:notice|notification|circular|ref(?:erence)?\s*(?:no|number)|"
-            r"issued by|university|registrar|subject:)\b",
-            normalized_text,
-            re.IGNORECASE,
-        )
-        and re.search(
-            r"\b(?:deadline|due|payment|fee|exam|hostel|application|scholarship|"
-            r"admission|class|registration|rumou?r|heard|says|said)\b",
-            normalized_text,
-            re.IGNORECASE,
-        )
+    looks_like_typed_claim = extraction.looks_like_typed_claim(
+        normalized_text, title=title
     )
     notice = Notice(
         kind="submission",

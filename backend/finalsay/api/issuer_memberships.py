@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
@@ -49,7 +50,9 @@ def list_memberships(db: Session = Depends(get_db)) -> list[IssuerMembershipOut]
 def grant_membership(
     payload: IssuerMembershipCreate, db: Session = Depends(get_db)
 ) -> IssuerMembershipOut:
-    user = db.scalar(select(User).where(User.email == str(payload.issuer_email)))
+    user = db.scalar(
+        select(User).where(func.lower(User.email) == str(payload.issuer_email).lower())
+    )
     if user is None:
         raise HTTPException(status_code=404, detail="issuer account not found")
     if user.role != "issuer":
@@ -74,7 +77,11 @@ def grant_membership(
     else:
         grant.active = True
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="issuer grant already exists") from exc
     db.refresh(grant)
     return _out(grant)
 

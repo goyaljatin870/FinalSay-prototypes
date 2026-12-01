@@ -8,7 +8,7 @@ requests. Statements are intentionally explicit so they remain auditable.
 
 from __future__ import annotations
 
-from sqlalchemy import Engine, inspect, text
+from sqlalchemy import Date, Engine, bindparam, inspect, text
 
 from finalsay.services.notice_dates import parse_publication_date
 
@@ -38,10 +38,10 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "admin_status": "VARCHAR(20) NOT NULL DEFAULT 'active'",
         "admin_review_note": "TEXT",
         "admin_reviewed_at": "TIMESTAMP",
-        "admin_reviewed_by": "INTEGER REFERENCES user(id)",
+        "admin_reviewed_by": 'INTEGER REFERENCES "user"(id)',
         "version_no": "INTEGER NOT NULL DEFAULT 1",
         "is_current": "BOOLEAN NOT NULL DEFAULT TRUE",
-        "previous_version_id": "INTEGER",
+        "previous_version_id": "INTEGER REFERENCES notice(id)",
     },
     "merkle_root": {
         "anchor_chain_id": "INTEGER",
@@ -57,7 +57,11 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "anchor_error": "TEXT",
     },
     "benchmark_annotation": {
-        "user_id": "INTEGER REFERENCES user(id)",
+        "user_id": 'INTEGER REFERENCES "user"(id)',
+    },
+    "benchmark_pair": {
+        "submission_text": "TEXT",
+        "official_text": "TEXT",
     },
     "scrape_progress": {
         "snapshot_cursor": "VARCHAR(1000)",
@@ -90,7 +94,7 @@ def run_migrations(engine: Engine) -> None:
                         date_updates = [
                             {
                                 "notice_id": notice_id,
-                                "published_on": parsed.isoformat() if hasattr(parsed, "isoformat") else str(parsed),
+                                "published_on": parsed,
                             }
                             for notice_id, raw_date in existing_dates
                             if (parsed := parse_publication_date(raw_date)) is not None
@@ -100,7 +104,7 @@ def run_migrations(engine: Engine) -> None:
                                 text(
                                     "UPDATE notice SET published_on = :published_on "
                                     "WHERE id = :notice_id"
-                                ),
+                                ).bindparams(bindparam("published_on", type_=Date)),
                                 date_updates,
                             )
         if "notice" in existing_tables:

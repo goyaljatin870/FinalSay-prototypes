@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import getpass
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from finalsay.auth import hash_password, normalize_email_address
@@ -25,7 +25,7 @@ def provision_reviewer(
     normalized_email = normalize_email_address(email)
     if len(password) < 16:
         raise ValueError("reviewer passwords must contain at least 16 characters")
-    if db.scalar(select(User).where(User.email == normalized_email)) is not None:
+    if db.scalar(select(User).where(func.lower(User.email) == normalized_email)) is not None:
         raise ValueError("an account with this email already exists; no role was changed")
 
     user = User(

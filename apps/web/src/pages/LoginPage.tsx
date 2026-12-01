@@ -1,10 +1,10 @@
 import { useState } from 'react'
-import { useLocation, useNavigate, Link } from 'react-router-dom'
+import { useLocation, useNavigate, Link, Navigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
 import { errorMessage } from '../api/client'
 
 export default function LoginPage() {
-  const { login } = useAuth()
+  const { user, loading, login } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const [email, setEmail] = useState('')
@@ -12,13 +12,19 @@ export default function LoginPage() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
-  const from = (location.state as { from?: string } | null)?.from || '/'
+  const rawFrom = (location.state as { from?: string } | null)?.from || '/'
+  const from = rawFrom.startsWith('/login') ? '/' : rawFrom
+
+  if (!loading && user) {
+    return <Navigate to={from} replace />
+  }
 
   const doLogin = async (e: string, p: string) => {
+    if (busy) return
     setError('')
     setBusy(true)
     try {
-      await login(e, p)
+      await login(e.trim(), p)
       navigate(from, { replace: true })
     } catch (err) {
       setError(errorMessage(err))
@@ -68,7 +74,8 @@ export default function LoginPage() {
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
             <button
               type="button"
-              className="button-secondary"
+              className="btn-secondary"
+              disabled={busy}
               style={{ fontSize: '0.8rem', padding: '0.35rem 0.65rem' }}
               onClick={() => {
                 setEmail('student@finalsay.local')
@@ -79,7 +86,8 @@ export default function LoginPage() {
             </button>
             <button
               type="button"
-              className="button-secondary"
+              className="btn-secondary"
+              disabled={busy}
               style={{ fontSize: '0.8rem', padding: '0.35rem 0.65rem' }}
               onClick={() => {
                 setEmail('admin@finalsay.local')

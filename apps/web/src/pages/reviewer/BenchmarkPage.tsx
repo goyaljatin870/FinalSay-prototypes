@@ -132,63 +132,65 @@ export default function BenchmarkPage() {
             blind benchmark pass.
           </p>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Pair type</th>
-                <th>Earlier or submitted notice</th>
-                <th>Later or reference notice</th>
-                <th>Your label (private)</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {pairs.map((p) => (
-                <tr key={p.id}>
-                  <td>
-                    {p.pair_kind === 'source_revision' ? 'Official revision' : 'Student comparison'}
-                    {p.institution_name && <p className="muted">{p.institution_name}</p>}
-                  </td>
-                  <td>
-                    <strong>{p.left_title ?? `Notice #${p.submission_id}`}</strong>
-                    <pre className="pre">{p.submission_text ?? ''}</pre>
-                  </td>
-                  <td>
-                    <strong>{p.right_title ?? `Notice #${p.official_id}`}</strong>
-                    <pre className="pre">{p.official_text ?? ''}</pre>
-                  </td>
-                  <td>
-                    <select
-                      value={drafts[p.id] ?? p.your_label ?? ''}
-                      disabled={Boolean(status?.completed)}
-                      onChange={(ev) =>
-                        setDrafts({
-                          ...drafts,
-                          [p.id]: ev.target.value as RelationshipLabel,
-                        })
-                      }
-                    >
-                      <option value="" disabled>Select a label</option>
-                      {RELATIONSHIP_LABELS.map((l) => (
-                        <option key={l} value={l}>
-                          {l}
-                        </option>
-                      ))}
-                    </select>
-                  </td>
-                  <td>
-                    <button
-                      className="btn-secondary"
-                      disabled={savingId === p.id || Boolean(status?.completed) || !drafts[p.id]}
-                      onClick={() => annotate(p.id)}
-                    >
-                      {savingId === p.id ? 'Saving…' : 'Save'}
-                    </button>
-                  </td>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pair type</th>
+                  <th>Earlier or submitted notice</th>
+                  <th>Later or reference notice</th>
+                  <th>Your label (private)</th>
+                  <th></th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {pairs.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      {p.pair_kind === 'source_revision' ? 'Official revision' : 'Student comparison'}
+                      {p.institution_name && <p className="muted">{p.institution_name}</p>}
+                    </td>
+                    <td>
+                      <strong>{p.left_title ?? `Notice #${p.submission_id}`}</strong>
+                      <pre className="pre">{p.submission_text ?? ''}</pre>
+                    </td>
+                    <td>
+                      <strong>{p.right_title ?? `Notice #${p.official_id}`}</strong>
+                      <pre className="pre">{p.official_text ?? ''}</pre>
+                    </td>
+                    <td>
+                      <select
+                        value={drafts[p.id] ?? p.your_label ?? ''}
+                        disabled={Boolean(status?.completed)}
+                        onChange={(ev) =>
+                          setDrafts((current) => ({
+                            ...current,
+                            [p.id]: ev.target.value as RelationshipLabel,
+                          }))
+                        }
+                      >
+                        <option value="" disabled>Select a label</option>
+                        {RELATIONSHIP_LABELS.map((l) => (
+                          <option key={l} value={l}>
+                            {l}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td>
+                      <button
+                        className="btn-secondary"
+                        disabled={savingId === p.id || Boolean(status?.completed) || !(drafts[p.id] ?? p.your_label)}
+                        onClick={() => annotate(p.id)}
+                      >
+                        {savingId === p.id ? 'Saving…' : 'Save'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
         {!loading && pairs.length > 0 && (
           <div className="stack">

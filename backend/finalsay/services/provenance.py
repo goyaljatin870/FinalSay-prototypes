@@ -19,15 +19,16 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from finalsay.models import MerkleProof, MerkleRoot, Notice
+from finalsay.models import AnchorBlock, MerkleProof, MerkleRoot, Notice
 from finalsay.config import get_settings
 from finalsay.models_iface.anchor import (
     AMOY_EXPLORER,
+    LocalHashChainAnchor,
     PolygonAmoyAnchor,
     get_anchor,
     make_batch_id,
@@ -149,11 +150,19 @@ def _notices_for_day(db: Session, day: str) -> list[Notice]:
     Student submissions are excluded: their hashes should not be published to
     a public chain without a separate consent and privacy design.
     """
-    notices = db.scalars(select(Notice).order_by(Notice.id)).all()
-    return [
-        n for n in notices
-        if n.kind == "official" and n.created_at.strftime("%Y-%m-%d") == day
-    ]
+    day_start = datetime.strptime(day, "%Y-%m-%d")
+    day_end = day_start + timedelta(days=1)
+    return list(
+        db.scalars(
+            select(Notice)
+            .where(
+                Notice.kind == "official",
+                Notice.created_at >= day_start,
+                Notice.created_at < day_end,
+            )
+            .order_by(Notice.id)
+        ).all()
+    )
 
 
 def build_daily_merkle(db: Session, day: str) -> MerkleBuildResult:
@@ -308,21 +317,28 @@ def retry_anchor(db: Session, root_id: int) -> MerkleBuildResult:
         root.anchor_issuer_id or make_issuer_id([]),
         root.anchor_ref,
     )
-    root.anchor_kind = anchor_ref.kind
-    root.anchor_ref = anchor_ref.ref or root.anchor_ref
-    root.anchor_chain_id = anchor_ref.chain_id or root.anchor_chain_id
-    root.anchor_network = anchor_ref.network or root.anchor_network
-    root.anchor_contract_address = anchor_ref.contract_address or root.anchor_contract_address
-    root.anchor_issuer_address = anchor_ref.issuer_address or root.anchor_issuer_address
-    root.anchor_issuer_id = anchor_ref.issuer_id or root.anchor_issuer_id
-    root.anchor_batch_id = anchor_ref.batch_id or root.anchor_batch_id
-    root.anchor_block_number = anchor_ref.block_number or root.anchor_block_number
-    if anchor_ref.anchored_at:
-        root.anchor_timestamp = anchor_ref.anchored_at.astimezone(timezone.utc).replace(tzinfo=None)
-    if anchor_ref.submitted_at:
-        root.anchor_submitted_at = anchor_ref.submitted_at.astimezone(timezone.utc).replace(tzinfo=None)
-    root.anchor_status = anchor_ref.status
-    root.anchor_error = anchor_ref.error
+    if anchor_ref.kind == "local" and root.anchor_kind == "polygon":
+        root.anchor_status = "failed"
+        root.anchor_error = anchor_ref.error or "Public anchoring retry failed."
+    else:
+        root.anchor_kind = anchor_ref.kind
+        if anchor_ref.ref:
+            root.anchor_ref = anchor_ref.ref
+        elif anchor_ref.status in {"failed", "confirmed"}:
+            root.anchor_ref = None
+        root.anchor_chain_id = anchor_ref.chain_id or root.anchor_chain_id
+        root.anchor_network = anchor_ref.network or root.anchor_network
+        root.anchor_contract_address = anchor_ref.contract_address or root.anchor_contract_address
+        root.anchor_issuer_address = anchor_ref.issuer_address or root.anchor_issuer_address
+        root.anchor_issuer_id = anchor_ref.issuer_id or root.anchor_issuer_id
+        root.anchor_batch_id = anchor_ref.batch_id or root.anchor_batch_id
+        root.anchor_block_number = anchor_ref.block_number or root.anchor_block_number
+        if anchor_ref.anchored_at:
+            root.anchor_timestamp = anchor_ref.anchored_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if anchor_ref.submitted_at:
+            root.anchor_submitted_at = anchor_ref.submitted_at.astimezone(timezone.utc).replace(tzinfo=None)
+        root.anchor_status = anchor_ref.status
+        root.anchor_error = anchor_ref.error
     db.flush()
     leaf_count = len(db.scalars(select(MerkleProof).where(MerkleProof.root_id == root.id)).all())
     return MerkleBuildResult(
@@ -455,6 +471,21 @@ def verify_notice(db: Session, notice_id: int, tamper: bool = False) -> VerifyRe
     anchor_error = chosen_root.anchor_error
     for proof_row, root in matched:
         if root.anchor_kind == "local":
+            block = (
+                db.scalar(select(AnchorBlock).where(AnchorBlock.this_hash == root.anchor_ref))
+                if root.anchor_ref
+                else None
+            )
+            if block is not None:
+                expected_hash = LocalHashChainAnchor._compute_hash(
+                    block.index, block.prev_hash, block.data_hash
+                )
+                if block.data_hash != root.root_hash or block.this_hash != expected_hash:
+                    chosen_proof, chosen_root = proof_row, root
+                    integrity_status = "TAMPERED"
+                    anchor_status = root.anchor_status
+                    anchor_error = "Local anchor hash chain mismatch."
+                    continue
             if integrity_status == "NOT_ANCHORED":
                 chosen_proof, chosen_root = proof_row, root
                 integrity_status = "LOCAL_VERIFIED"
@@ -490,24 +521,37 @@ def verify_notice(db: Session, notice_id: int, tamper: bool = False) -> VerifyRe
                 root.anchor_status = chain.transaction_status
             break
         if chain.status == "mismatch":
+            chosen_proof, chosen_root = proof_row, root
             integrity_status = "TAMPERED"
             anchor_status = "mismatch"
             anchor_error = chain.error
         elif chain.status == "unavailable":
             if integrity_status not in {"VERIFIED", "TAMPERED"}:
+                chosen_proof, chosen_root = proof_row, root
                 integrity_status = "VERIFICATION_UNAVAILABLE"
                 anchor_status = "unavailable"
                 anchor_error = chain.error or root.anchor_error
         elif chain.status == "pending" or root.anchor_status == "pending":
             if integrity_status not in {"VERIFIED", "TAMPERED", "VERIFICATION_UNAVAILABLE"}:
+                chosen_proof, chosen_root = proof_row, root
                 integrity_status = "PENDING"
                 anchor_status = "pending"
                 anchor_error = chain.error or root.anchor_error
         elif chain.status == "failed":
+            chosen_proof, chosen_root = proof_row, root
             root.anchor_status = "failed"
             root.anchor_error = chain.error
+            if integrity_status not in {"VERIFIED", "TAMPERED", "VERIFICATION_UNAVAILABLE", "PENDING"}:
+                anchor_status = "failed"
+                anchor_error = chain.error
 
     overall_ok = integrity_status in {"VERIFIED", "LOCAL_VERIFIED"}
+    integrity_ok = integrity_status in {
+        "VERIFIED",
+        "LOCAL_VERIFIED",
+        "PENDING",
+        "VERIFICATION_UNAVAILABLE",
+    }
     return VerifyResult(
         ok=overall_ok,
         tamper=integrity_status == "TAMPERED",
@@ -545,7 +589,7 @@ def verify_notice(db: Session, notice_id: int, tamper: bool = False) -> VerifyRe
             ),
             "anchor_status": anchor_status,
             "anchor_error": anchor_error,
-            "integrity_ok": True,
+            "integrity_ok": integrity_ok,
             "on_chain_verified": on_chain_verified,
             "simulated_tamper": tamper,
             "integrity_status": integrity_status,

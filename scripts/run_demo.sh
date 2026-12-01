@@ -169,7 +169,7 @@ echo "[run_demo] installing frontend dependencies (npm install)..."
 ( cd "${WEB_DIR}" && npm install --no-fund --no-audit )
 
 # --- Banner -------------------------------------------------------------------
-cat <<'BANNER'
+cat <<BANNER
 
 ============================================================
   FinalSay local app is starting

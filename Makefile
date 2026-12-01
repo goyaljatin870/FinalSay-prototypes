@@ -74,7 +74,7 @@ eval: install
 # --- Cleanup ------------------------------------------------------------------
 clean:
 	rm -rf $(VENV)
-	rm -f $(BACKEND)/finalsay.db $(BACKEND)/synthetic-test.db $(ROOT_DIR)/finalsay.db
+	rm -f $(BACKEND)/finalsay.db* $(BACKEND)/synthetic-test.db* $(ROOT_DIR)/finalsay.db*
 	find $(BACKEND) -type d -name __pycache__ -prune -exec rm -rf {} +
 	rm -rf $(BACKEND)/.pytest_cache
 	rm -rf $(WEB)/node_modules $(WEB)/dist $(WEB)/dev-dist

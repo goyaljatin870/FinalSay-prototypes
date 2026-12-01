@@ -7,8 +7,9 @@ against the source adapter's host allowlist and public-IP policy to limit SSRF.
 
 from __future__ import annotations
 
-import html
 import hashlib
+import html
+import http.client
 import ipaddress
 import json
 import re
@@ -36,10 +37,12 @@ CATALOG_SNAPSHOT_PAGES_PER_POLL = 5
 MAX_REQUEST_ATTEMPTS = 3
 MIN_REQUEST_INTERVAL = 0.5
 MAX_RESPONSE_SECONDS = 45
+MAX_PDF_RESPONSE_SECONDS = 90
 RESPONSE_CHUNK_BYTES = 64 * 1024
 DEFAULT_REQUEST_TIMEOUT = 45
 DNS_LOOKUP_TIMEOUT_SECONDS = 5
 DNS_LOOKUP_ATTEMPTS = 3
+DNS_CACHE_TTL_SECONDS = 300
 NITJ_HOSTS = {"nitj.ac.in", "www.nitj.ac.in", "v1.nitj.ac.in"}
 IITB_HOSTS = {"acad.iitb.ac.in"}
 VTU_HOSTS = {"vtu.ac.in", "www.vtu.ac.in"}
@@ -52,7 +55,7 @@ THAPAR_NOTICE_BOARDS = (
 )
 _PUBLICATION_DATE_RE = re.compile(
     r"\b(?:publication\s+date|published(?:\s+on)?|issued\s+on|date\s+of\s+issue|"
-    r"notice\s+date|dated|date)\s*[:\-]?\s*"
+    r"notice\s+date|dated|(?<!last\s)(?<!due\s)(?<!closing\s)(?<!expiry\s)date)\s*[:\-]?\s*"
     r"(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./]\d{1,2}[./]\d{2,4}|"
     r"\d{1,2}\s*(?:st|nd|rd|th)?[./ -][A-Za-z]{3,9}\.?[.,/ -]\d{2,4}|"
     r"[A-Za-z]{3,9}\.?\s+\d{1,2}\s*(?:st|nd|rd|th)?,?\s+\d{4})",
@@ -77,7 +80,9 @@ class SourceNotModified(RuntimeError):
     """The source confirmed that a previously fetched document is unchanged."""
 
 
-def _read_bounded_response(response, max_bytes: int, *, clock=time.monotonic) -> bytes:
+def _read_bounded_response(
+    response, max_bytes: int, *, clock=time.monotonic, max_seconds: int | None = None
+) -> bytes:
     """Read a response with both a byte cap and an overall wall-clock bound."""
     content_length = response.headers.get("Content-Length")
     if content_length:
@@ -87,7 +92,10 @@ def _read_bounded_response(response, max_bytes: int, *, clock=time.monotonic) ->
         except ValueError:
             pass
 
-    deadline = clock() + MAX_RESPONSE_SECONDS
+    budget = max_seconds if max_seconds is not None else (
+        MAX_PDF_RESPONSE_SECONDS if max_bytes >= 5_000_000 else MAX_RESPONSE_SECONDS
+    )
+    deadline = clock() + budget
     chunks: list[bytes] = []
     total = 0
     socket_file = getattr(response, "fp", None)
@@ -96,7 +104,7 @@ def _read_bounded_response(response, max_bytes: int, *, clock=time.monotonic) ->
         remaining = deadline - clock()
         if remaining <= 0:
             raise SourceFetchError(
-                f"response exceeded {MAX_RESPONSE_SECONDS}-second time limit"
+                f"response exceeded {budget}-second time limit"
             )
         if raw_socket is not None:
             # urllib can leave a closed socket object attached to a response
@@ -107,7 +115,7 @@ def _read_bounded_response(response, max_bytes: int, *, clock=time.monotonic) ->
             # closed/invalid socket as already detached from network I/O.
             try:
                 if raw_socket.fileno() >= 0:
-                    raw_socket.settimeout(min(45.0, remaining))
+                    raw_socket.settimeout(min(25.0, remaining))
             except (OSError, ValueError):
                 pass
         chunk = response.read(min(RESPONSE_CHUNK_BYTES, max_bytes + 1 - total))
@@ -134,9 +142,9 @@ def _host_is_public(host: str) -> bool:
         resolved = Event()
         result: list[object] = []
 
-        def resolve() -> None:
+        def resolve(host_name: str = host) -> None:
             try:
-                result.append(socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
+                result.append(socket.getaddrinfo(host_name, 443, type=socket.SOCK_STREAM))
             except OSError as exc:
                 result.append(exc)
             finally:
@@ -145,7 +153,10 @@ def _host_is_public(host: str) -> bool:
         # getaddrinfo has no portable timeout parameter. Resolve on a daemon
         # thread so an unavailable DNS resolver cannot stall API startup.
         Thread(target=resolve, name=f"finalsay-dns-{host}", daemon=True).start()
-        if not resolved.wait(DNS_LOOKUP_TIMEOUT_SECONDS):
+        if not resolved.wait(DNS_LOOKUP_TIMEOUT_SECONDS) or not result:
+            if DNS_LOOKUP_TIMEOUT_SECONDS >= 1.0 and attempt + 1 < DNS_LOOKUP_ATTEMPTS:
+                time.sleep(0.25 * (2**attempt))
+                continue
             raise SourceFetchError(
                 f"DNS lookup timed out for configured source host {host}"
             )
@@ -194,9 +205,26 @@ class PublicSiteClient:
         self.user_agent = user_agent
         self._robots: dict[str, tuple[bool, object | None]] = {}
         self._last_request: dict[str, float] = {}
+        self._validated_hosts: dict[str, float] = {}
         self._opener = build_opener(
             HTTPSHandler(context=ssl.create_default_context()), _NoRedirect()
         )
+
+    def _validate_url(self, url: str) -> str:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+            raise SourceFetchError("source URL must be an HTTPS URL without embedded credentials")
+        if parsed.port not in (None, 443):
+            raise SourceFetchError("nonstandard source URL ports are not permitted")
+        if host not in self.allowed_hosts:
+            raise SourceFetchError("source host is not in this adapter's official-host allowlist")
+        cached_at = self._validated_hosts.get(host)
+        if cached_at is None or time.monotonic() - cached_at > DNS_CACHE_TTL_SECONDS:
+            if not _host_is_public(host):
+                raise SourceFetchError("source host did not resolve exclusively to public IP addresses")
+            self._validated_hosts[host] = time.monotonic()
+        return host
 
     def _wait_for_host(self, host: str) -> None:
         now = time.monotonic()
@@ -220,8 +248,9 @@ class PublicSiteClient:
         try:
             response = self._opener.open(request, timeout=MAX_RESPONSE_SECONDS)
         except HTTPError as exc:
-            return exc.code, exc.headers, exc.read(4096)
-        except (URLError, TimeoutError, OSError) as exc:
+            with exc:
+                return exc.code, exc.headers, exc.read(4096)
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise SourceFetchError(f"request failed: {exc}") from exc
         with response:
             try:
@@ -230,7 +259,7 @@ class PublicSiteClient:
                 # Size and overall-time bounds are deterministic safeguards;
                 # retrying them would only repeat the same unsafe download.
                 raise
-            except (URLError, TimeoutError, OSError) as exc:
+            except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
                 # A connection can fail after headers arrive (including
                 # Errno 9 from a closed/invalid response socket). Normalize
                 # stream failures so the bounded retry policy handles them
@@ -297,12 +326,17 @@ class PublicSiteClient:
                     # that is not a published policy file.
                     status, headers, body = 200, {"Content-Type": "text/html"}, b"<html>robots endpoint redirects to homepage</html>"
                     break
-                destination_host = (destination.hostname or "").lower()
+                destination_host = (destination.hostname or "").lower().rstrip(".")
                 if (
                     destination.scheme != "https"
                     or destination_host not in self.allowed_hosts
                     or destination.path != "/robots.txt"
                 ):
+                    status = 403
+                    break
+                try:
+                    self._validate_url(destination_url)
+                except SourceFetchError:
                     status = 403
                     break
                 current = destination_url
@@ -319,7 +353,7 @@ class PublicSiteClient:
                 parser.parse(body.decode("utf-8", "replace").splitlines())
                 cached = (True, parser)
             elif status in (301, 302, 303, 307, 308):
-                destination = urlsplit(urljoin(robots_url, headers.get("Location", "")))
+                destination = urlsplit(urljoin(current, headers.get("Location", "")))
                 canonical_host = _site_domain(host)
                 if (
                     destination.scheme == "https"
@@ -352,13 +386,16 @@ class PublicSiteClient:
         allow_not_modified: bool = False,
     ):
         current = url
-        original_host = validate_source_url(current, self.allowed_hosts)
+        original_host = self._validate_url(current)
         if check_robots and not self._robots_allows(current, original_host):
             raise SourceFetchError("robots.txt disallows this source URL or could not be read")
+        checked_robots_hosts = {original_host}
         for _ in range(4):
-            host = validate_source_url(current, self.allowed_hosts)
-            if host != original_host and _site_domain(host) != _site_domain(original_host):
-                raise SourceFetchError("cross-host redirects are not permitted")
+            host = self._validate_url(current)
+            if check_robots and host not in checked_robots_hosts:
+                if not self._robots_allows(current, host):
+                    raise SourceFetchError("robots.txt disallows this redirect target or could not be read")
+                checked_robots_hosts.add(host)
             status, headers, body = self._get_with_retries(
                 current, max_bytes, host, request_headers
             )
@@ -366,7 +403,7 @@ class PublicSiteClient:
                 location = headers.get("Location")
                 if not location:
                     raise SourceFetchError(f"HTTP {status} redirect did not include a destination")
-                current = urljoin(current, location)
+                current = urljoin(current, location.strip().replace(" ", "%20"))
                 continue
             if status == 304 and allow_not_modified:
                 raise SourceNotModified(current)
@@ -391,25 +428,31 @@ class _ThaparNoticeLinks(HTMLParser):
         self._heading = False
         self._heading_text: list[str] = []
         self._pending_notice_list = False
+        self._nav_depth = 0
         self._list_depth = 0
         self._list_tag: str | None = None
         self._anchor: tuple[str, list[str]] | None = None
 
     def handle_starttag(self, tag: str, attrs):  # noqa: ANN001
         attrs_map = dict(attrs)
-        if tag.lower() in {"h2", "h3", "h4"}:
+        lower = tag.lower()
+        if lower == "nav":
+            self._nav_depth += 1
+        elif lower in {"h2", "h3", "h4"} and not self._nav_depth:
             self._heading = True
             self._heading_text = []
-        elif tag.lower() in {"ol", "ul"} and self._pending_notice_list and self._list_depth == 0:
+        elif lower in {"ol", "ul"} and not self._nav_depth and self._pending_notice_list and self._list_depth == 0:
             self._list_depth = 1
-            self._list_tag = tag.lower()
+            self._list_tag = lower
             self._pending_notice_list = False
-        elif tag.lower() in {"ol", "ul"} and self._list_depth:
+        elif lower in {"ol", "ul"} and self._list_depth:
             self._list_depth += 1
-        elif tag.lower() == "a" and self._list_depth:
+        elif lower == "a" and self._list_depth and not self._nav_depth and self._anchor is None:
             self._anchor = (attrs_map.get("href", ""), [])
 
     def handle_data(self, data: str):
+        if self._nav_depth:
+            return
         if self._heading:
             self._heading_text.append(data)
         # On /students/pages/student-notices the section label is a plain text
@@ -421,7 +464,9 @@ class _ThaparNoticeLinks(HTMLParser):
 
     def handle_endtag(self, tag: str):
         lower = tag.lower()
-        if lower in {"h2", "h3", "h4"} and self._heading:
+        if lower == "nav" and self._nav_depth:
+            self._nav_depth -= 1
+        elif lower in {"h2", "h3", "h4"} and self._heading:
             heading = " ".join(" ".join(self._heading_text).split()).upper()
             self._pending_notice_list = heading in {"NOTICES", "NOTICE"}
             self._heading = False
@@ -487,7 +532,7 @@ class _CatalogRows(HTMLParser):
                 self._container_text = []
                 self._container_dates = []
                 self._anchors = []
-            elif self._container == "article" and lower == "article":
+            elif self._container == lower:
                 self._container_depth += 1
         if lower == "a":
             href = attrs_map.get("href", "").strip()
@@ -588,9 +633,12 @@ class _MumbaiCircularRows(HTMLParser):
         lower = tag.lower()
         if lower == "tr":
             self._in_row = True
+            self._in_cell = False
             self._cells = []
             self._row_links = []
         elif lower == "td" and self._in_row:
+            if self._in_cell:
+                self._cells.append(self._current_cell)
             self._in_cell = True
             self._current_cell = []
         elif lower == "a" and self._in_row:
@@ -614,12 +662,19 @@ class _MumbaiCircularRows(HTMLParser):
             self._cells.append(self._current_cell)
             self._in_cell = False
         elif lower == "tr" and self._in_row:
+            if self._in_cell:
+                self._cells.append(self._current_cell)
+                self._in_cell = False
             cells = [" ".join(cell).strip() for cell in self._cells]
             if len(cells) >= 5 and len(self._row_links) >= 1:
                 title, code, date = cells[2], cells[3], cells[4]
                 if code and title and code.lower() not in {"unique code", "code"}:
                     department = cells[1] if len(cells) > 1 else ""
-                    self.items.append((self._row_links[-1], title, code, date, department))
+                    chosen_link = next(
+                        (link for link in reversed(self._row_links) if ".pdf" in link.lower()),
+                        self._row_links[-1],
+                    )
+                    self.items.append((chosen_link, title, code, date, department))
             self._in_row = False
 
 
@@ -679,6 +734,9 @@ class _LiveAdapter(InstitutionAdapter):
         self.source_snapshot_cursor: str | None = None
         self._drive_access_token: str | None = None
         self.document_validators: dict[str, dict[str, str | None]] = {}
+        self.source_listing_count = 0
+        self._last_document_not_modified = False
+        self._last_post_not_modified = False
         self.client = PublicSiteClient(allowed_hosts)
 
     @staticmethod
@@ -691,6 +749,7 @@ class _LiveAdapter(InstitutionAdapter):
 
     def _drive_pdf(self, url: str, title: str, date: str | None = None):
         """Download a catalog-linked Drive PDF through public export or Google's read-only API."""
+        self._last_document_not_modified = False
         file_id = self._drive_file_id(url)
         if self.slug != "university-of-delhi" or not file_id:
             return None
@@ -748,11 +807,12 @@ class _LiveAdapter(InstitutionAdapter):
             validators = self.document_validators.get(url, {})
             if validators.get("etag"):
                 headers["If-None-Match"] = validators["etag"]
+            redirected = False
             for attempt in range(4):
                 try:
                     response = requests.get(
                         target,
-                        headers=headers if attempt == 0 else {},
+                        headers={} if redirected else headers,
                         stream=True,
                         allow_redirects=False,
                         timeout=(8, 15),
@@ -780,6 +840,7 @@ class _LiveAdapter(InstitutionAdapter):
                         raise SourceFetchError("Google Drive redirected outside its media hosts")
                     if not _host_is_public(host):
                         raise SourceFetchError("Google Drive media host did not resolve publicly")
+                    redirected = True
                     continue
                 if response.status_code in {429, 500, 502, 503, 504} and attempt < 2:
                     response.close()
@@ -787,6 +848,8 @@ class _LiveAdapter(InstitutionAdapter):
                     continue
                 if response.status_code == 304 and validators:
                     response.close()
+                    self._last_document_not_modified = True
+                    self.not_modified_count += 1
                     return None
                 if response.status_code != 200:
                     status = response.status_code
@@ -834,7 +897,7 @@ class _LiveAdapter(InstitutionAdapter):
                 if body:
                     fields.append(body)
                 return RawNotice(
-                    text="\\n".join(fields),
+                    text="\n".join(fields),
                     source_url=url,
                     institution_slug=self.slug,
                     external_id=url,
@@ -859,6 +922,7 @@ class _LiveAdapter(InstitutionAdapter):
             return None
 
     def _document(self, url: str, title: str, date: str | None = None, external_id: str | None = None):
+        self._last_document_not_modified = False
         try:
             validators = self.document_validators.get(url, {})
             conditional_headers = {}
@@ -873,12 +937,14 @@ class _LiveAdapter(InstitutionAdapter):
                 allow_not_modified=bool(conditional_headers),
             )
         except SourceNotModified:
+            self._last_document_not_modified = True
             self.not_modified_count += 1
             return None
         except Exception as exc:  # noqa: BLE001 - one bad attachment must not stop its source
             err_msg = str(exc)
-            if "HTTP 404" in err_msg or "HTTP 410" in err_msg or "SourceFetchError" in err_msg:
-                # Retain catalog metadata as listing-only so dead links on university portals do not fail the scrape
+            err_lower = err_msg.lower()
+            if "http 404" in err_lower or "http 410" in err_lower or "timed out" in err_lower:
+                # Retain catalog metadata as listing-only so dead or stalled links on university portals do not fail the scrape
                 fields = [f"Issued by: {self.name}", f"Subject: {title}"]
                 return RawNotice(
                     text="\n".join(fields),
@@ -899,10 +965,32 @@ class _LiveAdapter(InstitutionAdapter):
         try:
             content_type = headers.get("Content-Type", "").lower()
             path = urlsplit(url).path.lower()
-            is_pdf = "pdf" in content_type or path.endswith(".pdf")
+            body_prefix = data.lstrip()[:64].lower()
+            head_sample = data[:1024].lower()
+            is_html_body = body_prefix.startswith(
+                (b"<!doctype", b"<html", b"<head", b"<body", b"<script", b"<!--")
+            ) or (
+                "text/html" in content_type
+                and not body_prefix.startswith(b"%pdf")
+                and any(
+                    marker in head_sample
+                    for marker in (
+                        b"<html",
+                        b"<!doctype",
+                        b"<head",
+                        b"<body",
+                        b"<title",
+                        b"not found",
+                        b"error 404",
+                    )
+                )
+            )
+            is_pdf = ("pdf" in content_type or path.endswith(".pdf")) and not is_html_body
             image_suffixes = (".jpg", ".jpeg", ".png")
-            is_image = path.endswith(image_suffixes) and (
-                content_type.startswith("image/") or "octet-stream" in content_type
+            is_image = (
+                path.endswith(image_suffixes)
+                and (content_type.startswith("image/") or "octet-stream" in content_type)
+                and not is_html_body
             )
             if not is_pdf and not is_image:
                 self.errors.append(f"skipped unsupported notice attachment: {url}")
@@ -911,7 +999,7 @@ class _LiveAdapter(InstitutionAdapter):
                 if is_image:
                     from finalsay.services.extraction import text_from_image
 
-                    body = text_from_image(data, timeout=8)
+                    body = text_from_image(data, timeout=15)
                 else:
                     body = _pdf_text(data)
             except Exception:
@@ -1013,6 +1101,8 @@ class ThaparNoticeAdapter(_LiveAdapter):
 class NitjAcademicAdapter(_LiveAdapter):
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.not_modified_count = 0
+        self.source_listing_count = 0
         _final_url, _headers, body = self.client.get(self.source_url, MAX_JSON_BYTES)
         try:
             entries = json.loads(body.decode("utf-8"))
@@ -1030,10 +1120,11 @@ class NitjAcademicAdapter(_LiveAdapter):
             raw_url = html.unescape(str(entry.get("url") or "")).strip()
             if not title or not raw_url:
                 continue
-            url = urljoin(self.source_url, raw_url)
+            url = urljoin(self.source_url, quote(raw_url, safe="/%:@?&=+#"))
             if urlsplit(url).hostname not in self.allowed_hosts:
                 self.errors.append(f"skipped cross-host notice link: {url}")
                 continue
+            self.source_listing_count += 1
             external_id = str(entry.get("ref_no") or url)
             self.source_snapshot_keys.add(external_id)
             date = str(entry.get("date") or "").strip() or None
@@ -1054,12 +1145,15 @@ class IitbAcademicAdapter(_LiveAdapter):
 
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.not_modified_count = 0
+        self.source_listing_count = 0
         final_url, _headers, body = self.client.get(self.source_url, MAX_HTML_BYTES)
         parser = _PdfNoticeLinks()
         parser.feed(body.decode("utf-8", "replace"))
         self.source_snapshot_keys = set()
         self.source_snapshot_complete = False
         notices = []
+        seen_urls: set[str] = set()
         for href, title in parser.links:
             if len(notices) >= MAX_NOTICES_PER_SOURCE:
                 break
@@ -1069,11 +1163,15 @@ class IitbAcademicAdapter(_LiveAdapter):
             if urlsplit(url).hostname not in IITB_HOSTS:
                 self.errors.append(f"skipped cross-host notice link: {url}")
                 continue
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            self.source_listing_count += 1
             self.source_snapshot_keys.add(url)
             notice = self._document(url, title, external_id=url)
             if notice is not None:
                 notices.append(notice)
-        self.source_snapshot_complete = bool(parser.links) and len(parser.links) <= MAX_NOTICES_PER_SOURCE
+        self.source_snapshot_complete = bool(seen_urls) and len(seen_urls) <= MAX_NOTICES_PER_SOURCE
         return notices
 
 
@@ -1095,9 +1193,13 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
         match = re.search(r"/page/(\d+)/?", parsed.path)
         if match:
             return ("path", int(match.group(1)))
-        offset = parse_qs(parsed.query).get("offset")
+        qs = parse_qs(parsed.query)
+        offset = qs.get("offset")
         if offset and offset[0].isdigit():
             return ("offset", int(offset[0]))
+        page = qs.get("page")
+        if page and page[0].isdigit():
+            return ("page", int(page[0]))
         return None
 
     def _next_page(self, current_url: str, candidates: list[str]) -> str | None:
@@ -1112,7 +1214,7 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
             if current is None and candidate_index is not None:
                 if candidate_index[0] == "offset" and candidate_index[1] > 0:
                     normalized.append((candidate_index[1], candidate))
-                elif candidate_index[0] == "path" and candidate_index[1] > 1:
+                elif candidate_index[0] in {"path", "page"} and candidate_index[1] > 1:
                     normalized.append((candidate_index[1], candidate))
             elif (
                 current is not None
@@ -1168,8 +1270,12 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
             self.backfill_next_cursor = None
             self.backfill_complete = True
             return pages
+        visited = {start_url}
         page_limit = max(1, int(getattr(self, "backfill_page_limit", 1)))
         for _ in range(page_limit):
+            if cursor in visited:
+                self.backfill_next_cursor = None
+                break
             if urlsplit(cursor).hostname not in self.allowed_hosts:
                 self.errors.append("backfill cursor is outside the source host allowlist")
                 self.backfill_next_cursor = cursor
@@ -1182,6 +1288,8 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
                 )
                 self.backfill_next_cursor = cursor
                 return pages
+            visited.add(cursor)
+            visited.add(final_url)
             pages.append((final_url, body))
             page_parser = _CatalogRows()
             page_parser.feed(body.decode("utf-8", "replace"))
@@ -1281,12 +1389,18 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
 
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.not_modified_count = 0
+        self.source_listing_count = 0
         final_url, _headers, first_html = self.client.get(self.source_url, MAX_HTML_BYTES)
         self._complete_catalog_snapshot(final_url, first_html)
         pages = self._catalog_urls(final_url, first_html)
         records: dict[str, RawNotice] = {}
+        seen_urls: set[str] = set()
         notice_limit = getattr(self, "notice_limit", MAX_NOTICES_PER_SOURCE)
+        cap_reached = False
         for page_url, body in pages:
+            if cap_reached:
+                break
             parser = _CatalogRows()
             parser.feed(body.decode("utf-8", "replace"))
             for href, link_title, row_text in parser.items:
@@ -1304,9 +1418,14 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
                 # than silently dropping them from the source corpus.
                 if not looks_like_document and not self.include_all_catalog_rows:
                     continue
-                if len(records) >= notice_limit and document_url not in records:
+                if len(seen_urls) >= notice_limit and document_url not in seen_urls:
                     self.errors.append(f"notice cap reached ({notice_limit})")
+                    cap_reached = True
                     break
+                if document_url in seen_urls:
+                    continue
+                seen_urls.add(document_url)
+                self.source_listing_count += 1
                 title = (link_title or "").strip()
                 if title.lower() in {"pdf", "download", "view", "click here", "read more"}:
                     title = row_text
@@ -1316,10 +1435,13 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
                     title = _LISTING_DATE_RE.sub("", title).strip(" ,|-")
                     title = re.sub(r"\s+(?:STUDENT|RESULT|REVALUATION)\s*$", "", title, flags=re.IGNORECASE)
                     title = title or "University of Delhi examination notification"
+                self._last_document_not_modified = False
                 if parsed.hostname in self.allowed_hosts and looks_like_document:
                     notice = self._document(document_url, title, date=publication_date, external_id=document_url)
                 else:
                     notice = self._drive_pdf(document_url, title, date=publication_date)
+                if notice is None and self._last_document_not_modified:
+                    continue
                 if notice is None:
                     # Keep notices whose official catalog links to a broken PDF,
                     # but report reduced extraction in the source run.
@@ -1381,10 +1503,14 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
             current_title = unique_attachments.get(normalized, "")
             if attachment_title.strip() or not current_title:
                 unique_attachments[normalized] = attachment_title
+        self._last_post_not_modified = False
+        checked_attachments = 0
+        not_modified_attachments = 0
         for attachment_url, attachment_title in list(unique_attachments.items())[:5]:
             if urlsplit(attachment_url).hostname not in VTU_HOSTS:
                 self.errors.append(f"skipped cross-host VTU attachment: {attachment_url[:200]}")
                 continue
+            checked_attachments += 1
             raw = self._document(
                 attachment_url,
                 attachment_title or title,
@@ -1397,6 +1523,10 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
                 source_file = source_file or attachment_url
                 source_etag = source_etag or raw.metadata.get("source_etag")
                 source_last_modified = source_last_modified or raw.metadata.get("source_last_modified")
+            elif getattr(self, "_last_document_not_modified", False):
+                not_modified_attachments += 1
+        if checked_attachments > 0 and not texts and not_modified_attachments == checked_attachments:
+            self._last_post_not_modified = True
         if not texts:
             texts = [listing_text or title]
         extraction_quality = (
@@ -1421,10 +1551,13 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
 
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.not_modified_count = 0
+        self.source_listing_count = 0
         final_url, _headers, first_html = self.client.get(self.source_url, MAX_HTML_BYTES)
         self._complete_catalog_snapshot(final_url, first_html)
         pages = self._catalog_urls(final_url, first_html)
         records: dict[str, RawNotice] = {}
+        seen_posts: set[str] = set()
         for page_index, (page_url, body) in enumerate(pages):
             listing = _CatalogRows()
             listing.feed(body.decode("utf-8", "replace"))
@@ -1447,20 +1580,24 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
                     if processed_from_page >= page_limit:
                         self.errors.append(f"notice cap reached ({page_limit})")
                         break
+                    self.source_listing_count += 1
                     notice = self._document(
                         post_url, listing_title, _listing_date(listing_text), post_url
                     )
-                    if notice is not None:
+                    if notice is not None and not getattr(self, "_last_document_not_modified", False):
                         records[post_url] = notice
-                        processed_from_page += 1
+                    processed_from_page += 1
                     continue
                 if not re.search(r"/\d{4}/\d{1,2}/\d+/?$", parsed.path):
                     continue
-                if post_url in records:
+                if post_url in seen_posts:
                     continue
                 if processed_from_page >= page_limit:
                     self.errors.append(f"notice cap reached ({page_limit})")
                     break
+                seen_posts.add(post_url)
+                self.source_listing_count += 1
+                self._last_post_not_modified = False
                 try:
                     notice = self.fetch_post(post_url, listing_title, listing_text)
                 except Exception as exc:  # one withdrawn or slow post must not stop the catalog
@@ -1477,7 +1614,8 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
                             "extraction_quality": "listing_only",
                         },
                     )
-                records[post_url] = notice
+                if not self._last_post_not_modified:
+                    records[post_url] = notice
                 processed_from_page += 1
         return list(records.values())
 
@@ -1542,6 +1680,13 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
             else []
         )
         selected_items = recent_items + historical_items
+        deduped_items: list[tuple[str, str, str, str, str]] = []
+        seen_codes: set[str] = set()
+        for item in selected_items:
+            if item[2] in seen_codes:
+                continue
+            seen_codes.add(item[2])
+            deduped_items.append(item)
         if cursor_error:
             self.backfill_next_cursor = cursor
         elif not self.backfill_complete and historical_items:
@@ -1555,7 +1700,7 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
             self.backfill_complete = True
         else:
             self.backfill_next_cursor = None
-        for href, title, circular_code, date, department in selected_items:
+        for href, title, circular_code, date, department in deduped_items:
             attachment = urljoin(final_url, quote(html.unescape(href).strip(), safe="/%:@?&=+#"))
             if urlsplit(attachment).hostname not in MUMBAI_HOSTS:
                 self.errors.append(f"skipped cross-host Mumbai attachment: {attachment[:200]}")
@@ -1576,12 +1721,15 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
                 self.errors.append(f"skipped unsupported or suspicious Mumbai attachment: {attachment[:200]}")
                 continue
             publication_date = _listing_date(date)
+            self.source_listing_count += 1
             raw = self._document(
                 attachment,
                 title,
                 date=publication_date,
                 external_id=f"mumbai:{circular_code}",
             )
+            if raw is None and getattr(self, "_last_document_not_modified", False):
+                continue
             if raw is None:
                 listing = (
                     f"Issued by: {self.name}\nSubject: {title}\n"
@@ -1629,7 +1777,7 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
         final_url, _headers, body = self.client.get(self.source_url, MAX_HTML_BYTES)
         decoded = body.decode("utf-8", "replace")
 
-        # 1. Look for titled PDF links
+        # 1. Look for titled document/PDF links across the page
         pdf_parser = _PdfNoticeLinks()
         pdf_parser.feed(decoded)
 
@@ -1639,14 +1787,23 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
 
         seen_urls: set[str] = set()
         notices: list[RawNotice] = []
+        cap_reached = False
 
-        # Process titled PDF links
-        for href, title in pdf_parser.links[:self.notice_limit]:
-            href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
-            url = urljoin(final_url, href)
+        # Process titled PDF / image document links first (filter before slicing so nav links don't crowd out PDFs)
+        for href, title in pdf_parser.links:
+            if self.source_listing_count >= self.notice_limit:
+                cap_reached = True
+                break
+            raw_href = html.unescape(href).strip()
+            if not raw_href or raw_href.startswith(("#", "javascript:", "mailto:")):
+                continue
+            url = urljoin(final_url, quote(raw_href, safe="/%:@?&=+#"))
             parsed = urlsplit(url)
             if parsed.hostname not in self.allowed_hosts:
                 self.skipped_external_links.append(url)
+                continue
+            path_lower = parsed.path.lower()
+            if not path_lower.endswith((".pdf", ".jpg", ".jpeg", ".png")):
                 continue
             if url in seen_urls:
                 continue
@@ -1656,7 +1813,7 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
             notice = self._document(url, title, date=publication_date, external_id=url)
             if notice is not None:
                 notices.append(notice)
-            else:
+            elif not self._last_document_not_modified:
                 notices.append(
                     RawNotice(
                         text=f"Issued by: {self.name}\nSubject: {title}",
@@ -1673,22 +1830,27 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
                 )
 
         # Process catalog rows for additional notices or listing-only rows
-        for href, title, row_text in catalog_parser.items[:self.notice_limit]:
-            if len(notices) >= self.notice_limit:
+        for href, title, row_text in catalog_parser.items:
+            if self.source_listing_count >= self.notice_limit:
+                cap_reached = True
                 break
-            href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
-            url = urljoin(final_url, href) if href else final_url
+            raw_href = html.unescape(href).strip()
+            if raw_href.startswith(("#", "javascript:", "mailto:")):
+                continue
+            url = urljoin(final_url, quote(raw_href, safe="/%:@?&=+#")) if raw_href else final_url
             parsed = urlsplit(url)
             if parsed.hostname not in self.allowed_hosts:
                 continue
-            if url in seen_urls:
+            if url in seen_urls or url.rstrip("/") == final_url.rstrip("/"):
+                continue
+            clean_title = (title or row_text or "Official notice").strip()[:500]
+            if not clean_title:
                 continue
             seen_urls.add(url)
-
-            clean_title = (title or row_text or "Official notice").strip()[:500]
+            self.source_listing_count += 1
             publication_date = _listing_date(row_text) or _publication_date(clean_title)
 
-            if url.lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png")):
+            if parsed.path.lower().endswith((".pdf", ".jpg", ".jpeg", ".png")):
                 notice = self._document(url, clean_title, date=publication_date, external_id=url)
             else:
                 notice = RawNotice(
@@ -1706,7 +1868,7 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
                 notices.append(notice)
 
         self.source_snapshot_keys = seen_urls
-        self.source_snapshot_complete = bool(notices)
+        self.source_snapshot_complete = bool(seen_urls) and not cap_reached
         return notices
 
 
@@ -1735,9 +1897,6 @@ def validate_scrape_config(
             raise SourceFetchError("source URL must use HTTPS on this adapter's official host")
         if resolve_host:
             validate_source_url(source_url, allowed[scrape_type])
-        else:
-            if not _host_is_public(host):
-                raise SourceFetchError("source host did not resolve exclusively to public IP addresses")
     else:
         # Custom or generic scraper allows any valid public HTTPS institution host
         if resolve_host and not _host_is_public(host):

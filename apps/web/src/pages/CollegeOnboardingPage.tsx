@@ -14,12 +14,29 @@ export default function CollegeOnboardingPage() {
   const [error, setError] = useState('')
 
   useEffect(() => {
+    let cancelled = false
     api
       .get<InstitutionChoice[]>('/institutions')
-      .then((res) => setInstitutions(res.data))
-      .catch((err) => setError(errorMessage(err)))
-      .finally(() => setLoading(false))
-  }, [])
+      .then((res) => {
+        if (cancelled) return
+        setInstitutions(res.data)
+        const currentId = user?.institution_id?.toString() ?? ''
+        if (currentId && res.data.some((inst) => String(inst.id) === currentId)) {
+          setInstitutionId(currentId)
+        } else {
+          setInstitutionId('')
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [user?.institution_id])
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
