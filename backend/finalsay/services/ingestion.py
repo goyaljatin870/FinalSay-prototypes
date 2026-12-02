@@ -159,6 +159,18 @@ def _clip(value: str | None, limit: int) -> str | None:
     return value[:limit] if value else value
 
 
+def _result_digest(result: ExtractionResult) -> str:
+    """Compute canonical content digest matching persisted clipped columns."""
+    return sha256_notice(
+        result.redacted_text,
+        _clip(result.field_value("issuer"), 200),
+        _clip(result.field_value("date"), 80),
+        _clip(result.field_value("deadline"), 80),
+        _clip(result.field_value("audience"), 200),
+        result.field_value("action"),
+    )
+
+
 def _apply_extraction(notice: Notice, result: ExtractionResult) -> None:
     """Copy extracted fields onto the notice columns and compute its hash."""
     notice.redacted_text = result.redacted_text
@@ -208,14 +220,7 @@ def upsert_official(
     old hashes and Merkle proofs remain verifiable.
     """
     result = extraction.extract(text=raw.text)
-    digest = sha256_notice(
-        result.redacted_text,
-        result.field_value("issuer"),
-        result.field_value("date"),
-        result.field_value("deadline"),
-        result.field_value("audience"),
-        result.field_value("action"),
-    )
+    digest = _result_digest(result)
     source_url = (
         extraction.normalize_unicode_text(raw.source_url)[:1_000] if raw.source_url else None
     )

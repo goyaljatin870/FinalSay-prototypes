@@ -700,7 +700,15 @@ def _listing_date(text: str) -> str | None:
 def _pdf_text(data: bytes) -> str:
     from finalsay.services.extraction import text_from_pdf
 
-    return text_from_pdf(data)[:30_000]
+    try:
+        return text_from_pdf(
+            data,
+            max_ocr_pages=3,
+            ocr_budget_seconds=20.0,
+            fast_ocr=True,
+        )[:30_000]
+    except TypeError:
+        return text_from_pdf(data)[:30_000]
 
 
 def _publication_date(text: str) -> str | None:
@@ -747,6 +755,106 @@ class _LiveAdapter(InstitutionAdapter):
         match = re.fullmatch(r"/file/d/([A-Za-z0-9_-]+)/view/?", parsed.path)
         return match.group(1) if match else None
 
+    @staticmethod
+    def _is_google_drive_media_host(host: str) -> bool:
+        return host in {"drive.google.com", "drive.usercontent.google.com"} or host.endswith(
+            ".googleusercontent.com"
+        )
+
+    def _build_drive_raw_notice(
+        self,
+        url: str,
+        title: str,
+        date: str | None,
+        data: bytes,
+        source_etag: str | None,
+        source_last_modified: str | None,
+    ) -> RawNotice:
+        try:
+            body = _pdf_text(data)
+        except Exception:
+            body = ""
+        publication_date = date or _publication_date(body)
+        fields = [f"Issued by: {self.name}", f"Subject: {title}"]
+        if body:
+            fields.append(body)
+        return RawNotice(
+            text="\n".join(fields),
+            source_url=url,
+            institution_slug=self.slug,
+            external_id=url,
+            metadata={
+                "title": title[:500],
+                "source_date": publication_date,
+                "attachment_url": url,
+                "extraction_quality": "extracted" if body else "unextractable",
+                "source_content_sha256": hashlib.sha256(data).hexdigest(),
+                "source_etag": source_etag,
+                "source_last_modified": source_last_modified,
+            },
+        )
+
+    def _public_drive_get(
+        self, start_url: str, validators: dict[str, str | None]
+    ) -> tuple[dict[str, str], bytes]:
+        opener = build_opener(
+            HTTPSHandler(context=ssl.create_default_context()), _NoRedirect()
+        )
+        req_headers: dict[str, str] = {"User-Agent": USER_AGENT}
+        if validators.get("etag"):
+            req_headers["If-None-Match"] = validators["etag"]
+        if validators.get("last_modified"):
+            req_headers["If-Modified-Since"] = validators["last_modified"]
+        current = start_url
+        for _hop in range(5):
+            parsed = urlsplit(current)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if (
+                parsed.scheme != "https"
+                or parsed.username
+                or parsed.password
+                or not self._is_google_drive_media_host(host)
+                or not _host_is_public(host)
+            ):
+                raise SourceFetchError("Google Drive redirected outside allowed public hosts")
+            headers = req_headers if current == start_url else {"User-Agent": USER_AGENT}
+            req = Request(current, headers=headers, method="GET")
+            try:
+                response = opener.open(req, timeout=DEFAULT_REQUEST_TIMEOUT)
+            except HTTPError as exc:
+                with exc:
+                    if exc.code in {301, 302, 303, 307, 308}:
+                        location = exc.headers.get("Location")
+                        if not location:
+                            raise SourceFetchError("Google Drive redirect missing destination") from exc
+                        current = urljoin(current, location.strip())
+                        continue
+                    if exc.code == 304 and validators:
+                        raise SourceNotModified(current) from exc
+                    if exc.code in {401, 403}:
+                        raise SourceFetchError(
+                            "Google Drive denied public read access; configure FINALSAY_GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE or share publicly"
+                        ) from exc
+                    if exc.code == 404:
+                        raise SourceFetchError("Google Drive returned HTTP 404 for the linked official PDF") from exc
+                    raise SourceFetchError(f"Google Drive returned HTTP {exc.code}") from exc
+            except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                raise SourceFetchError(f"Google Drive request failed: {exc}") from exc
+            with response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise SourceFetchError("Google Drive redirect missing destination")
+                    current = urljoin(current, location.strip())
+                    continue
+                if response.status == 304 and validators:
+                    raise SourceNotModified(current)
+                if response.status != 200:
+                    raise SourceFetchError(f"Google Drive returned HTTP {response.status}")
+                data = _read_bounded_response(response, MAX_PDF_BYTES)
+                return dict(response.headers.items()), data
+        raise SourceFetchError("Google Drive redirect limit exceeded")
+
     def _drive_pdf(self, url: str, title: str, date: str | None = None):
         """Download a catalog-linked Drive PDF through public export or Google's read-only API."""
         self._last_document_not_modified = False
@@ -755,56 +863,67 @@ class _LiveAdapter(InstitutionAdapter):
             return None
         from finalsay.config import get_settings
 
+        validators = self.document_validators.get(url, {})
         credential_file = get_settings().google_drive_service_account_file
         if not credential_file:
-            # Attempt direct public download for publicly accessible Drive files
             try:
                 public_target = f"https://drive.google.com/uc?export=download&id={file_id}"
-                req = Request(public_target, headers={"User-Agent": USER_AGENT}, method="GET")
-                opener = build_opener(HTTPSHandler(context=ssl.create_default_context()))
-                with opener.open(req, timeout=DEFAULT_REQUEST_TIMEOUT) as response:
-                    if response.status == 200:
-                        data = _read_bounded_response(response, MAX_PDF_BYTES)
-                        if data.startswith(b"%PDF-") or b"%PDF-" in data[:1024]:
-                            body = _pdf_text(data)
-                            publication_date = date or _publication_date(body)
-                            fields = [f"Issued by: {self.name}", f"Subject: {title}"]
-                            if body:
-                                fields.append(body)
-                            return RawNotice(
-                                text="\n".join(fields),
-                                source_url=url,
-                                institution_slug=self.slug,
-                                external_id=url,
-                                metadata={
-                                    "title": title[:500],
-                                    "source_date": publication_date,
-                                    "extraction_quality": "extracted" if body else "unextractable",
-                                    "source_content_sha256": hashlib.sha256(data).hexdigest(),
-                                    "attachment_url": url,
-                                },
+                headers, data = self._public_drive_get(public_target, validators)
+                if not data.startswith(b"%PDF-") and b"%PDF-" not in data[:1024]:
+                    body_text = data.decode("utf-8", "replace")
+                    action_match = re.search(
+                        r'<form[^>]+action="([^"]+)"', body_text, re.IGNORECASE
+                    )
+                    if action_match:
+                        action_url = html.unescape(action_match.group(1))
+                        params = dict(
+                            re.findall(
+                                r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"',
+                                body_text,
+                                re.IGNORECASE,
                             )
-            except Exception:
-                pass
-
-            return None
+                        )
+                        if action_url and params:
+                            confirm_url = f"{action_url}?{urlencode(params)}"
+                            headers, data = self._public_drive_get(confirm_url, {})
+                if not data or (not data.startswith(b"%PDF-") and b"%PDF-" not in data[:1024]):
+                    raise SourceFetchError("Google Drive response was not a readable PDF")
+                return self._build_drive_raw_notice(
+                    url,
+                    title,
+                    date,
+                    data,
+                    headers.get("ETag") or headers.get("etag"),
+                    headers.get("Last-Modified") or headers.get("last-modified"),
+                )
+            except SourceNotModified:
+                self._last_document_not_modified = True
+                self.not_modified_count += 1
+                return None
+            except SourceFetchError as exc:
+                self.errors.append(f"{exc}: {url[:200]}")
+                return None
+            except Exception as exc:  # noqa: BLE001 - one inaccessible Drive file must not stop its source
+                self.errors.append(
+                    f"Google Drive PDF retrieval failed ({type(exc).__name__}): {str(exc)[:140]}"
+                )
+                return None
         try:
             if self._drive_access_token is None:
-                from google.auth.transport.requests import Request
+                from google.auth.transport.requests import Request as GoogleAuthRequest
                 from google.oauth2.service_account import Credentials
 
                 credentials = Credentials.from_service_account_file(
                     credential_file,
                     scopes=["https://www.googleapis.com/auth/drive.readonly"],
                 )
-                credentials.refresh(Request())
+                credentials.refresh(GoogleAuthRequest())
                 self._drive_access_token = credentials.token
 
             import requests
 
             target = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media"
             headers = {"Authorization": f"Bearer {self._drive_access_token}"}
-            validators = self.document_validators.get(url, {})
             if validators.get("etag"):
                 headers["If-None-Match"] = validators["etag"]
             redirected = False
@@ -888,28 +1007,8 @@ class _LiveAdapter(InstitutionAdapter):
                     data = b"".join(chunks)
                 if not data or ("pdf" not in content_type and not data.startswith(b"%PDF")):
                     raise SourceFetchError("Google Drive response was not a PDF")
-                try:
-                    body = _pdf_text(data)
-                except Exception:
-                    body = ""
-                publication_date = date or _publication_date(body)
-                fields = [f"Issued by: {self.name}", f"Subject: {title}"]
-                if body:
-                    fields.append(body)
-                return RawNotice(
-                    text="\n".join(fields),
-                    source_url=url,
-                    institution_slug=self.slug,
-                    external_id=url,
-                    metadata={
-                        "title": title[:500],
-                        "source_date": publication_date,
-                        "attachment_url": url,
-                        "extraction_quality": "extracted" if body else "unextractable",
-                        "source_content_sha256": hashlib.sha256(data).hexdigest(),
-                        "source_etag": source_etag,
-                        "source_last_modified": source_last_modified,
-                    },
+                return self._build_drive_raw_notice(
+                    url, title, date, data, source_etag, source_last_modified
                 )
             raise SourceFetchError("Google Drive media redirect limit exceeded")
         except SourceFetchError as exc:
@@ -1087,7 +1186,7 @@ class ThaparNoticeAdapter(_LiveAdapter):
                 # list as a failed poll.
                 self.skipped_external_links.append(url)
                 continue
-            if not url.lower().split("?", 1)[0].endswith(".pdf"):
+            if not url.lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png")):
                 continue
             self.source_listing_count += 1
             self.source_snapshot_keys.add(url)
@@ -1099,8 +1198,28 @@ class ThaparNoticeAdapter(_LiveAdapter):
 
 
 class NitjAcademicAdapter(_LiveAdapter):
+    @staticmethod
+    def _clean_html_desc(raw_desc: str) -> tuple[str, str | None]:
+        if not raw_desc:
+            return "", None
+        parser = _PdfNoticeLinks()
+        parser.feed(raw_desc)
+        first_doc = next(
+            (
+                html.unescape(href).strip()
+                for href, _t in parser.links
+                if html.unescape(href).strip().lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png"))
+            ),
+            None,
+        )
+        plain = re.sub(r"<[^>]+>", " ", raw_desc)
+        plain = html.unescape(plain).replace("\xa0", " ")
+        plain = re.sub(r"\s+", " ", plain).strip()
+        return plain, first_doc
+
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.skipped_external_links: list[str] = []
         self.not_modified_count = 0
         self.source_listing_count = 0
         _final_url, _headers, body = self.client.get(self.source_url, MAX_JSON_BYTES)
@@ -1112,31 +1231,106 @@ class NitjAcademicAdapter(_LiveAdapter):
             raise SourceFetchError("NITJ notice API response was not a list")
         self.source_snapshot_keys = set()
         self.source_snapshot_complete = False
-        notices = []
-        for entry in entries[:MAX_NOTICES_PER_SOURCE]:
+
+        visible_entries: list[dict] = []
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            title = html.unescape(str(entry.get("title") or "")).strip()
-            raw_url = html.unescape(str(entry.get("url") or "")).strip()
-            if not title or not raw_url:
+            show_val = entry.get("show")
+            if show_val is not None and str(show_val).strip().lower() == "false":
                 continue
+            visible_entries.append(entry)
+
+        if any(isinstance(e.get("updatedAt") or e.get("createdAt"), str) for e in visible_entries):
+            visible_entries.sort(
+                key=lambda e: str(e.get("updatedAt") or e.get("createdAt") or ""),
+                reverse=True,
+            )
+
+        notices = []
+        for entry in visible_entries[:MAX_NOTICES_PER_SOURCE]:
+            title = html.unescape(str(entry.get("title") or "")).strip()
+            raw_url = html.unescape(
+                str(entry.get("pdfLink") or entry.get("url") or entry.get("link") or "")
+            ).strip()
+            desc, desc_doc_url = self._clean_html_desc(str(entry.get("desc") or ""))
+            if not raw_url and desc_doc_url:
+                raw_url = desc_doc_url
+            if not title:
+                continue
+            external_id = str(entry.get("ref_no") or entry.get("_id") or raw_url or title[:120]).strip()
+            raw_date = str(entry.get("date") or "").strip()
+            if not raw_date:
+                iso_ts = str(entry.get("updatedAt") or entry.get("createdAt") or "").strip()
+                raw_date = iso_ts[:10] if len(iso_ts) >= 10 and iso_ts[4:5] == "-" else ""
+            date = raw_date or None
+
+            if not raw_url:
+                self.source_listing_count += 1
+                self.source_snapshot_keys.add(external_id)
+                notices.append(
+                    RawNotice(
+                        text=f"Issued by: {self.name}\nSubject: {title}" + (f"\n{desc}" if desc else ""),
+                        source_url=self.source_url,
+                        institution_slug=self.slug,
+                        external_id=external_id,
+                        metadata={
+                            "title": title[:500],
+                            "source_date": date,
+                            "extraction_quality": "listing_only",
+                        },
+                    )
+                )
+                continue
+
             url = urljoin(self.source_url, quote(raw_url, safe="/%:@?&=+#"))
-            if urlsplit(url).hostname not in self.allowed_hosts:
-                self.errors.append(f"skipped cross-host notice link: {url}")
+            parsed = urlsplit(url)
+            if parsed.hostname not in self.allowed_hosts:
+                self.skipped_external_links.append(url)
                 continue
             self.source_listing_count += 1
-            external_id = str(entry.get("ref_no") or url)
             self.source_snapshot_keys.add(external_id)
-            date = str(entry.get("date") or "").strip() or None
-            notice = self._document(
-                url,
-                title,
-                date=date,
-                external_id=external_id,
-            )
-            if notice is not None:
-                notices.append(notice)
-        self.source_snapshot_complete = bool(entries) and len(entries) <= MAX_NOTICES_PER_SOURCE
+            if parsed.path.lower().endswith((".pdf", ".jpg", ".jpeg", ".png")):
+                notice = self._document(
+                    url,
+                    title,
+                    date=date,
+                    external_id=external_id,
+                )
+                if notice is not None:
+                    if desc and desc not in notice.text:
+                        notice.text = f"{notice.text}\n{desc}"
+                    notices.append(notice)
+                elif not self._last_document_not_modified:
+                    notices.append(
+                        RawNotice(
+                            text=f"Issued by: {self.name}\nSubject: {title}" + (f"\n{desc}" if desc else ""),
+                            source_url=url,
+                            institution_slug=self.slug,
+                            external_id=external_id,
+                            metadata={
+                                "title": title[:500],
+                                "source_date": date,
+                                "attachment_url": url,
+                                "extraction_quality": "listing_only",
+                            },
+                        )
+                    )
+            else:
+                notices.append(
+                    RawNotice(
+                        text=f"Issued by: {self.name}\nSubject: {title}" + (f"\nOfficial listing: {desc}" if desc else ""),
+                        source_url=url,
+                        institution_slug=self.slug,
+                        external_id=external_id,
+                        metadata={
+                            "title": title[:500],
+                            "source_date": date,
+                            "extraction_quality": "listing_only",
+                        },
+                    )
+                )
+        self.source_snapshot_complete = bool(visible_entries) and len(visible_entries) <= MAX_NOTICES_PER_SOURCE
         return notices
 
 
@@ -1158,7 +1352,7 @@ class IitbAcademicAdapter(_LiveAdapter):
             if len(notices) >= MAX_NOTICES_PER_SOURCE:
                 break
             url = urljoin(final_url, quote(html.unescape(href).strip(), safe="/%:@?&=+#"))
-            if not url.lower().split("?", 1)[0].endswith(".pdf"):
+            if not url.lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png")):
                 continue
             if urlsplit(url).hostname not in IITB_HOSTS:
                 self.errors.append(f"skipped cross-host notice link: {url}")
@@ -1186,6 +1380,10 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
 
     supports_backfill = True
     include_all_catalog_rows = False
+
+    @staticmethod
+    def _normalize_document_url(document_url: str) -> str:
+        return document_url
 
     @staticmethod
     def _page_index(url: str) -> tuple[str, int] | None:
@@ -1333,9 +1531,11 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
             parser = _CatalogRows()
             parser.feed(body.decode("utf-8", "replace"))
             for href, title, _row_text in parser.items:
-                notice_url = urljoin(
-                    current_url,
-                    quote(html.unescape(href).strip(), safe="/%:@?&=+#"),
+                notice_url = self._normalize_document_url(
+                    urljoin(
+                        current_url,
+                        quote(html.unescape(href).strip(), safe="/%:@?&=+#"),
+                    )
                 )
                 parsed = urlsplit(notice_url)
                 if parsed.hostname not in self.allowed_hosts:
@@ -1355,7 +1555,7 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
                         self.source_snapshot_keys.add(notice_url)
                     continue
                 looks_like_document = (
-                    parsed.path.lower().endswith(".pdf")
+                    parsed.path.lower().endswith((".pdf", ".jpg", ".jpeg", ".png"))
                     or "/file/d/" in parsed.path.lower()
                     or any(token in parsed.path.lower() for token in ("attachment", "download", "view"))
                     or any(token in title.lower() for token in ("pdf", "download", "circular"))
@@ -1404,10 +1604,12 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
             parser = _CatalogRows()
             parser.feed(body.decode("utf-8", "replace"))
             for href, link_title, row_text in parser.items:
-                document_url = urljoin(page_url, quote(html.unescape(href).strip(), safe="/%:@?&=+#"))
+                document_url = self._normalize_document_url(
+                    urljoin(page_url, quote(html.unescape(href).strip(), safe="/%:@?&=+#"))
+                )
                 parsed = urlsplit(document_url)
                 looks_like_document = (
-                    parsed.path.lower().endswith(".pdf")
+                    parsed.path.lower().endswith((".pdf", ".jpg", ".jpeg", ".png"))
                     or "/file/d/" in parsed.path.lower()
                     or any(token in parsed.path.lower() for token in ("attachment", "download", "view"))
                     or any(token in link_title.lower() for token in ("pdf", "download", "circular"))
@@ -1419,7 +1621,6 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
                 if not looks_like_document and not self.include_all_catalog_rows:
                     continue
                 if len(seen_urls) >= notice_limit and document_url not in seen_urls:
-                    self.errors.append(f"notice cap reached ({notice_limit})")
                     cap_reached = True
                     break
                 if document_url in seen_urls:
@@ -1465,9 +1666,9 @@ class _PaginatedCatalogAdapter(_LiveAdapter):
 class VtuExaminationAdapter(_PaginatedCatalogAdapter):
     """VTU's public WordPress Examination category and PDF attachments."""
 
-    # Keep the latest page responsive while advancing older backfill gradually.
+    # Keep the latest page and each backfill page aligned with VTU's 10-post page size.
     notice_limit = 10
-    backfill_notice_limit = 5
+    backfill_notice_limit = 10
 
     def fetch_post(self, post_url: str, title: str, listing_text: str = "") -> RawNotice:
         """Fetch one known VTU post and extract only its official attachments."""
@@ -1578,7 +1779,6 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
                     parsed = urlsplit(post_url)
                 if parsed.path.lower().endswith(".pdf"):
                     if processed_from_page >= page_limit:
-                        self.errors.append(f"notice cap reached ({page_limit})")
                         break
                     self.source_listing_count += 1
                     notice = self._document(
@@ -1593,7 +1793,6 @@ class VtuExaminationAdapter(_PaginatedCatalogAdapter):
                 if post_url in seen_posts:
                     continue
                 if processed_from_page >= page_limit:
-                    self.errors.append(f"notice cap reached ({page_limit})")
                     break
                 seen_posts.add(post_url)
                 self.source_listing_count += 1
@@ -1630,6 +1829,14 @@ class DuExaminationAdapter(_PaginatedCatalogAdapter):
     backfill_page_limit = 5
     backfill_page_size = 20
     include_all_catalog_rows = True
+
+    @staticmethod
+    def _normalize_document_url(document_url: str) -> str:
+        parsed = urlsplit(document_url)
+        if parsed.hostname in DU_HOSTS and "/index.php/uploads/" in parsed.path:
+            fixed_path = parsed.path.replace("/index.php/uploads/", "/uploads/", 1)
+            return parsed._replace(path=fixed_path).geturl()
+        return document_url
 
 
 class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
@@ -1760,6 +1967,77 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
         return notices
 
 
+class _GenericListNoticeLinks(HTMLParser):
+    """Collect notice-like <li> links outside navigation, header, and footer chrome."""
+
+    _NOTICE_URL_HINT = re.compile(
+        r"(?:notice|circular|announcement|exam|examination|academic|notification|download)",
+        re.IGNORECASE,
+    )
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items: list[tuple[str, str, str]] = []
+        self._skip_depth = 0
+        self._li_depth = 0
+        self._li_text: list[str] = []
+        self._li_anchors: list[tuple[str, str]] = []
+        self._anchor: tuple[str, list[str]] | None = None
+
+    def handle_starttag(self, tag: str, attrs):  # noqa: ANN001
+        lower = tag.lower()
+        if lower in {"nav", "header", "footer"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if lower == "li":
+            if self._li_depth == 0:
+                self._li_text = []
+                self._li_anchors = []
+            self._li_depth += 1
+        elif lower == "a" and self._li_depth > 0 and self._anchor is None:
+            attrs_map = dict(attrs)
+            href = attrs_map.get("href", "").strip()
+            title = (attrs_map.get("title") or attrs_map.get("aria-label") or "").strip()
+            if href:
+                self._anchor = (href, [title] if title else [])
+
+    def handle_data(self, data: str):
+        if self._skip_depth:
+            return
+        clean = " ".join(data.split())
+        if not clean:
+            return
+        if self._li_depth > 0:
+            self._li_text.append(clean)
+        if self._anchor is not None:
+            self._anchor[1].append(clean)
+
+    def handle_endtag(self, tag: str):
+        lower = tag.lower()
+        if lower in {"nav", "header", "footer"} and self._skip_depth:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if lower == "a" and self._anchor is not None:
+            href, title_parts = self._anchor
+            title = " ".join(" ".join(title_parts).split())
+            if href:
+                self._li_anchors.append((href, title))
+            self._anchor = None
+        elif lower == "li" and self._li_depth:
+            self._li_depth -= 1
+            if self._li_depth == 0:
+                row_text = " ".join(self._li_text)[:2_000]
+                for href, title in self._li_anchors:
+                    if self._NOTICE_URL_HINT.search(href) or self._NOTICE_URL_HINT.search(title):
+                        self.items.append((href, title or row_text[:500], row_text))
+                self._li_text = []
+                self._li_anchors = []
+
+
 class GenericHtmlNoticeAdapter(_LiveAdapter):
     """Generic adapter for institutional notice boards and announcement pages.
 
@@ -1784,6 +2062,9 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
         # 2. Look for table/card/list notice rows
         catalog_parser = _CatalogRows()
         catalog_parser.feed(decoded)
+        list_parser = _GenericListNoticeLinks()
+        list_parser.feed(decoded)
+        combined_rows = list(catalog_parser.items) + list(list_parser.items)
 
         seen_urls: set[str] = set()
         notices: list[RawNotice] = []
@@ -1829,8 +2110,8 @@ class GenericHtmlNoticeAdapter(_LiveAdapter):
                     )
                 )
 
-        # Process catalog rows for additional notices or listing-only rows
-        for href, title, row_text in catalog_parser.items:
+        # Process catalog and list notice rows for additional notices or listing-only rows
+        for href, title, row_text in combined_rows:
             if self.source_listing_count >= self.notice_limit:
                 cap_reached = True
                 break

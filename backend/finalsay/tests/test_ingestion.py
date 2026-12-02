@@ -1831,3 +1831,31 @@ def test_duplicate_student_submission_sets_duplicate_id_and_audit_signals(
     )
     assert persisted.status_code == 200, persisted.text
     assert persisted.json()["duplicate_submission_id"] == first_body["submission_id"]
+
+
+def test_upsert_official_does_not_reversion_when_extracted_fields_hit_clip_limit(db_session):
+    inst = ingestion.get_or_create_institution(
+        db_session, "clip-dedupe-u", "Clip Dedupe University", "https://custom.edu/notices"
+    )
+    long_deadline = "30 May 2026 " + ("extended for elective allotment submission " * 3)
+    raw = RawNotice(
+        text=(
+            "Issued by: Clip Dedupe University\n"
+            "Subject: Department Elective Choice Notice\n"
+            f"Deadline: {long_deadline}\n"
+            "Please complete your choices on the academic portal."
+        ),
+        source_url="https://custom.edu/notices",
+        institution_slug="clip-dedupe-u",
+        external_id="clip-1",
+        metadata={"title": "Department Elective Choice Notice", "extraction_quality": "listing_only"},
+    )
+    first, outcome1 = ingestion.upsert_official(db_session, raw, inst)
+    db_session.commit()
+    second, outcome2 = ingestion.upsert_official(db_session, raw, inst)
+    db_session.commit()
+
+    assert outcome1 == "created"
+    assert outcome2 == "unchanged"
+    assert first.id == second.id
+    assert first.version_no == 1

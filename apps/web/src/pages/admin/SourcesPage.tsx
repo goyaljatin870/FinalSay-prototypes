@@ -351,11 +351,15 @@ export default function SourcesPage() {
         </form>
         {schedule && (
           <p className="muted">
-            {schedule.status === 'running'
-              ? `Automatic poll started ${schedule.last_attempted_at ? new Date(schedule.last_attempted_at).toLocaleString() : 'recently'}.`
-              : schedule.next_scheduled_at
-                ? `Next automatic poll: ${new Date(schedule.next_scheduled_at).toLocaleString()}.`
-                : 'The next automatic poll time is not available.'}
+            {schedule.interval_seconds <= 0 ? (
+              'Automatic polling is paused. Choose an interval and click Save interval to enable scheduled polling.'
+            ) : schedule.status === 'running' ? (
+              `Automatic poll started ${schedule.last_attempted_at ? new Date(schedule.last_attempted_at).toLocaleString() : 'recently'}.`
+            ) : schedule.next_scheduled_at ? (
+              `Next automatic poll: ${new Date(schedule.next_scheduled_at).toLocaleString()}.`
+            ) : (
+              'Automatic poll schedule is waiting for the next cycle.'
+            )}
             {schedule.last_completed_at && ` Last completed: ${new Date(schedule.last_completed_at).toLocaleString()}.`}
           </p>
         )}

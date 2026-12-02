@@ -165,3 +165,12 @@ def run_migrations(engine: Engine) -> None:
                 WHERE user_id IS NOT NULL
                 """
             )
+        if "institution" in existing_tables:
+            connection.exec_driver_sql(
+                """
+                UPDATE institution
+                SET source_url = 'https://www.nitj.ac.in/api/notice/get/all'
+                WHERE scrape_type = 'nitj_api'
+                  AND source_url = 'https://www.nitj.ac.in/api/academicnotices/get/all'
+                """
+            )

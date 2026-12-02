@@ -229,3 +229,64 @@ def test_real_tesseract_ocr_and_hybrid_pdf_scan():
     extracted = extraction.text_from_pdf(pdf_bytes)
     assert "cover sheet" in extracted.lower()
     assert "28 december 2026" in extracted.lower()
+
+
+def test_ocr_pdf_page_map_respects_max_pages_and_budget(monkeypatch):
+    from io import BytesIO
+    import sys
+    import types
+
+    from pypdf import PdfWriter
+
+    payload = BytesIO()
+    writer = PdfWriter()
+    for _ in range(5):
+        writer.add_blank_page(width=300, height=300)
+    writer.write(payload)
+
+    ocr_calls = []
+
+    class FakeRect:
+        width = 300.0
+
+    class FakePixmap:
+        def tobytes(self, _fmt):
+            from PIL import Image
+            buf = BytesIO()
+            Image.new("L", (40, 40), 255).save(buf, format="PNG")
+            return buf.getvalue()
+
+    class FakePage:
+        rect = FakeRect()
+
+        def get_pixmap(self, **_kw):
+            return FakePixmap()
+
+    class FakeDoc:
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, idx):
+            return FakePage()
+
+        def close(self):
+            pass
+
+    fake_fitz = types.SimpleNamespace(
+        open=lambda **_kw: FakeDoc(),
+        Matrix=lambda sx, sy: (sx, sy),
+        csGRAY="GRAY",
+    )
+    monkeypatch.setattr(extraction, "_tesseract_available", lambda: "tesseract")
+    monkeypatch.setitem(sys.modules, "pymupdf", fake_fitz)
+    monkeypatch.setitem(sys.modules, "pytesseract", types.SimpleNamespace(pytesseract=types.SimpleNamespace()))
+    monkeypatch.setattr(
+        extraction,
+        "_tesseract_image_to_string",
+        lambda _img, _pt, **kw: (ocr_calls.append(kw), "Extracted circular page text with plenty of valid words.")[1],
+    )
+
+    text = extraction.text_from_pdf(payload.getvalue(), max_ocr_pages=2, fast_ocr=True)
+    assert len(ocr_calls) == 2
+    assert ocr_calls[0]["fast_pass"] is True
+    assert "Extracted circular page text" in text

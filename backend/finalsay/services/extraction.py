@@ -16,6 +16,7 @@ import functools
 import io
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 
 from finalsay.config import get_settings
@@ -241,7 +242,13 @@ def _auto_orient_with_osd(image, pytesseract):  # noqa: ANN001
     return image, False
 
 
-def text_from_pdf(data: bytes) -> str:
+def text_from_pdf(
+    data: bytes,
+    *,
+    max_ocr_pages: int = 10,
+    ocr_budget_seconds: float | None = None,
+    fast_ocr: bool = False,
+) -> str:
     """Extract PDF text, using hybrid OCR for blank, scanned, or damaged pages."""
     if not data:
         raise InvalidDocumentError(
@@ -259,17 +266,32 @@ def text_from_pdf(data: bytes) -> str:
         ) from exc
     embedded = "\n".join(parts).strip()[:30_000]
     if not embedded or _pdf_text_needs_ocr(embedded):
-        scanned = _ocr_pdf(data)
+        if max_ocr_pages == 10 and ocr_budget_seconds is None and not fast_ocr:
+            scanned = _ocr_pdf(data)
+        else:
+            page_map = _ocr_pdf_page_map(
+                data,
+                max_pages=max_ocr_pages,
+                ocr_budget_seconds=ocr_budget_seconds,
+                fast_pass=fast_ocr,
+            )
+            scanned = "\n".join(page_map[idx] for idx in sorted(page_map)).strip()
         if _usable_ocr(scanned, embedded):
             return scanned[:30_000]
     else:
         # Handle hybrid multi-page PDFs where e.g. page 1 has cover text but later
         # pages in the notice are scanned images.
         sparse_indices = [
-            idx for idx, page_text in enumerate(parts[:10]) if _page_needs_ocr(page_text)
+            idx for idx, page_text in enumerate(parts[:max_ocr_pages]) if _page_needs_ocr(page_text)
         ]
         if sparse_indices:
-            ocr_pages = _ocr_pdf_page_map(data, sparse_indices)
+            ocr_pages = _ocr_pdf_page_map(
+                data,
+                sparse_indices,
+                max_pages=max_ocr_pages,
+                ocr_budget_seconds=ocr_budget_seconds,
+                fast_pass=fast_ocr,
+            )
             if ocr_pages:
                 merged = list(parts)
                 replaced = False
@@ -312,8 +334,15 @@ def _usable_ocr(scanned: str, embedded: str) -> bool:
     return len(scanned or "") >= 40 and len(words) >= max(4, len(embedded_words) + 2)
 
 
-def _ocr_pdf_page_map(data: bytes, page_indices: list[int] | None = None) -> dict[int, str]:
-    """OCR selected PDF pages cleanly at ~250-300 DPI and return page_idx -> text."""
+def _ocr_pdf_page_map(
+    data: bytes,
+    page_indices: list[int] | None = None,
+    *,
+    max_pages: int = 10,
+    ocr_budget_seconds: float | None = None,
+    fast_pass: bool = False,
+) -> dict[int, str]:
+    """OCR selected PDF pages cleanly and return page_idx -> text within budget."""
     cmd = _tesseract_available()
     if cmd is None:
         return {}
@@ -327,25 +356,45 @@ def _ocr_pdf_page_map(data: bytes, page_indices: list[int] | None = None) -> dic
     pytesseract.pytesseract.tesseract_cmd = cmd
     output: dict[int, str] = {}
     total_chars = 0
+    deadline = (
+        time.monotonic() + ocr_budget_seconds
+        if ocr_budget_seconds is not None and ocr_budget_seconds > 0
+        else None
+    )
     try:
         document = fitz.open(stream=data, filetype="pdf")
         try:
+            bounded_pages = max(1, max_pages)
             indices = (
-                [idx for idx in page_indices if 0 <= idx < len(document)]
+                [idx for idx in page_indices if 0 <= idx < len(document)][:bounded_pages]
                 if page_indices is not None
-                else list(range(min(len(document), 10)))
+                else list(range(min(len(document), bounded_pages)))
             )
-            for idx in indices:
+            for pos, idx in enumerate(indices):
+                if pos > 0 and deadline is not None and time.monotonic() >= deadline:
+                    break
                 page = document[idx]
-                scale = min(300.0 / 72.0, max(2.2, 2400.0 / max(1.0, float(page.rect.width))))
+                if fast_pass:
+                    scale = min(220.0 / 72.0, max(1.8, 1800.0 / max(1.0, float(page.rect.width))))
+                else:
+                    scale = min(300.0 / 72.0, max(2.2, 2400.0 / max(1.0, float(page.rect.width))))
                 pixmap = page.get_pixmap(
                     matrix=fitz.Matrix(scale, scale),
                     colorspace=fitz.csGRAY,
                     alpha=False,
                 )
                 image = Image.open(io.BytesIO(pixmap.tobytes("png")))
+                per_page_timeout = 15
+                if deadline is not None:
+                    rem = int(max(3.0, deadline - time.monotonic()))
+                    per_page_timeout = min(15, rem)
                 try:
-                    page_text = _tesseract_image_to_string(image, pytesseract, timeout=15)
+                    page_text = _tesseract_image_to_string(
+                        image,
+                        pytesseract,
+                        timeout=per_page_timeout,
+                        fast_pass=fast_pass,
+                    )
                 except RuntimeError:
                     break
                 if page_text:
@@ -417,7 +466,13 @@ def _run_ocr_data_pass(image, pytesseract, *, lang: str, psm: int, timeout: int 
     return text, mean_conf, alpha_words
 
 
-def _tesseract_image_to_string(image, pytesseract, *, timeout: int | None = None) -> str:  # noqa: ANN001
+def _tesseract_image_to_string(
+    image,
+    pytesseract,
+    *,
+    timeout: int | None = None,
+    fast_pass: bool = False,
+) -> str:  # noqa: ANN001
     """Preprocess image, auto-correct sideways/upside-down scans via confidence+OSD, and OCR cleanly."""
     prepared = _preprocess_image_for_ocr(image)
     lang = _resolve_tesseract_langs(getattr(pytesseract.pytesseract, "tesseract_cmd", None))
@@ -438,7 +493,7 @@ def _tesseract_image_to_string(image, pytesseract, *, timeout: int | None = None
     best_text, best_conf, best_words = _ocr_with_lang(prepared, psm=3)
     best_score = best_words * max(1.0, best_conf)
 
-    if best_conf < 72.0 or best_words < 10:
+    if (not fast_pass and (best_conf < 72.0 or best_words < 10)) or (fast_pass and best_words < 5):
         rotated, did_rotate = _auto_orient_with_osd(prepared, pytesseract)
         if did_rotate:
             r_text, r_conf, r_words = _ocr_with_lang(rotated, psm=3)
@@ -447,7 +502,7 @@ def _tesseract_image_to_string(image, pytesseract, *, timeout: int | None = None
                 prepared = rotated
                 best_text, best_conf, best_words, best_score = r_text, r_conf, r_words, r_score
 
-    if best_conf < 68.0 or best_words < 8:
+    if (not fast_pass and (best_conf < 68.0 or best_words < 8)) or (fast_pass and best_words < 4):
         p6_text, p6_conf, p6_words = _ocr_with_lang(prepared, psm=6)
         p6_score = p6_words * max(1.0, p6_conf)
         if p6_score > best_score:

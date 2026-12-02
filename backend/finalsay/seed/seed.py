@@ -143,7 +143,7 @@ def _seed_institutions(db: Session) -> dict[str, Institution]:
         {
             "slug": "nit-jalandhar",
             "name": "Dr B R Ambedkar National Institute of Technology Jalandhar",
-            "source_url": "https://www.nitj.ac.in/api/academicnotices/get/all",
+            "source_url": "https://www.nitj.ac.in/api/notice/get/all",
             "scrape_type": "nitj_api",
             "scrape_enabled": False,
         },

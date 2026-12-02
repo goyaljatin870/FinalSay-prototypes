@@ -101,6 +101,9 @@ def refresh_unknown_document_extractions(
             if notice.id in existing_ids:
                 continue
             source_url = notice.source_url or ""
+            normalize_url = getattr(adapter, "_normalize_document_url", None)
+            if callable(normalize_url):
+                source_url = normalize_url(source_url)
             is_drive_file = bool(
                 getattr(adapter, "_drive_file_id", lambda _url: None)(source_url)
             )
@@ -144,6 +147,13 @@ def refresh_unknown_document_extractions(
                         error = f"notice {notice.id}: {str(new_adapter_errors[-1])[:180]}"
                         institution_errors.append(error)
                         summary["errors"].append(f"{institution.slug}: {error}")
+                    raw_quality = (
+                        raw.metadata.get("extraction_quality")
+                        if raw is not None and isinstance(raw.metadata, dict)
+                        else None
+                    )
+                    if not dry_run and raw_quality in {"listing_only", "unextractable"}:
+                        notice.extraction_quality = raw_quality
                     skipped_unextractable += 1
                     continue
 

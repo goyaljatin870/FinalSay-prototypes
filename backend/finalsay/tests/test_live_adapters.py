@@ -1136,3 +1136,161 @@ def test_soft_404_html_on_pdf_is_skipped_and_deadline_not_treated_as_pub_date():
     assert notice is None
     assert any("skipped unsupported notice attachment" in err for err in adapter.errors)
     assert live._publication_date("Last date for submission: 15.11.2026") is None
+
+
+def test_delhi_normalizes_index_php_uploads_and_ingests_image_notice(monkeypatch):
+    import finalsay.adapters.live as live
+
+    source_url = "https://exam.du.ac.in/exam/index.php/notifications"
+    html_bytes = (
+        "<table>"
+        '<tr><td><a href="uploads/2901-3000.pdf">Result 2901-3000</a></td></tr>'
+        '<tr><td><a href="uploads/aqw.jpeg">Practical Marks Notice</a></td></tr>'
+        "</table>"
+    ).encode()
+    requested = []
+
+    class DuClient:
+        def get(self, url, _limit, **_kwargs):
+            requested.append(url)
+            if url == source_url:
+                return url, {"Content-Type": "text/html"}, html_bytes
+            if url.endswith(".jpeg"):
+                return url, {"Content-Type": "image/jpeg"}, b"\xff\xd8\xff\xe0fake-jpeg"
+            return url, {"Content-Type": "application/pdf"}, b"%PDF-1.7 fake"
+
+    adapter = DuExaminationAdapter(
+        "university-of-delhi", "DU", source_url, {"exam.du.ac.in"}
+    )
+    adapter.client = DuClient()
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Result gazette extracted body.")
+    monkeypatch.setattr(
+        "finalsay.services.extraction.text_from_image",
+        lambda _data, **_kw: "Submission of practical marks circular text.",
+    )
+
+    notices = adapter.fetch()
+
+    assert "https://exam.du.ac.in/exam/uploads/2901-3000.pdf" in requested
+    assert "https://exam.du.ac.in/exam/uploads/aqw.jpeg" in requested
+    assert all("/index.php/uploads/" not in u for u in requested)
+    assert len(notices) == 2
+    assert {n.metadata["extraction_quality"] for n in notices} == {"extracted"}
+
+
+def test_delhi_public_drive_pdf_extracts_and_caches_etag(monkeypatch):
+    import finalsay.adapters.live as live
+    import finalsay.config as config
+
+    monkeypatch.setattr(
+        config,
+        "get_settings",
+        lambda: type("S", (), {"google_drive_service_account_file": None})(),
+    )
+    adapter = DuExaminationAdapter(
+        "university-of-delhi",
+        "University of Delhi Examination",
+        "https://exam.du.ac.in/exam/index.php/notifications",
+        {"exam.du.ac.in"},
+    )
+    drive_url = "https://drive.google.com/file/d/public_file_1/view?usp=drive_link"
+    calls = []
+
+    def fake_public_get(start_url, validators):
+        calls.append((start_url, validators))
+        if validators.get("etag") == '"drive-etag-1"':
+            raise SourceNotModified(start_url)
+        return {"ETag": '"drive-etag-1"', "Last-Modified": "Mon, 30 Nov 2026 07:00:00 GMT"}, b"%PDF-1.4\nfake"
+
+    monkeypatch.setattr(adapter, "_public_drive_get", fake_public_get)
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Notification Ref No Exam VII/2026/03 Dated 16 Nov 2026")
+
+    first = adapter._drive_pdf(drive_url, "Exam Form Extension")
+    assert first is not None
+    assert first.metadata["extraction_quality"] == "extracted"
+    assert first.metadata["source_etag"] == '"drive-etag-1"'
+    assert adapter.errors == []
+
+    adapter.document_validators[drive_url] = {"etag": '"drive-etag-1"', "last_modified": None}
+    second = adapter._drive_pdf(drive_url, "Exam Form Extension")
+    assert second is None
+    assert adapter._last_document_not_modified is True
+    assert adapter.not_modified_count == 1
+    assert len(calls) == 2
+
+
+def test_nitj_live_notice_api_sorts_newest_skips_hidden_and_handles_templates(monkeypatch):
+    import json
+    import finalsay.adapters.live as live
+
+    feed_url = "https://www.nitj.ac.in/api/notice/get/all"
+    payload = json.dumps([
+        {
+            "_id": "old-visible",
+            "title": "Old Notice",
+            "pdfLink": "https://v1.nitj.ac.in/files/old.pdf",
+            "show": "True",
+            "updatedAt": "2024-01-01T00:00:00Z",
+        },
+        {
+            "_id": "hidden-draft",
+            "title": "Hidden Draft",
+            "pdfLink": "https://nitj.ac.in/files/hidden.pdf",
+            "show": "False",
+            "updatedAt": "2026-12-01T12:00:00Z",
+        },
+        {
+            "_id": "new-template",
+            "title": "Seating Plan Template",
+            "desc": "End semester datesheet published",
+            "pdfLink": "https://www.nitj.ac.in/template/index.html?id=123",
+            "show": "True",
+            "updatedAt": "2026-11-30T10:00:00Z",
+        },
+        {
+            "_id": "new-poster",
+            "title": "Helpline Poster",
+            "pdfLink": "https://nitj.ac.in/files/poster.jpg",
+            "show": "True",
+            "updatedAt": "2026-12-01T10:00:00Z",
+        },
+    ]).encode()
+
+    adapter = NitjAcademicAdapter("nit-jalandhar", "NIT Jalandhar", feed_url, live.NITJ_HOSTS)
+    adapter.client = _FakeClient(feed_url, payload)
+    monkeypatch.setattr(
+        "finalsay.services.extraction.text_from_image",
+        lambda _data, **_kw: "Tele-MANAS 24x7 helpline circular text.",
+    )
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Old pdf text")
+
+    notices = adapter.fetch()
+
+    assert [n.external_id for n in notices] == ["new-poster", "new-template", "old-visible"]
+    assert notices[0].metadata["source_date"] == "2026-12-01"
+    assert notices[0].metadata["extraction_quality"] == "extracted"
+    assert notices[1].metadata["extraction_quality"] == "listing_only"
+    assert adapter.errors == []
+
+
+def test_generic_scraper_extracts_list_notices_outside_nav(monkeypatch):
+    from finalsay.adapters.live import GenericHtmlNoticeAdapter
+
+    adapter = GenericHtmlNoticeAdapter(
+        "custom-uni", "Custom Uni", "https://custom.edu/notices", {"custom.edu"}
+    )
+    html_bytes = b"""
+    <html><body>
+      <nav><ul><li><a href="/notices/about-menu">Menu Link</a></li></ul></nav>
+      <ul class="notice-list">
+        <li><a href="/circulars/hostel-2026">Hostel Allotment Circular 2026</a> (01 Dec 2026)</li>
+      </ul>
+    </body></html>
+    """
+    monkeypatch.setattr(adapter.client, "get", lambda _url, _max: ("https://custom.edu/notices", {}, html_bytes))
+
+    notices = adapter.fetch()
+    assert len(notices) == 1
+    assert notices[0].source_url == "https://custom.edu/circulars/hostel-2026"
+    assert "Hostel Allotment Circular 2026" in notices[0].text
+    assert adapter.errors == []
