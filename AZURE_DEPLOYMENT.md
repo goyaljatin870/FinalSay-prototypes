@@ -96,3 +96,41 @@ az staticwebapp create --name "$SWA_NAME" --resource-group "$RG" --location "$LO
 curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/health
 curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api/health/ready
 ```
+
+---
+
+## 4. Database Migrations, Backups & Recovery
+
+### Startup Schema Migrations
+FinalSay runs idempotent schema migrations (`finalsay/migrations.py`) automatically at startup via `Base.metadata.create_all` and `run_migrations(engine)` (adding missing columns and composite performance indexes safely without destructive resets).
+
+### Azure PostgreSQL Backup & Point-in-Time Recovery (PITR)
+Verify automated backups and configure retention (`7–35 days`) and geo-redundancy per institutional policy:
+```bash
+# Inspect current backup retention on Azure PostgreSQL Flexible Server
+az postgres flexible-server show --resource-group "$RG" --name "$PG_SERVER" --query "{backup:backup}"
+
+# Restore to a point in time into a new recovery server before cutting over traffic
+az postgres flexible-server restore \
+  --resource-group "$RG" --name "${PG_SERVER}-restored" \
+  --source-server "$PG_SERVER" --restore-time "2026-12-03T00:00:00Z"
+```
+Verify **Azure Blob Storage** soft-delete retention is enabled on `$STORAGE_ACC` so deleted/overwritten submission artifacts remain recoverable.
+
+---
+
+## 5. Monitoring, Logging & Troubleshooting
+
+### Azure Container Apps Logs & Availability Alerts
+- **Structured request logs** (`METHOD path -> status (latency_ms)`) and unhandled exception traces go to `stdout` / Azure Container Apps Log Analytics.
+- Stream live logs or inspect errors via Azure CLI:
+  ```bash
+  az containerapp logs show --name "$ACA_APP" --resource-group "$RG" --follow
+  ```
+- Configure Azure Monitor alerts on `/api/health/ready` (`503`), HTTP `5xx` spikes, and container restarts. Set `--min-replicas 1` in production to eliminate cold-start timeouts (`25s+` scale-from-zero delay).
+
+### Common Troubleshooting
+- **503 on `/api/health/ready`**: Verify `FINALSAY_DATABASE_URL`, firewall rules (`AllowAzureServices`), and `sslmode=require`.
+- **CORS blocked in browser**: Confirm `FINALSAY_CORS_ORIGINS` matches the exact `https://<app>.azurestaticapps.net` origin.
+- **422 on image upload**: Tesseract OCR binary is unavailable in the container or image pixels/MIME failed validation; confirm `Dockerfile` Tesseract packages and ask users to submit clear PNG/JPEG/PDF files or paste text.
+- **500 on startup with `ValueError`**: Check `FINALSAY_ENVIRONMENT=production` requirements (`FINALSAY_JWT_SECRET >= 32 chars`, PostgreSQL URL, explicit HTTPS `FINALSAY_CORS_ORIGINS`, non-mock `FINALSAY_COMPARISON_MODEL`, `FINALSAY_SCRAPE_INTERVAL_SECONDS > 0`).
