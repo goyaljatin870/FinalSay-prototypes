@@ -118,9 +118,13 @@ export default function SubmitPage() {
         )}
         <form className="submit-form" onSubmit={onSubmit}>
           <label>
-            Notice text <span className="form-optional">Paste the message or its key details</span>
+            Notice text{' '}
+            <span className="form-optional">
+              {text.length.toLocaleString()} / 100,000 characters
+            </span>
             <textarea
               rows={5}
+              maxLength={100000}
               className="submit-textarea"
               value={text}
               placeholder={'Paste the notice text here…\n\nInclude its title, date, and any changed details if available.'}
@@ -166,7 +170,10 @@ export default function SubmitPage() {
             >
               {busy ? 'Analyzing…' : 'Compare this notice'}
             </button>
-            <span>Compared with your selected college’s current official notices</span>
+            <span>
+              Compared with your selected college’s current official notices ·{' '}
+              <Link to="/history">View my verification history</Link>
+            </span>
           </div>
         </form>
       </section>

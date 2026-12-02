@@ -12,8 +12,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import io
 import logging
 import sys
+
+from PIL import Image, UnidentifiedImageError
 
 from fastapi import (
     APIRouter,
@@ -187,6 +191,15 @@ async def submit(
         elif content_type in _IMAGE_TYPES or (
             generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
         ):
+            try:
+                Image.MAX_IMAGE_PIXELS = 40_000_000
+                with Image.open(io.BytesIO(data)) as img:
+                    img.verify()
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Uploaded file is not a valid image document.",
+                ) from exc
             image_bytes = data
         else:
             raise HTTPException(
@@ -215,6 +228,18 @@ async def submit(
 
     outcome = comparison.classify_submission(db, submission)
     db.commit()
+
+    if file is not None and (pdf_bytes is not None or image_bytes is not None):
+        from finalsay.services.azure_storage import upload_submission_artifact
+
+        blob_payload = pdf_bytes if pdf_bytes is not None else image_bytes
+        if blob_payload is not None:
+            upload_submission_artifact(
+                submission_id=submission.id,
+                sha256_hex=hashlib.sha256(blob_payload).hexdigest(),
+                content_type=(file.content_type or "application/octet-stream").split(";", 1)[0].strip(),
+                payload=blob_payload,
+            )
 
     from finalsay.api.comparison import build_comparison_response
 

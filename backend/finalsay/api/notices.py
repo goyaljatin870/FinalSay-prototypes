@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from finalsay.auth import ensure_notice_access, get_current_user
 from finalsay.db import get_db
-from finalsay.models import Institution, Notice, NoticeDocumentExtraction, User
+from finalsay.models import Institution, Notice, NoticeDocumentExtraction, RelationEdge, User
 from finalsay.schemas import (
     CandidateOut,
     NoticeDetail,
@@ -26,6 +26,8 @@ from finalsay.schemas import (
     NoticeSummary,
     StudentNoticeFeed,
     StudentNoticeItem,
+    StudentSubmissionHistoryItem,
+    StudentSubmissionHistoryPage,
 )
 from finalsay.services import comparison
 
@@ -185,6 +187,90 @@ def student_notice_feed(
             for key, count in sorted(month_counts.items(), reverse=True)
         ],
         undated_count=undated_count,
+    )
+
+
+@router.get("/student/history", response_model=StudentSubmissionHistoryPage)
+def student_submission_history(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> StudentSubmissionHistoryPage:
+    """Return a paginated list of the signed-in user's own notice verifications."""
+    base = select(Notice).where(
+        Notice.kind == "submission",
+        Notice.submitted_by == current_user.id,
+    )
+    total = db.scalar(select(func.count()).select_from(base.subquery())) or 0
+    submissions = list(
+        db.scalars(
+            base.order_by(Notice.created_at.desc(), Notice.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    )
+    sub_ids = [item.id for item in submissions]
+    latest_edges: dict[int, RelationEdge] = {}
+    if sub_ids:
+        for edge in db.scalars(
+            select(RelationEdge)
+            .where(RelationEdge.src_notice_id.in_(sub_ids))
+            .order_by(RelationEdge.created_at.desc(), RelationEdge.id.desc())
+        ).all():
+            latest_edges.setdefault(edge.src_notice_id, edge)
+    candidate_ids = {
+        edge.dst_notice_id
+        for sub_id, edge in latest_edges.items()
+        if edge.dst_notice_id != sub_id
+    }
+    candidates_by_id = (
+        {
+            c.id: c
+            for c in db.scalars(select(Notice).where(Notice.id.in_(candidate_ids))).all()
+        }
+        if candidate_ids
+        else {}
+    )
+    inst_ids = {s.institution_id for s in submissions if s.institution_id is not None}
+    inst_names = (
+        {
+            inst.id: inst.name
+            for inst in db.scalars(select(Institution).where(Institution.id.in_(inst_ids))).all()
+        }
+        if inst_ids
+        else {}
+    )
+    items: list[StudentSubmissionHistoryItem] = []
+    for sub in submissions:
+        edge = latest_edges.get(sub.id)
+        candidate = (
+            candidates_by_id.get(edge.dst_notice_id)
+            if edge is not None and edge.dst_notice_id != sub.id
+            else None
+        )
+        preview = " ".join((sub.redacted_text or "").split())
+        items.append(
+            StudentSubmissionHistoryItem(
+                submission_id=sub.id,
+                title=sub.title,
+                submission_mode=sub.submission_mode,
+                institution_id=sub.institution_id,
+                institution_name=inst_names.get(sub.institution_id) if sub.institution_id else None,
+                preview=preview[:180] + ("…" if len(preview) > 180 else "") or None,
+                label=edge.label if edge else "unresolved",
+                confidence=float(edge.confidence) if edge else 0.0,
+                edge_status=edge.status if edge else "unresolved",
+                candidate_id=candidate.id if candidate else None,
+                candidate_title=candidate.title if candidate else None,
+                created_at=sub.created_at,
+            )
+        )
+    return StudentSubmissionHistoryPage(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
     )
 
 

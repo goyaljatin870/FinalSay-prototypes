@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from threading import Lock
+import time
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -20,6 +23,60 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 # tokenUrl points at the login endpoint so /docs "Authorize" works.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=True)
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client+route."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._events: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, max_requests: int, window_seconds: int) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            bucket = self._events[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= max_requests:
+                retry_after = max(1, int(window_seconds - (now - bucket[0])) + 1)
+                return False, retry_after
+            bucket.append(now)
+            # Prune expired keys opportunistically to keep memory bounded.
+            if len(self._events) > 2048:
+                stale = [k for k, q in self._events.items() if not q or q[-1] <= cutoff]
+                for k in stale:
+                    del self._events[k]
+            return True, 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+
+
+auth_rate_limiter = SlidingWindowRateLimiter()
+
+
+def enforce_auth_rate_limit(request: Request) -> None:
+    """Enforce bounded auth request rates per client IP and endpoint."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_host = forwarded or (request.client.host if request.client else "local")
+    key = f"{client_host}:{request.url.path}"
+    allowed, retry_after = auth_rate_limiter.check(
+        key,
+        settings.auth_rate_limit_max,
+        settings.auth_rate_limit_window_seconds,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many authentication attempts. Please wait and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def hash_password(password: str) -> str:
@@ -70,7 +127,7 @@ def get_current_user(
         raise credentials_error from exc
 
     user = db.get(User, user_id)
-    if user is None:
+    if user is None or not user.active:
         raise credentials_error
     return user
 
@@ -97,7 +154,7 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     user = db.scalar(
         select(User).where(func.lower(User.email) == normalized_email)
     )
-    if user is None or not verify_password(password, user.hashed_password):
+    if user is None or not user.active or not verify_password(password, user.hashed_password):
         return None
     return user
 

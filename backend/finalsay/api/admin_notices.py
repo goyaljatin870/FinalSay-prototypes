@@ -3,24 +3,35 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import csv
+import io
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
 from finalsay.db import get_db
-from finalsay.models import Notice, User
-from finalsay.models import Institution
+from finalsay.models import (
+    BenchmarkPair,
+    Institution,
+    MerkleProof,
+    Notice,
+    NoticeFollow,
+    RelationEdge,
+    StudentNotification,
+    User,
+)
 from finalsay.services import alerts, ingestion, provenance
 from finalsay.schemas import (
-    AdminOfficialNoticeRevision,
-    AdminOfficialNoticeWrite,
+    AdminNoticeBulkReview,
     AdminNoticeOut,
     AdminNoticePage,
     AdminNoticeReviewUpdate,
+    AdminOfficialNoticeRevision,
+    AdminOfficialNoticeWrite,
 )
 
 router = APIRouter(
@@ -30,20 +41,16 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=AdminNoticePage)
-def list_admin_notices(
-    institution_id: int | None = Query(default=None, ge=1),
-    status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
-    q: str | None = Query(default=None, max_length=120),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
-) -> AdminNoticePage:
+def _filtered_official_notices_query(
+    institution_id: int | None,
+    status_filter: str | None,
+    q: str | None,
+):
     query = select(Notice).where(Notice.kind == "official")
     if institution_id is not None:
         query = query.where(Notice.institution_id == institution_id)
-    if status is not None:
-        query = query.where(Notice.admin_status == status)
+    if status_filter is not None:
+        query = query.where(Notice.admin_status == status_filter)
     if q and q.strip():
         needle = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{needle}%"
@@ -54,17 +61,86 @@ def list_admin_notices(
                 Notice.redacted_text.ilike(pattern, escape="\\"),
             )
         )
+    return query
+
+
+def _safe_csv_cell(value: object) -> str:
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{text}"
+    return text
+
+
+@router.get("", response_model=AdminNoticePage)
+def list_admin_notices(
+    institution_id: int | None = Query(default=None, ge=1),
+    status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
+    q: str | None = Query(default=None, max_length=120),
+    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> AdminNoticePage:
+    query = _filtered_official_notices_query(institution_id, status, q)
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
-    notices = db.scalars(
-        query.order_by(Notice.created_at.desc(), Notice.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).all()
+    if sort == "oldest":
+        ordered = query.order_by(Notice.created_at.asc(), Notice.id.asc())
+    elif sort == "title_asc":
+        ordered = query.order_by(Notice.title.asc().nullslast(), Notice.id.desc())
+    else:
+        ordered = query.order_by(Notice.created_at.desc(), Notice.id.desc())
+    notices = db.scalars(ordered.offset((page - 1) * page_size).limit(page_size)).all()
     return AdminNoticePage(
         items=[AdminNoticeOut.model_validate(notice) for notice in notices],
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get("/export")
+def export_admin_notices_csv(
+    institution_id: int | None = Query(default=None, ge=1),
+    status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
+    q: str | None = Query(default=None, max_length=120),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Export filtered official notices to sanitized CSV (formula-injection safe)."""
+    query = _filtered_official_notices_query(institution_id, status, q).order_by(
+        Notice.created_at.desc(), Notice.id.desc()
+    )
+    notices = db.scalars(query.limit(2000)).all()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id",
+        "institution_id",
+        "title",
+        "admin_status",
+        "source_state",
+        "published_date",
+        "source_url",
+        "version_no",
+        "is_current",
+        "sha256",
+    ])
+    for n in notices:
+        writer.writerow([
+            n.id,
+            n.institution_id or "",
+            _safe_csv_cell(n.title),
+            _safe_csv_cell(n.admin_status),
+            _safe_csv_cell(n.source_state),
+            _safe_csv_cell(n.published_date),
+            _safe_csv_cell(n.source_url),
+            n.version_no,
+            n.is_current,
+            _safe_csv_cell(n.sha256),
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="finalsay-official-notices.csv"'},
     )
 
 
@@ -154,3 +230,83 @@ def review_notice(
     db.commit()
     db.refresh(notice)
     return notice
+
+
+@router.post("/bulk-review")
+def bulk_review_notices(
+    payload: AdminNoticeBulkReview,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role("admin")),
+) -> dict[str, int]:
+    """Update review status for multiple official notices in a single transaction."""
+    notices = db.scalars(
+        select(Notice).where(
+            Notice.id.in_(payload.notice_ids),
+            Notice.kind == "official",
+        )
+    ).all()
+    if not notices:
+        raise HTTPException(status_code=404, detail="no matching official notices found")
+    now = datetime.now(timezone.utc)
+    note_val = payload.note.strip() if payload.note else None
+    updated = 0
+    for notice in notices:
+        prev = notice.admin_status
+        notice.admin_status = payload.status
+        if note_val is not None:
+            notice.admin_review_note = note_val
+        notice.admin_reviewed_at = now
+        notice.admin_reviewed_by = current_user.id
+        if notice.is_current and prev != payload.status:
+            alerts.notify_review_status_change(db, notice, prev, payload.status)
+        updated += 1
+    db.commit()
+    return {"updated": updated}
+
+
+@router.delete("/{notice_id}")
+def delete_admin_notice(
+    notice_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Delete an unreferenced official notice; reject deletion if anchored or linked."""
+    notice = db.get(Notice, notice_id)
+    if notice is None or notice.kind != "official":
+        raise HTTPException(status_code=404, detail="official notice not found")
+    edge_refs = db.scalar(
+        select(func.count(RelationEdge.id)).where(
+            or_(
+                RelationEdge.src_notice_id == notice_id,
+                RelationEdge.dst_notice_id == notice_id,
+            )
+        )
+    ) or 0
+    merkle_refs = db.scalar(
+        select(func.count(MerkleProof.id)).where(MerkleProof.notice_id == notice_id)
+    ) or 0
+    benchmark_refs = db.scalar(
+        select(func.count(BenchmarkPair.id)).where(
+            or_(
+                BenchmarkPair.submission_id == notice_id,
+                BenchmarkPair.official_id == notice_id,
+            )
+        )
+    ) or 0
+    version_refs = db.scalar(
+        select(func.count(Notice.id)).where(Notice.previous_version_id == notice_id)
+    ) or 0
+    if edge_refs > 0 or merkle_refs > 0 or benchmark_refs > 0 or version_refs > 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Notice is referenced by comparison audit edges, versions, or Merkle provenance; archive or reject it instead.",
+        )
+    db.query(NoticeFollow).filter(NoticeFollow.notice_id == notice_id).delete()
+    db.query(StudentNotification).filter(
+        or_(
+            StudentNotification.notice_id == notice_id,
+            StudentNotification.previous_notice_id == notice_id,
+        )
+    ).delete(synchronize_session=False)
+    db.delete(notice)
+    db.commit()
+    return {"status": "deleted", "message": f"Official notice #{notice_id} deleted."}

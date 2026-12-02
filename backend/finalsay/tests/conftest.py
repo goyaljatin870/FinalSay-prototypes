@@ -58,9 +58,13 @@ from finalsay.main import create_app  # noqa: E402
 @pytest.fixture(autouse=True)
 def _fresh_schema() -> Iterator[None]:
     """Recreate all tables before each test for isolation."""
+    from finalsay.auth import auth_rate_limiter
+
+    auth_rate_limiter.clear()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     yield
+    auth_rate_limiter.clear()
     Base.metadata.drop_all(bind=engine)
 
 

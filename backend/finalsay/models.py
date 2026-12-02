@@ -97,9 +97,29 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default="student", nullable=False)
     display_name: Mapped[str | None] = mapped_column(String(200))
     institution_id: Mapped[int | None] = mapped_column(ForeignKey("institution.id"))
+    active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("TRUE"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
     institution: Mapped["Institution | None"] = relationship()
+
+
+class PasswordResetToken(Base):
+    """Single-use hashed password reset token with short expiration."""
+
+    __tablename__ = "password_reset_token"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("user.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+    user: Mapped["User"] = relationship()
 
 
 class IssuerMembership(Base):

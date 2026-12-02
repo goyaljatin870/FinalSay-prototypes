@@ -69,6 +69,10 @@ jobs:
         working-directory: apps/web
         run: npm ci --no-fund --no-audit
 
+      - name: Run frontend unit tests
+        working-directory: apps/web
+        run: npm run test:unit
+
       - name: Build frontend
         working-directory: apps/web
         run: npm run build

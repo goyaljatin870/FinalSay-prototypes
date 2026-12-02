@@ -80,6 +80,15 @@ api.interceptors.response.use(
       await new Promise((resolve) => setTimeout(resolve, 1500 * config.__retryCount!))
       return api.request(config)
     }
+    const urlPath = config.url ?? ''
+    if (
+      status === 401 &&
+      !urlPath.includes('/auth/login') &&
+      getToken() !== null &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent('finalsay-auth-expired'))
+    }
     return Promise.reject(err)
   },
 )
@@ -107,7 +116,12 @@ export function errorMessage(err: unknown): string {
     if (err.code === 'ERR_NETWORK' || !err.response) {
       return 'Cannot reach FinalSay. Check that the app is running and try again.'
     }
-    if (status === 401) return 'The email or password is incorrect.'
+    if (status === 401) {
+      const reqUrl = err.config?.url ?? ''
+      return reqUrl.includes('/auth/login')
+        ? 'The email or password is incorrect.'
+        : 'Your session has expired. Please log in again.'
+    }
     if (status === 422) return 'Please check the information and try again.'
     if (status === 429) return 'Too many attempts. Please wait and try again.'
     if (status && status >= 400) return 'FinalSay could not accept that request.'

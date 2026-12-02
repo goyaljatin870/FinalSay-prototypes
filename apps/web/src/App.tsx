@@ -5,7 +5,10 @@ import ProtectedRoute from './components/ProtectedRoute'
 import { useAuth } from './auth/AuthContext'
 import LoginPage from './pages/LoginPage'
 import RegisterPage from './pages/RegisterPage'
+import ResetPasswordPage from './pages/ResetPasswordPage'
+import ProfilePage from './pages/ProfilePage'
 import SubmitPage from './pages/student/SubmitPage'
+import HistoryPage from './pages/student/HistoryPage'
 import ResultPage from './pages/student/ResultPage'
 import NoticesPage from './pages/student/NoticesPage'
 import AlertsPage from './pages/student/AlertsPage'
@@ -14,6 +17,8 @@ import CollegeOnboardingPage from './pages/CollegeOnboardingPage'
 const QueuePage = lazy(() => import('./pages/reviewer/QueuePage'))
 const CasePage = lazy(() => import('./pages/reviewer/CasePage'))
 const BenchmarkPage = lazy(() => import('./pages/reviewer/BenchmarkPage'))
+const AdminDashboardPage = lazy(() => import('./pages/admin/AdminDashboardPage'))
+const UsersPage = lazy(() => import('./pages/admin/UsersPage'))
 const SourcesPage = lazy(() => import('./pages/admin/SourcesPage'))
 const AdminNoticesPage = lazy(() => import('./pages/admin/NoticesPage'))
 const ProvenancePage = lazy(() => import('./pages/admin/ProvenancePage'))
@@ -27,7 +32,7 @@ function Home() {
     case 'reviewer':
       return <Navigate to="/reviewer/queue" replace />
     case 'admin':
-      return <Navigate to="/admin/sources" replace />
+      return <Navigate to="/admin/dashboard" replace />
     case 'issuer':
       return <Navigate to="/issuer/publish" replace />
     default:
@@ -45,6 +50,16 @@ export default function App() {
             <Route path="/" element={<Home />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
+          <Route path="/forgot-password" element={<ResetPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route
+            path="/profile"
+            element={
+              <ProtectedRoute>
+                <ProfilePage />
+              </ProtectedRoute>
+            }
+          />
           <Route
             path="/onboarding/college"
             element={
@@ -60,6 +75,14 @@ export default function App() {
             element={
               <ProtectedRoute roles={['student']}>
                 <SubmitPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/history"
+            element={
+              <ProtectedRoute roles={['student', 'admin']}>
+                <HistoryPage />
               </ProtectedRoute>
             }
           />
@@ -115,6 +138,22 @@ export default function App() {
           />
 
           {/* Admin */}
+          <Route
+            path="/admin/dashboard"
+            element={
+              <ProtectedRoute roles={['admin']}>
+                <AdminDashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/admin/users"
+            element={
+              <ProtectedRoute roles={['admin']}>
+                <UsersPage />
+              </ProtectedRoute>
+            }
+          />
           <Route
             path="/admin/sources"
             element={

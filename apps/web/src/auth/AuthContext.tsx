@@ -14,6 +14,8 @@ import type { Token, UserOut } from '../api/types'
 interface AuthState {
   user: UserOut | null
   loading: boolean
+  sessionNotice: string
+  clearSessionNotice: () => void
   login: (email: string, password: string) => Promise<void>
   register: (
     email: string,
@@ -22,6 +24,8 @@ interface AuthState {
     institutionId?: number,
   ) => Promise<void>
   updateInstitution: (institutionId: number) => Promise<void>
+  updateProfile: (payload: { display_name?: string | null; institution_id?: number | null }) => Promise<void>
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>
   logout: () => void
 }
 
@@ -30,6 +34,9 @@ const AuthContext = createContext<AuthState | undefined>(undefined)
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserOut | null>(null)
   const [loading, setLoading] = useState(true)
+  const [sessionNotice, setSessionNotice] = useState('')
+
+  const clearSessionNotice = useCallback(() => setSessionNotice(''), [])
 
   const loadMe = useCallback(async () => {
     if (!getToken()) {
@@ -53,7 +60,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void loadMe()
   }, [loadMe])
 
+  useEffect(() => {
+    const onExpired = () => {
+      setToken(null)
+      clearResultCache()
+      setUser(null)
+      setSessionNotice('Your session expired. Please log in again.')
+    }
+    window.addEventListener('finalsay-auth-expired', onExpired)
+    return () => window.removeEventListener('finalsay-auth-expired', onExpired)
+  }, [])
+
   const login = useCallback(async (email: string, password: string) => {
+    setSessionNotice('')
     // OAuth2 password flow: form-encoded body with `username`/`password`.
     const body = new URLSearchParams()
     body.set('username', email)
@@ -90,15 +109,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(res.data)
   }, [])
 
+  const updateProfile = useCallback(
+    async (payload: { display_name?: string | null; institution_id?: number | null }) => {
+      const res = await api.patch<UserOut>('/auth/me', payload)
+      setUser(res.data)
+    },
+    [],
+  )
+
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
+    await api.post('/auth/change-password', {
+      current_password: currentPassword,
+      new_password: newPassword,
+    })
+  }, [])
+
   const logout = useCallback(() => {
     setToken(null)
     clearResultCache()
+    setSessionNotice('')
     setUser(null)
   }, [])
 
   const value = useMemo<AuthState>(
-    () => ({ user, loading, login, register, updateInstitution, logout }),
-    [user, loading, login, register, updateInstitution, logout],
+    () => ({
+      user,
+      loading,
+      sessionNotice,
+      clearSessionNotice,
+      login,
+      register,
+      updateInstitution,
+      updateProfile,
+      changePassword,
+      logout,
+    }),
+    [user, loading, sessionNotice, clearSessionNotice, login, register, updateInstitution, updateProfile, changePassword, logout],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

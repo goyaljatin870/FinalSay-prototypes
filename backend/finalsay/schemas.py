@@ -58,9 +58,20 @@ def _validate_optional_http_url(val: str | None) -> str | None:
     return val
 
 
+def _validate_password_value(val: str) -> str:
+    if not val or not val.strip():
+        raise ValueError("password cannot be blank")
+    if len(val) < 6:
+        raise ValueError("password must be at least 6 characters")
+    if len(val.encode("utf-8")) > 72:
+        raise ValueError("password cannot exceed 72 UTF-8 bytes")
+    return val
+
+
 AppEmail = Annotated[str, AfterValidator(normalize_email_address)]
 CleanStr = Annotated[str, BeforeValidator(_strip_string)]
 CleanOptionalStr = Annotated[str | None, BeforeValidator(_strip_optional_string)]
+PasswordStr = Annotated[str, AfterValidator(_validate_password_value)]
 HttpUrlStr = Annotated[
     str | None,
     BeforeValidator(_strip_optional_string),
@@ -78,13 +89,32 @@ class UserRegister(BaseModel):
     # No ``role`` field: public self-registration always creates a student
     # account. Privileged roles are provisioned only by trusted operator tools.
     email: AppEmail
-    password: str = Field(min_length=6, max_length=200)
+    password: PasswordStr
     display_name: CleanOptionalStr = Field(default=None, max_length=120)
     institution_id: int | None = None
 
 
 class StudentInstitutionUpdate(BaseModel):
     institution_id: int
+
+
+class ProfileUpdate(BaseModel):
+    display_name: CleanOptionalStr = Field(default=None, min_length=1, max_length=120)
+    institution_id: int | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=200)
+    new_password: PasswordStr
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: AppEmail
+
+
+class ResetPasswordRequest(BaseModel):
+    token: CleanStr = Field(min_length=16, max_length=256)
+    new_password: PasswordStr
 
 
 class Token(BaseModel):
@@ -100,6 +130,8 @@ class UserOut(BaseModel):
     role: str
     display_name: str | None = None
     institution_id: int | None = None
+    active: bool = True
+    created_at: UtcDatetime | None = None
 
 
 class InstitutionChoiceOut(BaseModel):
@@ -345,6 +377,75 @@ class AdminNoticePage(BaseModel):
 class AdminNoticeReviewUpdate(BaseModel):
     status: Literal["active", "flagged", "archived", "rejected"]
     note: CleanOptionalStr = Field(default=None, max_length=1_000)
+
+
+class AdminNoticeBulkReview(BaseModel):
+    notice_ids: list[int] = Field(min_length=1, max_length=100)
+    status: Literal["active", "flagged", "archived", "rejected"]
+    note: CleanOptionalStr = Field(default=None, max_length=1_000)
+
+
+class AdminUserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: AppEmail
+    role: str
+    display_name: str | None = None
+    institution_id: int | None = None
+    institution_name: str | None = None
+    active: bool = True
+    created_at: UtcDatetime | None = None
+
+
+class AdminUserPage(BaseModel):
+    items: list[AdminUserOut]
+    total: int
+    page: int
+    page_size: int
+
+
+class AdminUserUpdate(BaseModel):
+    active: bool | None = None
+    role: Literal["student", "reviewer", "issuer", "admin"] | None = None
+
+
+class AdminStatsOut(BaseModel):
+    total_users: int
+    total_students: int
+    active_users: int
+    total_official_notices: int
+    active_official_notices: int
+    flagged_official_notices: int
+    archived_official_notices: int
+    rejected_official_notices: int
+    total_submissions: int
+    open_review_cases: int
+    active_sources: int
+    poll_enabled_sources: int
+    total_merkle_roots: int
+
+
+class StudentSubmissionHistoryItem(BaseModel):
+    submission_id: int
+    title: str | None = None
+    submission_mode: str = "legacy"
+    institution_id: int | None = None
+    institution_name: str | None = None
+    preview: str | None = None
+    label: str = "unresolved"
+    confidence: float = 0.0
+    edge_status: str = "unresolved"
+    candidate_id: int | None = None
+    candidate_title: str | None = None
+    created_at: UtcDatetime
+
+
+class StudentSubmissionHistoryPage(BaseModel):
+    items: list[StudentSubmissionHistoryItem]
+    total: int
+    page: int
+    page_size: int
 
 
 class AdminOfficialNoticeWrite(BaseModel):
