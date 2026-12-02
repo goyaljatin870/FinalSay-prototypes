@@ -3,16 +3,17 @@ import { Navigate, Route, Routes } from 'react-router-dom'
 import NavBar from './components/NavBar'
 import ProtectedRoute from './components/ProtectedRoute'
 import { useAuth } from './auth/AuthContext'
-import LoginPage from './pages/LoginPage'
-import RegisterPage from './pages/RegisterPage'
-import ResetPasswordPage from './pages/ResetPasswordPage'
-import ProfilePage from './pages/ProfilePage'
-import SubmitPage from './pages/student/SubmitPage'
-import HistoryPage from './pages/student/HistoryPage'
-import ResultPage from './pages/student/ResultPage'
-import NoticesPage from './pages/student/NoticesPage'
-import AlertsPage from './pages/student/AlertsPage'
-import CollegeOnboardingPage from './pages/CollegeOnboardingPage'
+
+const LoginPage = lazy(() => import('./pages/LoginPage'))
+const RegisterPage = lazy(() => import('./pages/RegisterPage'))
+const ResetPasswordPage = lazy(() => import('./pages/ResetPasswordPage'))
+const ProfilePage = lazy(() => import('./pages/ProfilePage'))
+const SubmitPage = lazy(() => import('./pages/student/SubmitPage'))
+const HistoryPage = lazy(() => import('./pages/student/HistoryPage'))
+const ResultPage = lazy(() => import('./pages/student/ResultPage'))
+const NoticesPage = lazy(() => import('./pages/student/NoticesPage'))
+const AlertsPage = lazy(() => import('./pages/student/AlertsPage'))
+const CollegeOnboardingPage = lazy(() => import('./pages/CollegeOnboardingPage'))
 
 const QueuePage = lazy(() => import('./pages/reviewer/QueuePage'))
 const CasePage = lazy(() => import('./pages/reviewer/CasePage'))

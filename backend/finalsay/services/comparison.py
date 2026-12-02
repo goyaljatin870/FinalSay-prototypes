@@ -11,11 +11,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-
 from dataclasses import dataclass, field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from finalsay.config import get_settings
 from finalsay.models import Notice, NoticeDocumentExtraction, RelationEdge, ReviewCase
@@ -668,12 +666,16 @@ def retrieve_candidates(
             submission.title = recovered_title
     effective_submission_title = submission.title
 
-    query = select(Notice).where(
-        Notice.kind == "official",
-        Notice.is_current.is_(True),
-        Notice.admin_status == "active",
-        Notice.source_state == "active",
-        Notice.id != submission.id,
+    query = (
+        select(Notice)
+        .options(selectinload(Notice.fields))
+        .where(
+            Notice.kind == "official",
+            Notice.is_current.is_(True),
+            Notice.admin_status == "active",
+            Notice.source_state == "active",
+            Notice.id != submission.id,
+        )
     )
     if submission.institution_id is not None:
         query = query.where(Notice.institution_id == submission.institution_id)

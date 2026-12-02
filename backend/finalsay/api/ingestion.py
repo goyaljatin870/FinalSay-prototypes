@@ -488,6 +488,9 @@ def _institution_out(
     source: Institution,
     *,
     quality_counts: dict[str, int] | None = None,
+    progress: ScrapeProgress | None = None,
+    latest_success: ScrapeRun | None = None,
+    prefetched: bool = False,
 ) -> dict:
     if quality_counts is None:
         rows = db.execute(
@@ -502,17 +505,18 @@ def _institution_out(
         source_quality = {(quality or "unknown"): int(count) for quality, count in rows}
     else:
         source_quality = quality_counts
-    progress = db.get(ScrapeProgress, source.id)
-    latest_success = db.scalar(
-        select(ScrapeRun)
-        .where(
-            ScrapeRun.institution_id == source.id,
-            ScrapeRun.status.in_(("ok", "partial")),
-            ScrapeRun.completed_at.is_not(None),
+    if not prefetched:
+        progress = db.get(ScrapeProgress, source.id)
+        latest_success = db.scalar(
+            select(ScrapeRun)
+            .where(
+                ScrapeRun.institution_id == source.id,
+                ScrapeRun.status.in_(("ok", "partial")),
+                ScrapeRun.completed_at.is_not(None),
+            )
+            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+            .limit(1)
         )
-        .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
-        .limit(1)
-    )
     return {
         "id": source.id,
         "name": source.name,
@@ -562,11 +566,35 @@ def list_sources(
     for institution_id, quality, count in quality_rows:
         counts = quality_counts.setdefault(institution_id, {})
         counts[quality or "unknown"] = int(count)
+
+    source_ids = [source.id for source in sources]
+    progress_map: dict[int, ScrapeProgress] = {}
+    latest_success_map: dict[int, ScrapeRun] = {}
+    if source_ids:
+        for row in db.scalars(
+            select(ScrapeProgress).where(ScrapeProgress.institution_id.in_(source_ids))
+        ):
+            progress_map[row.institution_id] = row
+        for run in db.scalars(
+            select(ScrapeRun)
+            .where(
+                ScrapeRun.institution_id.in_(source_ids),
+                ScrapeRun.status.in_(("ok", "partial")),
+                ScrapeRun.completed_at.is_not(None),
+            )
+            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+        ):
+            if run.institution_id not in latest_success_map:
+                latest_success_map[run.institution_id] = run
+
     return [
         _institution_out(
             db,
             source,
             quality_counts=quality_counts.get(source.id, {}),
+            progress=progress_map.get(source.id),
+            latest_success=latest_success_map.get(source.id),
+            prefetched=True,
         )
         for source in sources
     ]

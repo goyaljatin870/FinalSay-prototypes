@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
@@ -26,72 +26,131 @@ router = APIRouter(
 @router.get("/stats", response_model=AdminStatsOut)
 def admin_stats(db: Session = Depends(get_db)) -> AdminStatsOut:
     """Return real database counts across users, notices, review queue, and sources."""
+    user_row = db.execute(
+        select(
+            func.count(User.id),
+            func.coalesce(func.sum(case((User.role == "student", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.active.is_(True), 1), else_=0)), 0),
+        )
+    ).one()
+
+    notice_row = db.execute(
+        select(
+            func.coalesce(
+                func.sum(case((Notice.kind == "official", case((Notice.is_current.is_(True), 1), else_=0)), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Notice.kind == "official")
+                            & Notice.is_current.is_(True)
+                            & (Notice.admin_status == "active"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Notice.kind == "official")
+                            & Notice.is_current.is_(True)
+                            & (Notice.admin_status == "flagged"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Notice.kind == "official")
+                            & Notice.is_current.is_(True)
+                            & (Notice.admin_status == "archived"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Notice.kind == "official")
+                            & Notice.is_current.is_(True)
+                            & (Notice.admin_status == "rejected"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(func.sum(case((Notice.kind == "submission", 1), else_=0)), 0),
+        )
+    ).one()
+
+    source_row = db.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            Institution.active.is_(True)
+                            & (Institution.scrape_type != "fixture"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            Institution.active.is_(True)
+                            & Institution.scrape_enabled.is_(True)
+                            & (Institution.scrape_type != "fixture"),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+    ).one()
+
+    open_review_cases = db.scalar(
+        select(func.count(ReviewCase.id)).where(ReviewCase.status == "open")
+    ) or 0
+    total_merkle_roots = db.scalar(select(func.count(MerkleRoot.id))) or 0
+
     return AdminStatsOut(
-        total_users=db.scalar(select(func.count(User.id))) or 0,
-        total_students=db.scalar(select(func.count(User.id)).where(User.role == "student")) or 0,
-        active_users=db.scalar(select(func.count(User.id)).where(User.active.is_(True))) or 0,
-        total_official_notices=db.scalar(
-            select(func.count(Notice.id)).where(
-                Notice.kind == "official", Notice.is_current.is_(True)
-            )
-        )
-        or 0,
-        active_official_notices=db.scalar(
-            select(func.count(Notice.id)).where(
-                Notice.kind == "official",
-                Notice.is_current.is_(True),
-                Notice.admin_status == "active",
-            )
-        )
-        or 0,
-        flagged_official_notices=db.scalar(
-            select(func.count(Notice.id)).where(
-                Notice.kind == "official",
-                Notice.is_current.is_(True),
-                Notice.admin_status == "flagged",
-            )
-        )
-        or 0,
-        archived_official_notices=db.scalar(
-            select(func.count(Notice.id)).where(
-                Notice.kind == "official",
-                Notice.is_current.is_(True),
-                Notice.admin_status == "archived",
-            )
-        )
-        or 0,
-        rejected_official_notices=db.scalar(
-            select(func.count(Notice.id)).where(
-                Notice.kind == "official",
-                Notice.is_current.is_(True),
-                Notice.admin_status == "rejected",
-            )
-        )
-        or 0,
-        total_submissions=db.scalar(
-            select(func.count(Notice.id)).where(Notice.kind == "submission")
-        )
-        or 0,
-        open_review_cases=db.scalar(
-            select(func.count(ReviewCase.id)).where(ReviewCase.status == "open")
-        )
-        or 0,
-        active_sources=db.scalar(
-            select(func.count(Institution.id)).where(
-                Institution.active.is_(True),
-                Institution.scrape_type != "fixture",
-            )
-        )
-        or 0,
-        poll_enabled_sources=db.scalar(
-            select(func.count(Institution.id)).where(
-                Institution.active.is_(True),
-                Institution.scrape_enabled.is_(True),
-                Institution.scrape_type != "fixture",
-            )
-        )
-        or 0,
-        total_merkle_roots=db.scalar(select(func.count(MerkleRoot.id))) or 0,
+        total_users=int(user_row[0] or 0),
+        total_students=int(user_row[1] or 0),
+        active_users=int(user_row[2] or 0),
+        total_official_notices=int(notice_row[0] or 0),
+        active_official_notices=int(notice_row[1] or 0),
+        flagged_official_notices=int(notice_row[2] or 0),
+        archived_official_notices=int(notice_row[3] or 0),
+        rejected_official_notices=int(notice_row[4] or 0),
+        total_submissions=int(notice_row[5] or 0),
+        open_review_cases=int(open_review_cases),
+        active_sources=int(source_row[0] or 0),
+        poll_enabled_sources=int(source_row[1] or 0),
+        total_merkle_roots=int(total_merkle_roots),
     )
 
 
