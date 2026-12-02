@@ -466,7 +466,7 @@ export default function SourcesPage() {
             )}
             <label>
               Public listing/feed URL
-              <input value={editUrl} onChange={(ev) => setEditUrl(ev.target.value)} />
+              <input type="url" value={editUrl} onChange={(ev) => setEditUrl(ev.target.value)} />
             </label>
             <label>
               <input type="checkbox" checked={editEnabled} onChange={(ev) => setEditEnabled(ev.target.checked)} /> Enable polling
@@ -560,7 +560,16 @@ export default function SourcesPage() {
         <h2>Add an institution</h2>
         <form onSubmit={addSource}>
           <label>Name<input value={name} onChange={(ev) => setName(ev.target.value)} required /></label>
-          <label>Slug<input value={slug} onChange={(ev) => setSlug(ev.target.value)} required /></label>
+          <label>
+            Slug
+            <input
+              value={slug}
+              onChange={(ev) => setSlug(ev.target.value.toLowerCase().replace(/\s+/g, '-'))}
+              pattern="[a-z0-9]+(?:-[a-z0-9]+)*"
+              title="Lowercase letters, numbers, and hyphens only"
+              required
+            />
+          </label>
           <label>
             Scraper
             <select value={scrapeType} onChange={(ev) => setScrapeType(ev.target.value)}>
@@ -581,6 +590,7 @@ export default function SourcesPage() {
           <label>
             Listing/feed URL
             <input
+              type="url"
               value={sourceUrl}
               onChange={(ev) => setSourceUrl(ev.target.value)}
               placeholder={

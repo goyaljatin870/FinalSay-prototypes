@@ -215,19 +215,23 @@ async def submit(
             institution_id=institution_id,
             submitted_by=current_user.id,
         )
+        outcome = comparison.classify_submission(db, submission)
+        db.commit()
     except OcrUnavailable as exc:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
     except InvalidDocumentError as exc:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
-
-    outcome = comparison.classify_submission(db, submission)
-    db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     if file is not None and (pdf_bytes is not None or image_bytes is not None):
         from finalsay.services.azure_storage import upload_submission_artifact

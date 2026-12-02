@@ -202,6 +202,7 @@ export default function ResultPage() {
     .replace(/\s+/g, ' ')
     .trim()
   const comparedFields = [
+    { key: 'reference_no', label: 'Reference / Circular No.', submitted: submittedField('reference_no'), official: officialField('reference_no') },
     { key: 'date', label: 'Printed date (in copy)', submitted: submittedField('date'), official: officialField('date', matchedCandidate?.notice_date) },
     { key: 'deadline', label: 'Deadline', submitted: submittedField('deadline'), official: officialField('deadline', matchedCandidate?.deadline) },
     { key: 'audience', label: 'Who it applies to', submitted: submittedField('audience'), official: officialField('audience', matchedCandidate?.audience) },
@@ -279,12 +280,15 @@ export default function ResultPage() {
     hasExtractedSourceDocument,
   )
   const candidateHref = safeHttpUrl(outcome?.candidate_source_url)
+  const authenticityTier = outcome?.authenticity_tier || null
   const verificationStatus = outcome?.verification_status || null
-  const verificationTone = verificationStatus === 'Verified / Likely Genuine'
+  const verificationTone = authenticityTier === 'Verified against an authoritative source'
     ? 'ok'
-    : verificationStatus === 'Suspicious / Conflicts Detected'
+    : authenticityTier === 'Suspicious' || verificationStatus === 'Suspicious / Conflicts Detected'
       ? 'bad'
-      : 'neutral'
+      : authenticityTier === 'Likely genuine but not independently confirmed' || verificationStatus === 'Verified / Likely Genuine'
+        ? 'ok'
+        : 'neutral'
   const suspiciousSignals = outcome?.suspicious_signals ?? []
   const missingElements = outcome?.missing_elements ?? []
   const duplicateSubmissionId = outcome?.duplicate_submission_id ?? null
@@ -297,8 +301,13 @@ export default function ResultPage() {
         {outcome ? (
           <div className="stack-sm result-summary">
             <div className="result-head">
-              {verificationStatus && (
-                <span className={`badge badge-status-${verificationTone}`}>{verificationStatus}</span>
+              {(authenticityTier || verificationStatus) && (
+                <span className={`badge badge-status-${verificationTone}`}>
+                  {authenticityTier ?? verificationStatus}
+                </span>
+              )}
+              {verificationStatus && authenticityTier && verificationStatus !== authenticityTier && (
+                <span className="eyebrow">{verificationStatus}</span>
               )}
               {outcome.student_verdict && (
                 <span className="eyebrow">{outcome.student_verdict.replace(/_/g, ' ')}</span>

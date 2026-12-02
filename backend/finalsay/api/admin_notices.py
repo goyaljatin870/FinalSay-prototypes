@@ -202,10 +202,14 @@ def revise_admin_notice(
             source_url=payload.source_url,
             published_date=payload.published_date,
         )
+        provenance.build_daily_merkle(db, revised.created_at.strftime("%Y-%m-%d"))
+        db.commit()
     except ValueError as exc:
+        db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    provenance.build_daily_merkle(db, revised.created_at.strftime("%Y-%m-%d"))
-    db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(revised)
     return revised
 

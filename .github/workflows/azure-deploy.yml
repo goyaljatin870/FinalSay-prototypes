@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - azure-fix
+      - full-project-audit
   pull_request:
     branches:
       - main
       - azure-fix
+      - full-project-audit
   workflow_dispatch:
 
 permissions:

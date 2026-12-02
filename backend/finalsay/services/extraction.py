@@ -592,6 +592,21 @@ _AUDIENCE_RE = re.compile(
     r"([A-Za-z][A-Za-z\s,]{2,60}?students?[A-Za-z\s,]{0,40})",
     re.IGNORECASE,
 )
+_REFERENCE_NO_RE = re.compile(
+    r"(?:^|\n|\b)(?:ref(?:erence)?\s*(?:no\.?|number|#)?|circular\s*(?:no\.?|code)?|"
+    r"notification\s*(?:no\.?|#)|memo\s*(?:no\.?|#)|letter\s*(?:no\.?|#))\s*[:\-]?\s*"
+    r"([A-Za-z0-9][A-Za-z0-9/.\-_]{2,48})",
+    re.IGNORECASE,
+)
+
+
+def _extract_reference_no(text: str) -> tuple[str | None, float]:
+    """Extract an explicit reference or circular identifier when present."""
+    for match in _REFERENCE_NO_RE.finditer(text):
+        token = match.group(1).strip(" \t.,;:-")
+        if any(ch.isdigit() for ch in token) and len(token) >= 3:
+            return (token[:80], 0.85)
+    return (None, 0.0)
 _ACTION_VERBS = (
     "postponed",
     "rescheduled",
@@ -678,6 +693,9 @@ def extract_fields(text: str) -> dict[str, tuple[str | None, float]]:
     fields["audience"] = (
         (audience_match.group(1).strip(), 0.6) if audience_match else (None, 0.0)
     )
+
+    # reference_no: circular / notification / memo reference code when cited.
+    fields["reference_no"] = _extract_reference_no(text)
 
     # action: the sentence/clause containing a known action verb.
     action_value: str | None = None

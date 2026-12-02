@@ -169,6 +169,11 @@ export interface ComparisonResponse {
   evidence?: string[]
   student_summary?: string | null
   student_verdict?: 'CONFIRMED' | 'CONTRADICTED' | 'PARTIALLY_SUPPORTED' | 'NOT_FOUND' | 'NEEDS_MANUAL_VERIFICATION'
+  authenticity_tier?:
+    | 'Verified against an authoritative source'
+    | 'Likely genuine but not independently confirmed'
+    | 'Suspicious'
+    | 'Unverified'
   verification_status?: string
   suspicious_signals?: string[]
   missing_elements?: string[]

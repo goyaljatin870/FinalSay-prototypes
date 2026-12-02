@@ -211,6 +211,12 @@ class ComparisonResponse(BaseModel):
         "NOT_FOUND", "NEEDS_MANUAL_VERIFICATION",
     ] = "NEEDS_MANUAL_VERIFICATION"
     verification_status: str = "Requires Manual Verification"
+    authenticity_tier: Literal[
+        "Verified against an authoritative source",
+        "Likely genuine but not independently confirmed",
+        "Suspicious",
+        "Unverified",
+    ] = "Unverified"
     suspicious_signals: list[str] = []
     missing_elements: list[str] = []
     duplicate_submission_id: int | None = None
