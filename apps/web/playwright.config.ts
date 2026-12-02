@@ -1,11 +1,15 @@
 import { defineConfig, devices } from '@playwright/test'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const configDir = path.dirname(fileURLToPath(import.meta.url))
 const backendDir = path.resolve(configDir, '../../backend')
 const isWin = process.platform === 'win32'
-const pythonExe = process.env.FINALSAY_E2E_PYTHON || (isWin ? '.venv\\Scripts\\python.exe' : '.venv/bin/python')
+const venvPython = path.join(backendDir, isWin ? '.venv\\Scripts\\python.exe' : '.venv/bin/python')
+const pythonExe =
+  process.env.FINALSAY_E2E_PYTHON ||
+  (fs.existsSync(venvPython) ? venvPython : isWin ? 'python' : 'python3')
 
 export default defineConfig({
   testDir: './e2e',
@@ -26,7 +30,7 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: `${pythonExe} -m finalsay.tests.e2e_server`,
+      command: `"${pythonExe}" -m finalsay.tests.e2e_server`,
       cwd: backendDir,
       url: 'http://127.0.0.1:8100/health',
       reuseExistingServer: false,
