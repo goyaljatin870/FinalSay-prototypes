@@ -1,10 +1,18 @@
-import axios, { AxiosError } from 'axios'
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 
 // Single axios instance. Base URL is the same-origin /api path; in dev the Vite
 // proxy forwards it to the FastAPI backend at 127.0.0.1:8000.
 export const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '/api',
+  timeout: 60000,
 })
+
+interface RetryableConfig extends InternalAxiosRequestConfig {
+  __retryCount?: number
+}
+
+const COLD_START_MAX_RETRIES = 2
+const COLD_START_RETRY_STATUSES = new Set([502, 503, 504])
 
 export function safeHttpUrl(url: string | null | undefined): string | null {
   if (!url) return null
@@ -49,6 +57,32 @@ api.interceptors.request.use((config) => {
   }
   return config
 })
+
+// Retry safe idempotent GET/HEAD requests briefly when Azure Container Apps wakes from idle.
+api.interceptors.response.use(
+  (response) => response,
+  async (err: unknown) => {
+    if (!(err instanceof AxiosError) || !err.config) {
+      return Promise.reject(err)
+    }
+    const config = err.config as RetryableConfig
+    const method = (config.method ?? 'get').toLowerCase()
+    const status = err.response?.status
+    const isTransient =
+      err.code === 'ERR_NETWORK' ||
+      err.code === 'ECONNABORTED' ||
+      !err.response ||
+      (status !== undefined && COLD_START_RETRY_STATUSES.has(status))
+    const retryCount = config.__retryCount ?? 0
+
+    if ((method === 'get' || method === 'head') && isTransient && retryCount < COLD_START_MAX_RETRIES) {
+      config.__retryCount = retryCount + 1
+      await new Promise((resolve) => setTimeout(resolve, 1500 * config.__retryCount!))
+      return api.request(config)
+    }
+    return Promise.reject(err)
+  },
+)
 
 // Turn backend error payloads into readable messages for the UI.
 export function errorMessage(err: unknown): string {

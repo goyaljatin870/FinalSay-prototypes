@@ -37,7 +37,7 @@ jobs:
       - name: Build frontend
         working-directory: apps/web
         env:
-          VITE_API_URL: ${{ vars.PAGES_API_URL || vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
           VITE_BASE_URL: /FinalSay-prototypes/
         run: npm run build
 
@@ -59,4 +59,4 @@ jobs:
         uses: actions/deploy-pages@v4
 
       - name: Report deployment status
-        run: echo "Deployed GitHub Pages frontend to ${{ steps.deployment.outputs.page_url }} using VITE_BASE_URL=/FinalSay-prototypes/ and API ${{ vars.PAGES_API_URL || vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "Deployed GitHub Pages frontend to ${{ steps.deployment.outputs.page_url }} using VITE_BASE_URL=/FinalSay-prototypes/ and API ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}" >> "$GITHUB_STEP_SUMMARY"

@@ -16,20 +16,27 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') &&
-      vars.AZURE_CONTAINER_APP_NAME != '' &&
-      vars.AZURE_RESOURCE_GROUP != ''
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
     name: Update Azure Container App
     runs-on: ubuntu-latest
     steps:
-      - name: Check Azure credentials secret
+      - name: Resolve Azure rollout configuration
         id: check_auth
         env:
           AZURE_CREDS: ${{ secrets.AZURE_CREDENTIALS }}
+          APP_NAME: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
         run: |
-          if [ -z "$AZURE_CREDS" ]; then
+          IMAGE_NAME="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]'):latest"
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          if [ -z "$AZURE_CREDS" ] || [ -z "$APP_NAME" ] || [ -z "$RESOURCE_GROUP" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "AZURE_CREDENTIALS secret not set; skipping Azure Container Apps rollout cleanly." >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "### Azure Container Apps push-rollout not configured"
+              echo "- Missing one or more of: \`secrets.AZURE_CREDENTIALS\`, \`vars.AZURE_CONTAINER_APP_NAME\`, \`vars.AZURE_RESOURCE_GROUP\`."
+              echo "- Built image remains published at \`$IMAGE_NAME\` for Azure Container Apps pull-on-restart."
+            } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
@@ -44,7 +51,7 @@ jobs:
         if: steps.check_auth.outputs.configured == 'true'
         uses: azure/container-apps-deploy-action@v2
         with:
-          imageToDeploy: ghcr.io/${{ github.repository }}:latest
+          imageToDeploy: ${{ steps.check_auth.outputs.image_name }}
           containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME }}
           resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP }}
           targetPort: 8000

@@ -52,5 +52,7 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
+          build-args: |
+            INSTALL_ML=false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./finalsay.db"
 
     # Comparison model: mock (fast, zero-RAM rule-engine) | semantic (ML-based).
-    # Mock is the resilient default for constrained environments (e.g. Render 512MB).
+    # Mock is the resilient default for constrained container environments (e.g. 512MB-1GB RAM).
     comparison_model: str = "mock"
     hf_model_name: str = "facebook/bart-large-mnli"
     semantic_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
