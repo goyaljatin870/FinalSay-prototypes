@@ -2,6 +2,7 @@ import { AxiosError } from 'axios'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
+import { invalidateInstitutions } from '../../hooks/useInstitutions'
 import type { BenchmarkCandidateOut, FetchResponse, InstitutionOut, IssuerMembershipOut, ScrapeRunOut, ScrapeSchedule } from '../../api/types'
 
 const SCRAPERS: Array<{ value: string; label: string }> = [
@@ -143,6 +144,7 @@ export default function SourcesPage() {
       setScrapeType('generic_html')
       setCustomScrapeType('')
       setMessage('Institution source added.')
+      invalidateInstitutions()
       await load()
     } catch (err) {
       setError(errorMessage(err))
@@ -176,6 +178,7 @@ export default function SourcesPage() {
       })
       setEditingId(null)
       setMessage(`Updated source ${source.slug}.`)
+      invalidateInstitutions()
       await load()
     } catch (err) {
       setError(errorMessage(err))
@@ -193,6 +196,7 @@ export default function SourcesPage() {
       const res = await api.delete<{ status: string; message: string }>(`/ingest/sources/${source.id}`)
       setMessage(res.data.message || `Removed source ${source.slug}.`)
       if (editingId === source.id) setEditingId(null)
+      invalidateInstitutions()
       await load()
     } catch (err) {
       setError(errorMessage(err))

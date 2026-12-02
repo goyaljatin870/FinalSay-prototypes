@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
 import type { AdminNotice, AdminNoticePage, AdminOfficialNoticeWrite, InstitutionOut } from '../../api/types'
 
 const STATUSES = ['active', 'flagged', 'archived', 'rejected'] as const
@@ -243,7 +243,10 @@ export default function AdminNoticesPage() {
                   <td>
                     <strong>{notice.title || `Official notice #${notice.id}`}</strong>
                     <div className="muted">{sources.find((source) => source.id === notice.institution_id)?.name || `Institution #${notice.institution_id ?? '—'}`} · #{notice.id}</div>
-                    {notice.source_url && <a href={notice.source_url} target="_blank" rel="noreferrer">Open source ↗</a>}
+                    {(() => {
+                      const href = safeHttpUrl(notice.source_url)
+                      return href ? <a href={href} target="_blank" rel="noreferrer">Open source ↗</a> : null
+                    })()}
                     {editingId === notice.id ? (
                       <div className="stack-sm admin-notice-editor">
                         <label>Title<input value={editDraft.title} onChange={(event) => setEditDraft((draft) => ({ ...draft, title: event.target.value }))} /></label>

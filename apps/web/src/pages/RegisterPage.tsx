@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
-import { api, errorMessage } from '../api/client'
-import type { InstitutionChoice } from '../api/types'
+import { errorMessage } from '../api/client'
+import { useInstitutions } from '../hooks/useInstitutions'
 
 export default function RegisterPage() {
   const { user, loading, register } = useAuth()
@@ -10,30 +10,14 @@ export default function RegisterPage() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [displayName, setDisplayName] = useState('')
-  const [institutions, setInstitutions] = useState<InstitutionChoice[]>([])
+  const {
+    institutions,
+    loading: loadingInstitutions,
+    error: institutionLoadError,
+  } = useInstitutions(true)
   const [institutionId, setInstitutionId] = useState('')
-  const [loadingInstitutions, setLoadingInstitutions] = useState(true)
-  const [institutionLoadError, setInstitutionLoadError] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    let cancelled = false
-    api
-      .get<InstitutionChoice[]>('/institutions')
-      .then((res) => {
-        if (!cancelled) setInstitutions(res.data)
-      })
-      .catch((err) => {
-        if (!cancelled) setInstitutionLoadError(errorMessage(err))
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingInstitutions(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
 
   if (!loading && user) {
     return <Navigate to="/" replace />

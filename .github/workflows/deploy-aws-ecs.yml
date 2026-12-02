@@ -22,12 +22,14 @@ env:
 
 jobs:
   verify:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AWS_ROLE_ARN != '' }}
     uses: ./.github/workflows/verify.yml
     permissions:
       contents: read
 
   deploy:
     needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AWS_ROLE_ARN != '' }}
     name: Build, Push to ECR, and Deploy to ECS
     runs-on: ubuntu-latest
     permissions:

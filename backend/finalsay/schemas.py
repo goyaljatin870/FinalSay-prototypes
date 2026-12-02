@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 import re
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, TypeAdapter, ValidationError
 
@@ -48,9 +49,23 @@ def _strip_optional_string(val: object) -> object:
     return val
 
 
+def _validate_optional_http_url(val: str | None) -> str | None:
+    if val is None:
+        return None
+    parts = urlsplit(val)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        raise ValueError("source_url must start with http:// or https://")
+    return val
+
+
 AppEmail = Annotated[str, AfterValidator(normalize_email_address)]
 CleanStr = Annotated[str, BeforeValidator(_strip_string)]
 CleanOptionalStr = Annotated[str | None, BeforeValidator(_strip_optional_string)]
+HttpUrlStr = Annotated[
+    str | None,
+    BeforeValidator(_strip_optional_string),
+    AfterValidator(_validate_optional_http_url),
+]
 
 
 class HealthResponse(BaseModel):
@@ -163,6 +178,10 @@ class ComparisonResponse(BaseModel):
         "CONFIRMED", "CONTRADICTED", "PARTIALLY_SUPPORTED",
         "NOT_FOUND", "NEEDS_MANUAL_VERIFICATION",
     ] = "NEEDS_MANUAL_VERIFICATION"
+    verification_status: str = "Requires Manual Verification"
+    suspicious_signals: list[str] = []
+    missing_elements: list[str] = []
+    duplicate_submission_id: int | None = None
 
 
 # --- Notices ---
@@ -332,21 +351,21 @@ class AdminOfficialNoticeWrite(BaseModel):
     institution_id: int = Field(ge=1)
     title: CleanStr = Field(min_length=3, max_length=500)
     text: CleanStr = Field(min_length=1, max_length=100_000)
-    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    source_url: HttpUrlStr = Field(default=None, max_length=500)
     published_date: CleanOptionalStr = Field(default=None, max_length=80)
 
 
 class AdminOfficialNoticeRevision(BaseModel):
     title: CleanOptionalStr = Field(default=None, min_length=3, max_length=500)
     text: CleanStr = Field(min_length=1, max_length=100_000)
-    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    source_url: HttpUrlStr = Field(default=None, max_length=500)
     published_date: CleanOptionalStr = Field(default=None, max_length=80)
 
 
 class InstitutionCreate(BaseModel):
     name: CleanStr = Field(min_length=1, max_length=255)
     slug: CleanStr = Field(min_length=1, max_length=100)
-    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    source_url: HttpUrlStr = Field(default=None, max_length=500)
     scrape_type: CleanStr = Field(default="generic_html", min_length=1, max_length=50)
     scrape_enabled: bool = False
     active: bool = True
@@ -354,7 +373,7 @@ class InstitutionCreate(BaseModel):
 
 class InstitutionUpdate(BaseModel):
     name: CleanOptionalStr = Field(default=None, min_length=1, max_length=255)
-    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    source_url: HttpUrlStr = Field(default=None, max_length=500)
     scrape_type: CleanOptionalStr = Field(default=None, min_length=1, max_length=50)
     scrape_enabled: bool | None = None
     active: bool | None = None
@@ -419,7 +438,7 @@ class IssuerPublishRequest(BaseModel):
     text: CleanStr = Field(min_length=1, max_length=100_000)
     institution_id: int | None = None
     institution_slug: CleanOptionalStr = Field(default=None, max_length=100)
-    source_url: CleanOptionalStr = Field(default=None, max_length=500)
+    source_url: HttpUrlStr = Field(default=None, max_length=500)
 
 
 # --- Reviewer ---

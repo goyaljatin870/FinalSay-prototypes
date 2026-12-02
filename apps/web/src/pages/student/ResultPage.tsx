@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
 import type {
   CandidateOut,
   ComparisonResponse,
@@ -278,6 +278,16 @@ export default function ResultPage() {
     (matchedNoticeDetail?.extraction_quality === 'extracted' && matchedNoticeDetail.redacted_text?.trim()) ||
     hasExtractedSourceDocument,
   )
+  const candidateHref = safeHttpUrl(outcome?.candidate_source_url)
+  const verificationStatus = outcome?.verification_status || null
+  const verificationTone = verificationStatus === 'Verified / Likely Genuine'
+    ? 'ok'
+    : verificationStatus === 'Suspicious / Conflicts Detected'
+      ? 'bad'
+      : 'neutral'
+  const suspiciousSignals = outcome?.suspicious_signals ?? []
+  const missingElements = outcome?.missing_elements ?? []
+  const duplicateSubmissionId = outcome?.duplicate_submission_id ?? null
 
   return (
     <div className="stack">
@@ -286,25 +296,63 @@ export default function ResultPage() {
         <p className="muted result-submission-id">Submission #{submission.id}</p>
         {outcome ? (
           <div className="stack-sm result-summary">
-            {outcome.student_verdict && (
-              <p className="eyebrow">{outcome.student_verdict.replace(/_/g, ' ')}</p>
-            )}
+            <div className="result-head">
+              {verificationStatus && (
+                <span className={`badge badge-status-${verificationTone}`}>{verificationStatus}</span>
+              )}
+              {outcome.student_verdict && (
+                <span className="eyebrow">{outcome.student_verdict.replace(/_/g, ' ')}</span>
+              )}
+            </div>
             <h2>{resultCopy.heading}</h2>
             <p>{resultCopy.body}</p>
-            <button type="button" className="btn-secondary" disabled={rechecking} onClick={() => void recheckSubmission()}>
-              {rechecking ? 'Checking current notices…' : 'Recheck against current notices'}
-            </button>
+            {duplicateSubmissionId !== null && (
+              <div className="banner" role="status">
+                <strong>Duplicate submission detected:</strong>{' '}
+                This matches your earlier submission #{duplicateSubmissionId}.{' '}
+                <Link to={`/result/${duplicateSubmissionId}`}>View earlier check</Link>
+              </div>
+            )}
+            <div>
+              <button type="button" className="btn-secondary" disabled={rechecking} onClick={() => void recheckSubmission()}>
+                {rechecking ? 'Checking current notices…' : 'Recheck against current notices'}
+              </button>
+            </div>
           </div>
         ) : (
           <p className="muted">A comparison result is not available for this submission yet.</p>
+        )}
+        {(suspiciousSignals.length > 0 || missingElements.length > 0) && (
+          <section className="result-audit" aria-label="Verification audit findings">
+            {suspiciousSignals.length > 0 && (
+              <div className="result-audit-warn">
+                <h3>Suspicious or conflicting elements detected</h3>
+                <ul>
+                  {suspiciousSignals.map((signal, index) => (
+                    <li key={index}>{signal}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {missingElements.length > 0 && (
+              <div className="result-audit-missing">
+                <h3>Missing or unverified information</h3>
+                <ul>
+                  {missingElements.map((item, index) => (
+                    <li key={index}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
         )}
         {matchedCandidate && (
           <section className="result-match">
             <p className="eyebrow">OFFICIAL NOTICE MATCH</p>
             <h2>{matchedCandidate.title || `Official notice #${matchedCandidate.id}`}</h2>
             <p className="muted">{outcome?.candidate_institution || 'Your selected institution'} · Notice #{matchedCandidate.id}{matchedCandidate.published_date ? ` · Published ${matchedCandidate.published_date}` : ''}</p>
-            {outcome?.candidate_source_url && (
-              <p><a href={outcome.candidate_source_url} target="_blank" rel="noreferrer">Open official source ↗</a></p>
+            {candidateHref && (
+              <p><a href={candidateHref} target="_blank" rel="noreferrer">Open official source ↗</a></p>
             )}
             {user?.role === 'student' && <button
               type="button"
@@ -390,12 +438,14 @@ export default function ResultPage() {
       <details className="card result-details">
         <summary>View extracted text and fields</summary>
         {submission.fields.length > 0 && (
-          <table>
-            <thead><tr><th>Field</th><th>Value</th><th>Confidence</th></tr></thead>
-            <tbody>{submission.fields.map((field) => (
-              <tr key={field.field_name}><td>{field.field_name}</td><td>{field.value ?? '—'}</td><td>{field.confidence != null ? field.confidence.toFixed(2) : '—'}</td></tr>
-            ))}</tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>Field</th><th>Value</th><th>Confidence</th></tr></thead>
+              <tbody>{submission.fields.map((field) => (
+                <tr key={field.field_name}><td>{field.field_name}</td><td>{field.value ?? '—'}</td><td>{field.confidence != null ? field.confidence.toFixed(2) : '—'}</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
         )}
         {submission.redacted_text && <><h3>Your notice text (redacted)</h3><pre className="pre">{submission.redacted_text}</pre></>}
         {outcome?.candidate_text && <><h3>Official listing text</h3><pre className="pre">{outcome.candidate_text}</pre></>}

@@ -9,13 +9,17 @@ on:
     branches:
       - main
 
+concurrency:
+  group: 'azure-swa'
+  cancel-in-progress: true
+
 jobs:
   build_and_deploy_job:
     if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'closed')
     runs-on: ubuntu-latest
     name: Build and Deploy Job
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           submodules: true
           lfs: false
@@ -35,6 +39,8 @@ jobs:
         env:
           VITE_BASE_URL: "/"
           VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}
+      - name: Report deployment status
+        run: echo "Deployed Azure Static Web Apps frontend using VITE_BASE_URL=/ and API ${{ vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}" >> "$GITHUB_STEP_SUMMARY"
 
   close_pull_request_job:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'

@@ -1,48 +1,41 @@
-import { useEffect, useState } from 'react'
+import { useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
 import { useAuth } from '../../auth/AuthContext'
 import { saveResult } from '../../api/resultCache'
-import type { ComparisonResponse, InstitutionChoice } from '../../api/types'
+import { useInstitutions } from '../../hooks/useInstitutions'
+import type { ComparisonResponse } from '../../api/types'
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
 
 // Student submission: paste text and/or upload a PDF/image. Posts multipart to
 // /api/ingest/submit and navigates to the result once classified.
 export default function SubmitPage() {
   const { user } = useAuth()
   const navigate = useNavigate()
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const [text, setText] = useState('')
   const [file, setFile] = useState<File | null>(null)
-  const [institution, setInstitution] = useState<InstitutionChoice | null>(null)
-  const [loadingInstitution, setLoadingInstitution] = useState(true)
+  const {
+    institutions,
+    loading: loadingInstitution,
+    error: institutionLoadError,
+  } = useInstitutions(Boolean(user?.institution_id))
+  const institution =
+    institutions.find((item) => item.id === user?.institution_id) ?? null
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
-  useEffect(() => {
-    setError('')
-    setInstitution(null)
-    if (!user?.institution_id) {
-      setLoadingInstitution(false)
-      return
+  const clearSelectedFile = () => {
+    setFile(null)
+    if (fileInputRef.current) {
+      fileInputRef.current.value = ''
     }
-    let cancelled = false
-    setLoadingInstitution(true)
-    api
-      .get<InstitutionChoice[]>('/institutions')
-      .then((res) => {
-        if (!cancelled) {
-          setInstitution(res.data.find((item) => item.id === user.institution_id) ?? null)
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) setError(errorMessage(err))
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingInstitution(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [user?.institution_id])
+  }
 
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
@@ -135,15 +128,37 @@ export default function SubmitPage() {
             />
           </label>
           <label>
-            Add a document <span className="form-optional">Optional · PDF or image</span>
+            Add a document <span className="form-optional">Optional · PDF or image (max 20 MB)</span>
             <input
+              ref={fileInputRef}
               className="submit-file"
               type="file"
               accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,application/pdf,image/*"
-              onChange={(ev) => setFile(ev.target.files?.[0] ?? null)}
+              onChange={(ev) => {
+                setError('')
+                setFile(ev.target.files?.[0] ?? null)
+              }}
             />
           </label>
-          {error && <p className="error">{error}</p>}
+          {file && (
+            <div className="submit-file-preview" role="status">
+              <div className="submit-file-meta">
+                <span className="tag">
+                  {file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'IMAGE'}
+                </span>
+                <div>
+                  <strong>{file.name}</strong>
+                  <span className="muted"> · {formatFileSize(file.size)}</span>
+                </div>
+              </div>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={clearSelectedFile}>
+                Remove file
+              </button>
+            </div>
+          )}
+          {(error || institutionLoadError) && (
+            <p className="error" role="alert">{error || institutionLoadError}</p>
+          )}
           <div className="submit-actions">
             <button
               type="submit"

@@ -1722,3 +1722,112 @@ def test_submit_empty_text_with_file_and_delete_source_with_notices(client, make
     deleted = client.delete(f"/api/ingest/sources/{inst.id}", headers=_auth(admin_token))
     assert deleted.status_code == 200
     assert deleted.json()["status"] == "deactivated"
+
+
+def test_source_and_notice_schemas_reject_non_http_urls(client: TestClient, make_user):
+    import pytest
+    from pydantic import ValidationError
+
+    from finalsay.schemas import (
+        AdminOfficialNoticeRevision,
+        AdminOfficialNoticeWrite,
+        InstitutionCreate,
+        IssuerPublishRequest,
+    )
+
+    admin = _token(client, make_user, "url-sec-admin@example.com", "s3cret1", "admin")
+    resp = client.post(
+        "/api/ingest/sources",
+        json={
+            "name": "XSS College",
+            "slug": "xss-college",
+            "source_url": "javascript:alert(1)",
+            "scrape_type": "generic_html",
+        },
+        headers=_auth(admin),
+    )
+    assert resp.status_code == 422
+
+    for bad_url in ("javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)"):
+        with pytest.raises(ValidationError):
+            InstitutionCreate(name="Bad", slug="bad-u", source_url=bad_url, scrape_type="generic_html")
+        with pytest.raises(ValidationError):
+            AdminOfficialNoticeWrite(institution_id=1, title="Notice", text="Body text", source_url=bad_url)
+        with pytest.raises(ValidationError):
+            AdminOfficialNoticeRevision(title="Notice", text="Body text", source_url=bad_url)
+        with pytest.raises(ValidationError):
+            IssuerPublishRequest(title="Notice", text="Body text", source_url=bad_url)
+
+
+def test_submit_rejects_spoofed_pdf_magic_bytes(client: TestClient, make_user, db_session):
+    inst = Institution(name="PDF Header University", slug="pdf-header-u", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    db_session.add(
+        Notice(kind="official", institution_id=inst.id, title="Official", redacted_text="Semester dates.", extraction_quality="extracted")
+    )
+    db_session.commit()
+    student = _token(client, make_user, "pdf-magic@example.com", "s3cret1", "student")
+    client.patch("/api/auth/me/institution", json={"institution_id": inst.id}, headers=_auth(student))
+
+    resp = client.post(
+        "/api/ingest/submit",
+        files={"file": ("spoofed.pdf", b"<html><script>alert(1)</script></html>", "application/pdf")},
+        headers=_auth(student),
+    )
+    assert resp.status_code == 422, resp.text
+    assert "PDF" in resp.json()["detail"]
+    assert db_session.query(Notice).filter(Notice.kind == "submission").count() == 0
+
+
+def test_duplicate_student_submission_sets_duplicate_id_and_audit_signals(
+    client: TestClient, make_user, db_session
+):
+    inst = Institution(name="Dup Audit University", slug="dup-audit-u", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    db_session.add(
+        Notice(
+            kind="official",
+            institution_id=inst.id,
+            title="Hostel fee payment schedule",
+            redacted_text=(
+                "Issued by: Registrar\n"
+                "Ref No: REG/2026/44\n"
+                "Dated: 12 November 2026\n"
+                "All undergraduate hostellers must pay hostel fees by 25 November 2026."
+            ),
+            extraction_quality="extracted",
+        )
+    )
+    db_session.commit()
+    student = _token(client, make_user, "dup-audit@example.com", "s3cret1", "student")
+    client.patch("/api/auth/me/institution", json={"institution_id": inst.id}, headers=_auth(student))
+
+    payload = (
+        "Issued by: Registrar\n"
+        "Ref No: REG/2026/44\n"
+        "Dated: 12 November 2026\n"
+        "All undergraduate hostellers must pay hostel fees by 25 November 2026."
+    )
+    first = client.post("/api/ingest/submit", data={"text": payload}, headers=_auth(student))
+    assert first.status_code == 200, first.text
+    first_body = first.json()
+    assert first_body["duplicate_submission_id"] is None
+    assert first_body["verification_status"] == "Verified / Likely Genuine"
+
+    second = client.post("/api/ingest/submit", data={"text": payload}, headers=_auth(student))
+    assert second.status_code == 200, second.text
+    second_body = second.json()
+    assert second_body["duplicate_submission_id"] == first_body["submission_id"]
+    assert any(
+        f"submission #{first_body['submission_id']}" in item.lower()
+        for item in second_body["evidence"]
+    )
+
+    persisted = client.get(
+        f"/api/ingest/submissions/{second_body['submission_id']}/result",
+        headers=_auth(student),
+    )
+    assert persisted.status_code == 200, persisted.text
+    assert persisted.json()["duplicate_submission_id"] == first_body["submission_id"]

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
 import type { StudentFollows, StudentNotification, StudentNotificationPage } from '../../api/types'
 
 function timestamp(value: string) {
@@ -185,7 +185,10 @@ export default function AlertsPage() {
                 {item.notice_title && <p className="muted">{item.notice_title}</p>}
                 <div className="row">
                   {item.notice_id && <Link className="button-link" to={`/notices?notice=${item.notice_id}`} onClick={() => { if (!item.read_at) void markRead(item.id) }}>Open latest notice</Link>}
-                  {item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer">Official source ↗</a>}
+                  {(() => {
+                    const href = safeHttpUrl(item.source_url)
+                    return href ? <a href={href} target="_blank" rel="noreferrer">Official source ↗</a> : null
+                  })()}
                   <button type="button" className="btn-secondary" disabled={busy === item.id} onClick={() => void dismiss(item.id)}>Dismiss</button>
                 </div>
               </article>

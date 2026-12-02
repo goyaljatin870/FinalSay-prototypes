@@ -913,3 +913,67 @@ def test_partial_page_screenshot_with_differing_dated_header_matches_physically(
     label, conf, rationale = model.classify(full_official, page1_scan)
     assert label == "consistent", (label, conf, rationale)
     assert conf >= 0.8
+
+
+def test_verification_audit_populates_status_signals_and_missing_elements(db_session):
+    _ensure_institution(db_session, 1)
+    extracted = _make_notice(
+        db_session,
+        "official",
+        "Issued by: Registrar\nRef No: REG/2026/12\nDated: 12 November 2026\n"
+        "The odd semester examinations commence on 15 December 2026.",
+        institution_id=1,
+    )
+    extracted.title = "Odd semester examination timetable"
+    extracted.extraction_quality = "extracted"
+
+    contradicted_sub = _make_notice(
+        db_session,
+        "submission",
+        "NOTICE\nThe odd semester examinations commence on 22 December 2026.",
+        institution_id=1,
+    )
+    db_session.commit()
+
+    contradict_outcome = comparison.classify_submission(
+        db_session, contradicted_sub, model=MockComparisonModel()
+    )
+    assert contradict_outcome.verification_status == "Suspicious / Conflicts Detected"
+    assert contradict_outcome.suspicious_signals
+    assert any("reference" in item.lower() for item in contradict_outcome.missing_elements)
+
+    listing_only = _make_notice(
+        db_session,
+        "official",
+        "Official listing: Hostel allotment notification for 2026-27.",
+        institution_id=2,
+    )
+    listing_only.title = "Hostel allotment notification for 2026-27"
+    listing_only.extraction_quality = "listing_only"
+    listing_sub = _make_notice(
+        db_session,
+        "submission",
+        "Subject: Hostel allotment notification for 2026-27\nFees due soon.",
+        institution_id=2,
+    )
+    db_session.commit()
+
+    listing_outcome = comparison.classify_submission(
+        db_session, listing_sub, model=MockComparisonModel()
+    )
+    assert listing_outcome.verification_status == "Requires Manual Verification"
+    assert any("portal listing" in item.lower() for item in listing_outcome.missing_elements)
+
+    unmatched_sub = _make_notice(
+        db_session,
+        "submission",
+        "Completely unrelated notice text.",
+        institution_id=999,
+    )
+    db_session.commit()
+
+    unmatched_outcome = comparison.classify_submission(
+        db_session, unmatched_sub, model=MockComparisonModel()
+    )
+    assert unmatched_outcome.verification_status == "Unverified / Insufficient Information"
+    assert any("no matching official" in item.lower() for item in unmatched_outcome.missing_elements)

@@ -13,11 +13,117 @@ from sqlalchemy.orm import Session
 
 from finalsay.auth import ensure_notice_access, require_role
 from finalsay.db import get_db
-from finalsay.models import Notice, NoticeDocumentExtraction, User
+from finalsay.models import Notice, NoticeDocumentExtraction, RelationEdge, ReviewCase, User
 from finalsay.schemas import ComparisonResponse
 from finalsay.services import comparison
 
 router = APIRouter(prefix="/api/compare", tags=["comparison"])
+
+
+def build_comparison_response(
+    db: Session,
+    submission: Notice,
+    *,
+    outcome: comparison.ComparisonOutcome | None = None,
+    candidate: Notice | None = None,
+    edge: RelationEdge | None = None,
+    review_case: ReviewCase | None = None,
+) -> ComparisonResponse:
+    """Serialize live or persisted comparison results consistently across endpoints."""
+    resolved_candidate = outcome.candidate if outcome is not None else candidate
+    resolved_edge = outcome.edge if outcome is not None else edge
+    if resolved_edge is None:
+        raise ValueError("build_comparison_response requires either outcome or edge")
+
+    candidate_extractions = (
+        list(
+            db.scalars(
+                select(NoticeDocumentExtraction)
+                .where(NoticeDocumentExtraction.notice_id == resolved_candidate.id)
+                .order_by(NoticeDocumentExtraction.extracted_at.desc())
+            ).all()
+        )
+        if resolved_candidate is not None
+        else []
+    )
+
+    if outcome is not None:
+        rationale = outcome.rationale
+        evidence = outcome.evidence
+        student_summary = outcome.student_summary
+        student_verdict = outcome.student_verdict
+        verification_status = outcome.verification_status
+        suspicious_signals = outcome.suspicious_signals
+        missing_elements = outcome.missing_elements
+        duplicate_submission_id = outcome.duplicate_submission_id
+        candidate_score = outcome.candidate_score
+        gated = outcome.gated
+        review_case_id = outcome.review_case.id if outcome.review_case else None
+    else:
+        rationale = resolved_edge.rationale or "Persisted comparison result."
+        evidence = [rationale] if rationale else []
+        student_summary = (
+            resolved_edge.rationale
+            if (resolved_edge.rationale or "").startswith((
+                "The official notice lists ",
+                "A related official notice was found, but FinalSay could not verify",
+                "A related official portal listing was found",
+            ))
+            else None
+        )
+        student_verdict = comparison.student_verdict_for(
+            submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
+        )
+        verification_status, suspicious_signals, missing_elements, duplicate_submission_id = (
+            comparison.verification_audit_for(
+                db,
+                submission,
+                resolved_candidate,
+                resolved_edge.label,
+                rationale,
+                student_verdict,
+                evidence=evidence,
+            )
+        )
+        if duplicate_submission_id is not None:
+            evidence.append(
+                f"Duplicate notice check: content hash matches earlier submission #{duplicate_submission_id}."
+            )
+        candidate_score = None
+        gated = resolved_edge.status == "unresolved"
+        review_case_id = review_case.id if review_case else None
+
+    return ComparisonResponse(
+        submission_id=submission.id,
+        candidate_id=resolved_candidate.id if resolved_candidate else None,
+        edge_id=resolved_edge.id,
+        label=resolved_edge.label,
+        confidence=resolved_edge.confidence,
+        rationale=rationale,
+        model=resolved_edge.model or "",
+        status=resolved_edge.status,
+        gated=gated,
+        review_case_id=review_case_id,
+        candidate_score=candidate_score,
+        candidate_institution=(
+            resolved_candidate.institution.name
+            if resolved_candidate and resolved_candidate.institution
+            else None
+        ),
+        candidate_issuer=resolved_candidate.issuer if resolved_candidate else None,
+        candidate_notice_date=resolved_candidate.notice_date if resolved_candidate else None,
+        candidate_deadline=resolved_candidate.deadline if resolved_candidate else None,
+        candidate_source_url=resolved_candidate.source_url if resolved_candidate else None,
+        candidate_text=resolved_candidate.redacted_text if resolved_candidate else None,
+        candidate_supplemental_extractions=candidate_extractions,
+        evidence=evidence,
+        student_summary=student_summary,
+        student_verdict=student_verdict,
+        verification_status=verification_status,
+        suspicious_signals=suspicious_signals,
+        missing_elements=missing_elements,
+        duplicate_submission_id=duplicate_submission_id,
+    )
 
 
 @router.post("/{submission_id}", response_model=ComparisonResponse)
@@ -42,38 +148,4 @@ def compare(
     outcome = comparison.classify_submission(db, submission)
     db.commit()
 
-    candidate_extractions = (
-        list(
-            db.scalars(
-                select(NoticeDocumentExtraction)
-                .where(NoticeDocumentExtraction.notice_id == outcome.candidate.id)
-                .order_by(NoticeDocumentExtraction.extracted_at.desc())
-            ).all()
-        )
-        if outcome.candidate
-        else []
-    )
-
-    return ComparisonResponse(
-        submission_id=submission.id,
-        candidate_id=outcome.candidate.id if outcome.candidate else None,
-        edge_id=outcome.edge.id,
-        label=outcome.label,
-        confidence=outcome.confidence,
-        rationale=outcome.rationale,
-        model=outcome.edge.model or "",
-        status=outcome.edge.status,
-        gated=outcome.gated,
-        review_case_id=outcome.review_case.id if outcome.review_case else None,
-        candidate_score=outcome.candidate_score,
-        candidate_institution=(outcome.candidate.institution.name if outcome.candidate and outcome.candidate.institution else None),
-        candidate_issuer=outcome.candidate.issuer if outcome.candidate else None,
-        candidate_notice_date=outcome.candidate.notice_date if outcome.candidate else None,
-        candidate_deadline=outcome.candidate.deadline if outcome.candidate else None,
-        candidate_source_url=outcome.candidate.source_url if outcome.candidate else None,
-        candidate_text=outcome.candidate.redacted_text if outcome.candidate else None,
-        candidate_supplemental_extractions=candidate_extractions,
-        evidence=outcome.evidence,
-        student_summary=outcome.student_summary,
-        student_verdict=outcome.student_verdict,
-    )
+    return build_comparison_response(db, submission, outcome=outcome)

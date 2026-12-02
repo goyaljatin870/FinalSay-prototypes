@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import NavBar from './components/NavBar'
 import ProtectedRoute from './components/ProtectedRoute'
@@ -8,14 +9,15 @@ import SubmitPage from './pages/student/SubmitPage'
 import ResultPage from './pages/student/ResultPage'
 import NoticesPage from './pages/student/NoticesPage'
 import AlertsPage from './pages/student/AlertsPage'
-import QueuePage from './pages/reviewer/QueuePage'
-import CasePage from './pages/reviewer/CasePage'
-import BenchmarkPage from './pages/reviewer/BenchmarkPage'
-import SourcesPage from './pages/admin/SourcesPage'
-import AdminNoticesPage from './pages/admin/NoticesPage'
-import ProvenancePage from './pages/admin/ProvenancePage'
-import PublishPage from './pages/issuer/PublishPage'
 import CollegeOnboardingPage from './pages/CollegeOnboardingPage'
+
+const QueuePage = lazy(() => import('./pages/reviewer/QueuePage'))
+const CasePage = lazy(() => import('./pages/reviewer/CasePage'))
+const BenchmarkPage = lazy(() => import('./pages/reviewer/BenchmarkPage'))
+const SourcesPage = lazy(() => import('./pages/admin/SourcesPage'))
+const AdminNoticesPage = lazy(() => import('./pages/admin/NoticesPage'))
+const ProvenancePage = lazy(() => import('./pages/admin/ProvenancePage'))
+const PublishPage = lazy(() => import('./pages/issuer/PublishPage'))
 
 // The landing route sends each role to its natural home screen.
 function Home() {
@@ -38,8 +40,9 @@ export default function App() {
     <div className="app">
       <NavBar />
       <main className="content">
-        <Routes>
-          <Route path="/" element={<Home />} />
+        <Suspense fallback={<p className="muted" role="status">Loading page…</p>}>
+          <Routes>
+            <Route path="/" element={<Home />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route
@@ -148,7 +151,8 @@ export default function App() {
           />
 
           <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+          </Routes>
+        </Suspense>
       </main>
     </div>
   )

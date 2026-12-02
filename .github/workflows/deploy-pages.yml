@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-    paths:
-      - 'apps/web/**'
-      - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -40,7 +37,7 @@ jobs:
       - name: Build frontend
         working-directory: apps/web
         env:
-          VITE_API_URL: https://finalsay-backend1.onrender.com/api
+          VITE_API_URL: ${{ vars.PAGES_API_URL || vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}
           VITE_BASE_URL: /FinalSay-prototypes/
         run: npm run build
 
@@ -60,3 +57,6 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Report deployment status
+        run: echo "Deployed GitHub Pages frontend to ${{ steps.deployment.outputs.page_url }} using VITE_BASE_URL=/FinalSay-prototypes/ and API ${{ vars.PAGES_API_URL || vars.VITE_API_URL || 'https://finalsay-backend1.onrender.com/api' }}" >> "$GITHUB_STEP_SUMMARY"

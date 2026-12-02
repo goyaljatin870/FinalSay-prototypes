@@ -167,6 +167,10 @@ export interface ComparisonResponse {
   evidence?: string[]
   student_summary?: string | null
   student_verdict?: 'CONFIRMED' | 'CONTRADICTED' | 'PARTIALLY_SUPPORTED' | 'NOT_FOUND' | 'NEEDS_MANUAL_VERIFICATION'
+  verification_status?: string
+  suspicious_signals?: string[]
+  missing_elements?: string[]
+  duplicate_submission_id?: number | null
 }
 
 export interface VerifyResponse {
@@ -274,13 +278,6 @@ export interface AdminNotice extends NoticeSummary {
 export interface AdminOfficialNoticeWrite {
   institution_id: number
   title: string
-  text: string
-  source_url?: string | null
-  published_date?: string | null
-}
-
-export interface AdminOfficialNoticeRevision {
-  title?: string | null
   text: string
   source_url?: string | null
   published_date?: string | null

@@ -38,7 +38,6 @@ from finalsay.models import (
     Institution,
     IssuerMembership,
     Notice,
-    NoticeDocumentExtraction,
     RelationEdge,
     ReviewCase,
     ScrapeProgress,
@@ -179,6 +178,11 @@ async def submit(
         filename_lower = (file.filename or "").lower()
         generic_mime = content_type in {"", "application/octet-stream"}
         if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
+            if not data.lstrip().startswith(b"%PDF-"):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Uploaded file does not appear to be a valid PDF document.",
+                )
             pdf_bytes = data
         elif content_type in _IMAGE_TYPES or (
             generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
@@ -212,40 +216,9 @@ async def submit(
     outcome = comparison.classify_submission(db, submission)
     db.commit()
 
-    candidate_extractions = (
-        list(
-            db.scalars(
-                select(NoticeDocumentExtraction)
-                .where(NoticeDocumentExtraction.notice_id == outcome.candidate.id)
-                .order_by(NoticeDocumentExtraction.extracted_at.desc())
-            ).all()
-        )
-        if outcome.candidate
-        else []
-    )
-    return ComparisonResponse(
-        submission_id=submission.id,
-        candidate_id=outcome.candidate.id if outcome.candidate else None,
-        edge_id=outcome.edge.id,
-        label=outcome.label,
-        confidence=outcome.confidence,
-        rationale=outcome.rationale,
-        model=outcome.edge.model or "",
-        status=outcome.edge.status,
-        gated=outcome.gated,
-        review_case_id=outcome.review_case.id if outcome.review_case else None,
-        candidate_score=outcome.candidate_score,
-        candidate_institution=(outcome.candidate.institution.name if outcome.candidate and outcome.candidate.institution else None),
-        candidate_issuer=outcome.candidate.issuer if outcome.candidate else None,
-        candidate_notice_date=outcome.candidate.notice_date if outcome.candidate else None,
-        candidate_deadline=outcome.candidate.deadline if outcome.candidate else None,
-        candidate_source_url=outcome.candidate.source_url if outcome.candidate else None,
-        candidate_text=outcome.candidate.redacted_text if outcome.candidate else None,
-        candidate_supplemental_extractions=candidate_extractions,
-        evidence=outcome.evidence,
-        student_summary=outcome.student_summary,
-        student_verdict=outcome.student_verdict,
-    )
+    from finalsay.api.comparison import build_comparison_response
+
+    return build_comparison_response(db, submission, outcome=outcome)
 
 
 @router.get("/submissions/{submission_id}/result", response_model=ComparisonResponse)
@@ -281,49 +254,14 @@ def get_submission_result(
         .order_by(ReviewCase.id.desc())
         .limit(1)
     )
-    extractions = (
-        list(
-            db.scalars(
-                select(NoticeDocumentExtraction)
-                .where(NoticeDocumentExtraction.notice_id == candidate.id)
-                .order_by(NoticeDocumentExtraction.extracted_at.desc())
-            ).all()
-        )
-        if candidate is not None
-        else []
-    )
-    return ComparisonResponse(
-        submission_id=submission.id,
-        candidate_id=candidate.id if candidate else None,
-        edge_id=edge.id,
-        label=edge.label,
-        confidence=edge.confidence,
-        rationale=edge.rationale or "Persisted comparison result.",
-        model=edge.model or "",
-        status=edge.status,
-        gated=edge.status == "unresolved",
-        review_case_id=review_case.id if review_case else None,
-        candidate_score=None,
-        candidate_institution=(candidate.institution.name if candidate and candidate.institution else None),
-        candidate_issuer=candidate.issuer if candidate else None,
-        candidate_notice_date=candidate.notice_date if candidate else None,
-        candidate_deadline=candidate.deadline if candidate else None,
-        candidate_source_url=candidate.source_url if candidate else None,
-        candidate_text=candidate.redacted_text if candidate else None,
-        candidate_supplemental_extractions=extractions,
-        evidence=[],
-        student_summary=(
-            edge.rationale
-            if (edge.rationale or "").startswith((
-                "The official notice lists ",
-                "A related official notice was found, but FinalSay could not verify",
-                "A related official portal listing was found",
-            ))
-            else None
-        ),
-        student_verdict=comparison.student_verdict_for(
-            submission, candidate, edge.label, edge.rationale
-        ),
+    from finalsay.api.comparison import build_comparison_response
+
+    return build_comparison_response(
+        db,
+        submission,
+        candidate=candidate,
+        edge=edge,
+        review_case=review_case,
     )
 
 

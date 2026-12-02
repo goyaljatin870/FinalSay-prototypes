@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
 import { api, errorMessage } from '../api/client'
-import type { InstitutionChoice } from '../api/types'
+import { useInstitutions } from '../hooks/useInstitutions'
 import type { Role } from '../api/types'
 
 interface NavItem {
@@ -28,29 +28,13 @@ export default function NavBar() {
   const { user, logout, updateInstitution } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
-  const [institutions, setInstitutions] = useState<InstitutionChoice[]>([])
+  const { institutions } = useInstitutions(user?.role === 'student')
   const [campusBusy, setCampusBusy] = useState(false)
   const [campusError, setCampusError] = useState('')
   const [unreadAlerts, setUnreadAlerts] = useState(0)
 
   useEffect(() => {
     setCampusError('')
-    if (user?.role !== 'student') {
-      setInstitutions([])
-      return
-    }
-    let cancelled = false
-    api
-      .get<InstitutionChoice[]>('/institutions')
-      .then((res) => {
-        if (!cancelled) setInstitutions(res.data)
-      })
-      .catch(() => {
-        if (!cancelled) setInstitutions([])
-      })
-    return () => {
-      cancelled = true
-    }
   }, [user?.id, user?.role])
 
   useEffect(() => {

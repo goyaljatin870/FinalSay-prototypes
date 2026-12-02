@@ -1,42 +1,26 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, errorMessage } from '../api/client'
+import { errorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
-import type { InstitutionChoice } from '../api/types'
+import { useInstitutions } from '../hooks/useInstitutions'
 
 export default function CollegeOnboardingPage() {
   const { user, updateInstitution } = useAuth()
   const navigate = useNavigate()
-  const [institutions, setInstitutions] = useState<InstitutionChoice[]>([])
+  const { institutions, loading, error: loadError } = useInstitutions(true)
   const [institutionId, setInstitutionId] = useState(user?.institution_id?.toString() ?? '')
-  const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => {
-    let cancelled = false
-    api
-      .get<InstitutionChoice[]>('/institutions')
-      .then((res) => {
-        if (cancelled) return
-        setInstitutions(res.data)
-        const currentId = user?.institution_id?.toString() ?? ''
-        if (currentId && res.data.some((inst) => String(inst.id) === currentId)) {
-          setInstitutionId(currentId)
-        } else {
-          setInstitutionId('')
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) setError(errorMessage(err))
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
+    if (institutions.length === 0) return
+    const currentId = user?.institution_id?.toString() ?? ''
+    if (currentId && institutions.some((inst) => String(inst.id) === currentId)) {
+      setInstitutionId(currentId)
+    } else {
+      setInstitutionId((prev) => (prev && institutions.some((inst) => String(inst.id) === prev) ? prev : ''))
     }
-  }, [user?.institution_id])
+  }, [institutions, user?.institution_id])
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -94,7 +78,7 @@ export default function CollegeOnboardingPage() {
             </button>
           </form>
         )}
-        {error && <p className="error" role="alert">{error}</p>}
+        {(error || loadError) && <p className="error" role="alert">{error || loadError}</p>}
       </section>
     </div>
   )

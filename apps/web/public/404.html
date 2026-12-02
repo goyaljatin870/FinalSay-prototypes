@@ -1,16 +1,27 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
-    <meta charset="utf-8">
+    <meta charset="utf-8" />
     <title>FinalSay</title>
     <script type="text/javascript">
-      // Clean fallback redirect for single-page applications
-      var loc = window.location;
-      if (loc.pathname !== '/' && loc.pathname !== '/index.html') {
-        window.location.replace('/');
-      }
+      (function () {
+        var loc = window.location;
+        var base =
+          loc.pathname.indexOf('/FinalSay-prototypes/') === 0 ||
+          loc.pathname === '/FinalSay-prototypes'
+            ? '/FinalSay-prototypes/'
+            : '/';
+        try {
+          sessionStorage.setItem(
+            'finalsay_spa_redirect',
+            loc.pathname + loc.search + loc.hash
+          );
+        } catch (e) {}
+        if (loc.pathname !== base) {
+          loc.replace(base);
+        }
+      })();
     </script>
   </head>
-  <body>
-  </body>
+  <body></body>
 </html>

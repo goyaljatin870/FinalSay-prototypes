@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../../auth/AuthContext'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
 import type { NoticeDetail, StudentNoticeFeed, StudentNoticeItem } from '../../api/types'
 import { useNoticeFollows } from '../../hooks/useNoticeFollows'
 
@@ -75,9 +75,10 @@ function NoticeDetailCard({
         <dt>Action</dt><dd>{detail.action ?? '—'}</dd>
         <dt>Source</dt>
         <dd>
-          {detail.source_url ? (
-            <a href={detail.source_url} target="_blank" rel="noreferrer">Open official source</a>
-          ) : '—'}
+          {(() => {
+            const href = safeHttpUrl(detail.source_url)
+            return href ? <a href={href} target="_blank" rel="noreferrer">Open official source</a> : '—'
+          })()}
         </dd>
         <dt>SHA-256</dt><dd className="mono">{detail.sha256 ?? '—'}</dd>
       </dl>

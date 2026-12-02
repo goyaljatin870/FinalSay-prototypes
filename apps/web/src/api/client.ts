@@ -6,6 +6,18 @@ export const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '/api',
 })
 
+export function safeHttpUrl(url: string | null | undefined): string | null {
+  if (!url) return null
+  const trimmed = url.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null
+  } catch {
+    return null
+  }
+}
+
 const TOKEN_KEY = 'finalsay_token'
 
 export function getToken(): string | null {

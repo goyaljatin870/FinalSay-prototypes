@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
 import {
   RELATIONSHIP_LABELS,
   type NoticeDetail,
@@ -153,13 +153,19 @@ export default function CasePage() {
             candidate ? (
               <>
                 {candidate.redacted_text ? <pre className="pre">{candidate.redacted_text}</pre> : <p className="muted">No listing text.</p>}
-                {candidate.supplemental_extractions.map((extraction) => (
-                  <section key={`${extraction.source_url}-${extraction.extracted_text_sha256}`}>
-                    <h3>Additional text extracted from the linked document</h3>
-                    <p className="muted">{extraction.extraction_quality} · {extraction.extraction_method} · <a href={extraction.source_url} target="_blank" rel="noreferrer">Source document</a></p>
-                    <pre className="pre">{extraction.extracted_text}</pre>
-                  </section>
-                ))}
+                {candidate.supplemental_extractions.map((extraction) => {
+                  const href = safeHttpUrl(extraction.source_url)
+                  return (
+                    <section key={`${extraction.source_url}-${extraction.extracted_text_sha256}`}>
+                      <h3>Additional text extracted from the linked document</h3>
+                      <p className="muted">
+                        {extraction.extraction_quality} · {extraction.extraction_method}
+                        {href ? <> · <a href={href} target="_blank" rel="noreferrer">Source document</a></> : null}
+                      </p>
+                      <pre className="pre">{extraction.extracted_text}</pre>
+                    </section>
+                  )
+                })}
               </>
             ) : <p className="muted">Loading…</p>
           ) : (

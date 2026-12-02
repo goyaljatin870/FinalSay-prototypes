@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -798,6 +799,82 @@ class ComparisonOutcome:
     candidate_score: float | None
     student_summary: str | None = None
     student_verdict: str = "NEEDS_MANUAL_VERIFICATION"
+    verification_status: str = "Requires Manual Verification"
+    suspicious_signals: list[str] = field(default_factory=list)
+    missing_elements: list[str] = field(default_factory=list)
+    duplicate_submission_id: int | None = None
+
+
+def verification_audit_for(
+    db: Session,
+    submission: Notice,
+    candidate: Notice | None,
+    label: str,
+    rationale: str | None,
+    student_verdict: str,
+    evidence: list[str] | None = None,
+) -> tuple[str, list[str], list[str], int | None]:
+    """Derive transparent audit signals strictly from stored records and comparison evidence."""
+    status_map = {
+        "CONFIRMED": "Verified / Likely Genuine",
+        "CONTRADICTED": "Suspicious / Conflicts Detected",
+        "PARTIALLY_SUPPORTED": "Requires Manual Verification",
+        "NEEDS_MANUAL_VERIFICATION": "Requires Manual Verification",
+        "NOT_FOUND": "Unverified / Insufficient Information",
+    }
+    verification_status = status_map.get(student_verdict, "Requires Manual Verification")
+
+    duplicate_id: int | None = None
+    if submission.sha256:
+        dup_query = select(Notice.id).where(
+            Notice.kind == "submission",
+            Notice.sha256 == submission.sha256,
+            Notice.id < submission.id,
+        )
+        if submission.institution_id is not None:
+            dup_query = dup_query.where(Notice.institution_id == submission.institution_id)
+        if submission.submitted_by is not None:
+            dup_query = dup_query.where(Notice.submitted_by == submission.submitted_by)
+        duplicate_id = db.scalar(dup_query.order_by(Notice.id.desc()).limit(1))
+
+    suspicious: list[str] = []
+    if label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
+        if rationale:
+            suspicious.append(rationale)
+    if label != "consistent":
+        for item in evidence or ():
+            if item not in suspicious and any(
+                cue in item.lower()
+                for cue in ("conflict", "date safety check", "contradict", "supersed", "cancel", "altered", "claim check:")
+            ):
+                suspicious.append(item)
+
+    missing: list[str] = []
+    if candidate is None or student_verdict == "NOT_FOUND":
+        missing.append("No matching official institutional notice was found in the current registry.")
+    elif _has_listing_only_evidence(candidate):
+        missing.append("Official portal listing lacks extractable document text for full physical verification.")
+
+    text = submission.redacted_text or ""
+    if not _likely_typed_claim(submission):
+        if not submission.issuer and not re.search(
+            r"\b(?:university|institute|dean|registrar|office\s+of|principal|controller\s+of\s+examinations)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            missing.append("No explicit issuing university or administrative office header detected.")
+        if not re.search(
+            r"\b(?:ref(?:erence)?\s*(?:no|number)?|circular\s*(?:no|code)?)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            missing.append("No reference or circular number detected in the submitted notice.")
+        if not submission.notice_date and not _dates_in_text(text):
+            missing.append("No printed date or schedule date detected in the submitted copy.")
+    elif student_verdict == "PARTIALLY_SUPPORTED":
+        missing.append("Notice does not explicitly specify all scope restrictions in your claim.")
+
+    return verification_status, suspicious, missing, duplicate_id
 
 
 def student_verdict_for(
@@ -1079,6 +1156,22 @@ def classify_submission(
         db.add(review_case)
         db.flush()
 
+    verification_status, suspicious_signals, missing_elements, duplicate_submission_id = (
+        verification_audit_for(
+            db,
+            submission,
+            best,
+            label,
+            rationale,
+            student_verdict,
+            evidence=evidence,
+        )
+    )
+    if duplicate_submission_id is not None:
+        dup_note = f"Duplicate notice check: content hash matches earlier submission #{duplicate_submission_id}."
+        if dup_note not in evidence:
+            evidence.append(dup_note)
+
     return ComparisonOutcome(
         edge=edge,
         candidate=best,
@@ -1091,4 +1184,8 @@ def classify_submission(
         candidate_score=best_score,
         student_summary=student_summary,
         student_verdict=student_verdict,
+        verification_status=verification_status,
+        suspicious_signals=suspicious_signals,
+        missing_elements=missing_elements,
+        duplicate_submission_id=duplicate_submission_id,
     )
