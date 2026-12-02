@@ -181,10 +181,17 @@ def update_user(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Administrators cannot remove their own admin role.",
             )
+    revoked = False
     if "active" in updates and updates["active"] is not None:
+        if target.active and updates["active"] is False:
+            revoked = True
         target.active = updates["active"]
     if "role" in updates and updates["role"] is not None:
+        if updates["role"] != target.role:
+            revoked = True
         target.role = updates["role"]
+    if revoked:
+        target.token_version += 1
     db.commit()
     db.refresh(target)
     return AdminUserOut(

@@ -21,6 +21,7 @@ _COLUMNS: dict[str, dict[str, str]] = {
     "user": {
         "institution_id": "INTEGER REFERENCES institution(id)",
         "active": "BOOLEAN NOT NULL DEFAULT TRUE",
+        "token_version": "INTEGER NOT NULL DEFAULT 1",
     },
     "notice": {
         "submission_mode": "VARCHAR(20) NOT NULL DEFAULT 'legacy'",

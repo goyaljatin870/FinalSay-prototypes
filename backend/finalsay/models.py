@@ -100,6 +100,9 @@ class User(Base):
     active: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=text("TRUE"), nullable=False
     )
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default=text("1"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
     institution: Mapped["Institution | None"] = relationship()

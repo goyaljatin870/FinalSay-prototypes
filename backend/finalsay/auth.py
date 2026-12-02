@@ -63,8 +63,18 @@ def enforce_auth_rate_limit(request: Request) -> None:
     settings = get_settings()
     if not settings.rate_limit_enabled:
         return
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    client_host = forwarded or (request.client.host if request.client else "local")
+    # Use the proxy-appended rightmost X-Forwarded-For entry when present so
+    # callers cannot bypass rate limits by prepending spoofed addresses.
+    forwarded_chain = [
+        part.strip()
+        for part in request.headers.get("x-forwarded-for", "").split(",")
+        if part.strip()
+    ]
+    client_host = (
+        forwarded_chain[-1]
+        if forwarded_chain
+        else (request.client.host if request.client else "local")
+    )
     key = f"{client_host}:{request.url.path}"
     allowed, retry_after = auth_rate_limiter.check(
         key,
@@ -87,13 +97,19 @@ def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
 
 
-def create_access_token(subject: str, role: str) -> str:
-    """Issue an HS256 JWT for the given user id (subject) and role."""
+def create_access_token(
+    subject: str,
+    role: str,
+    *,
+    token_version: int = 1,
+) -> str:
+    """Issue an HS256 JWT for the given user id, role, and revocation version."""
     settings = get_settings()
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(subject),
         "role": role,
+        "tv": int(token_version),
         "iat": now,
         "exp": now + timedelta(minutes=settings.jwt_expires_minutes),
     }
@@ -123,11 +139,20 @@ def get_current_user(
         user_id = int(subject)
         if user_id <= 0:
             raise credentials_error
+        token_tv = payload.get("tv")
+        if token_tv is None or isinstance(token_tv, bool):
+            raise credentials_error
+        expected_tv = int(token_tv)
     except (JWTError, ValueError, TypeError) as exc:  # noqa: PERF203
         raise credentials_error from exc
 
     user = db.get(User, user_id)
-    if user is None or not user.active:
+    if (
+        user is None
+        or not user.active
+        or expected_tv != user.token_version
+        or (payload.get("role") is not None and payload.get("role") != user.role)
+    ):
         raise credentials_error
     return user
 

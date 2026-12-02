@@ -132,8 +132,21 @@ def login(
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    token = create_access_token(subject=user.id, role=user.role)
+    token = create_access_token(
+        subject=user.id, role=user.role, token_version=user.token_version
+    )
     return Token(access_token=token)
+
+
+@router.post("/logout")
+def logout(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Revoke all active access tokens issued for the signed-in user."""
+    current_user.token_version += 1
+    db.commit()
+    return {"message": "Logged out."}
 
 
 @router.get("/me", response_model=UserOut)
@@ -214,8 +227,18 @@ def change_password(
             detail="Current password is incorrect.",
         )
     current_user.hashed_password = hash_password(payload.new_password)
+    current_user.token_version += 1
     db.commit()
-    return {"message": "Password updated."}
+    fresh_token = create_access_token(
+        subject=current_user.id,
+        role=current_user.role,
+        token_version=current_user.token_version,
+    )
+    return {
+        "message": "Password updated.",
+        "access_token": fresh_token,
+        "token_type": "bearer",
+    }
 
 
 def _hash_reset_token(raw_token: str) -> str:
@@ -288,6 +311,7 @@ def reset_password(
             detail="Account is unavailable for password reset.",
         )
     user.hashed_password = hash_password(payload.new_password)
+    user.token_version += 1
     reset_row.used_at = now
     db.commit()
     return {"message": "Password has been reset. You can now log in."}

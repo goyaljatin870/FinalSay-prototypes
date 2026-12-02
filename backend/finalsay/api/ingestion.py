@@ -68,8 +68,51 @@ logger = logging.getLogger(__name__)
 _SCRAPE_INTERVAL_SETTING = "scrape_interval_seconds"
 
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _PDF_TYPES = {"application/pdf"}
+_ALLOWED_UPLOAD_EXTENSIONS = {".pdf", *_IMAGE_EXTENSIONS}
+_DANGEROUS_UPLOAD_EXTENSIONS = {
+    ".exe", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".dll",
+    ".js", ".mjs", ".cjs", ".html", ".htm", ".svg", ".php",
+    ".py", ".jar", ".zip", ".rar", ".7z",
+}
 MAX_SUBMISSION_UPLOAD_BYTES = 20_000_000
+
+
+def _validate_upload_filename(raw_filename: str | None, content_type: str) -> str:
+    """Validate and normalize an uploaded filename to block traversal and polyglots."""
+    if not raw_filename:
+        return ""
+    if "\x00" in raw_filename or "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid filename.",
+        )
+    parts = [p.lower() for p in raw_filename.split(".") if p]
+    if len(parts) > 1:
+        suffixes = [f".{part}" for part in parts[1:]]
+        if any(ext in _DANGEROUS_UPLOAD_EXTENSIONS for ext in suffixes):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported or executable file extension.",
+            )
+        final_ext = suffixes[-1]
+        if final_ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported file type; upload a PDF or image, or paste text.",
+            )
+        if content_type in _PDF_TYPES and final_ext != ".pdf":
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Uploaded filename does not match application/pdf.",
+            )
+        if content_type in _IMAGE_TYPES and final_ext not in _IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Uploaded filename does not match image media type.",
+            )
+    return raw_filename.strip()
 
 
 def _schedule_state(db: Session) -> ScrapeScheduleState:
@@ -179,7 +222,8 @@ async def submit(
                 detail="Uploaded file exceeds the 20 MB limit.",
             )
         content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-        filename_lower = (file.filename or "").lower()
+        safe_filename = _validate_upload_filename(file.filename, content_type)
+        filename_lower = safe_filename.lower()
         generic_mime = content_type in {"", "application/octet-stream"}
         if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
             if not data.lstrip().startswith(b"%PDF-"):
@@ -192,7 +236,8 @@ async def submit(
             generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
         ):
             try:
-                Image.MAX_IMAGE_PIXELS = 40_000_000
+                if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > 40_000_000:
+                    Image.MAX_IMAGE_PIXELS = 40_000_000
                 with Image.open(io.BytesIO(data)) as img:
                     img.verify()
             except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:

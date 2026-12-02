@@ -118,13 +118,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 
   const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
-    await api.post('/auth/change-password', {
-      current_password: currentPassword,
-      new_password: newPassword,
-    })
+    const res = await api.post<{ message: string; access_token?: string }>(
+      '/auth/change-password',
+      {
+        current_password: currentPassword,
+        new_password: newPassword,
+      },
+    )
+    if (res.data?.access_token) {
+      setToken(res.data.access_token)
+    }
   }, [])
 
   const logout = useCallback(() => {
+    const activeToken = getToken()
+    if (activeToken) {
+      void api
+        .post('/auth/logout', undefined, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        })
+        .catch(() => {})
+    }
     setToken(null)
     clearResultCache()
     setSessionNotice('')

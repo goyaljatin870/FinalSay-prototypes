@@ -259,7 +259,13 @@ def text_from_pdf(
 
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
+        if getattr(reader, "is_encrypted", False):
+            raise InvalidDocumentError(
+                "Encrypted PDFs are not supported. Upload an unencrypted PDF or paste the notice text."
+            )
         parts = [(page.extract_text() or "") for page in reader.pages[:30]]
+    except InvalidDocumentError:
+        raise
     except (PyPdfError, OSError, ValueError) as exc:
         raise InvalidDocumentError(
             "The uploaded PDF could not be read. Upload a valid, unencrypted PDF or paste the notice text."
@@ -522,9 +528,11 @@ def text_from_image(data: bytes, *, timeout: int | None = None) -> str:
     from PIL import Image, UnidentifiedImageError
 
     pytesseract.pytesseract.tesseract_cmd = cmd
+    if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > 40_000_000:
+        Image.MAX_IMAGE_PIXELS = 40_000_000
     try:
         image = Image.open(io.BytesIO(data))
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
         raise InvalidDocumentError(
             "The uploaded image could not be read. Upload a valid PNG, JPEG, GIF, or WebP image."
         ) from exc
