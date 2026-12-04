@@ -4,7 +4,7 @@ import { useAuth } from '../auth/AuthContext'
 import { errorMessage } from '../api/client'
 
 export default function LoginPage() {
-  const { user, loading, login } = useAuth()
+  const { user, loading, sessionNotice, clearSessionNotice, login } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const [email, setEmail] = useState('')
@@ -22,6 +22,7 @@ export default function LoginPage() {
   const doLogin = async (e: string, p: string) => {
     if (busy) return
     setError('')
+    clearSessionNotice()
     setBusy(true)
     try {
       await login(e.trim(), p)
@@ -37,6 +38,7 @@ export default function LoginPage() {
     <div className="narrow">
       <div className="card">
         <h1>Log in</h1>
+        {sessionNotice && <p className="banner" role="status">{sessionNotice}</p>}
         <form
           onSubmit={(ev) => {
             ev.preventDefault()
@@ -67,7 +69,8 @@ export default function LoginPage() {
           </button>
         </form>
         <p className="muted">
-          No account? <Link to="/register">Register</Link>
+          No account? <Link to="/register">Register</Link> ·{' '}
+          <Link to="/forgot-password">Forgot password?</Link>
         </p>
         {(import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true') && (
           <div style={{ marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid #e5e0d8', fontSize: '0.875rem' }}>

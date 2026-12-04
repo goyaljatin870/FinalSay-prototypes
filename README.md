@@ -38,7 +38,7 @@ From the project root, start the app with:
 make demo
 ```
 
-Open **<http://127.0.0.1:5173/FinalSay-prototype/>**. The API is available at
+Open **<http://127.0.0.1:5173/>** (with `VITE_BASE_URL="/"`). The API is available at
 <http://127.0.0.1:8000>, with interactive docs at <http://127.0.0.1:8000/docs>.
 Press `Ctrl-C` in the terminal to stop the frontend and backend.
 
@@ -266,15 +266,18 @@ do not reuse them outside the local demo. To use another database, set
 `FINALSAY_DATABASE_URL` to that database's SQLAlchemy URL in your shell or an
 ignored local `.env` file. Never commit database credentials.
 
-## AWS Deployment
+## Microsoft Azure Deployment
 
-An ECS/Fargate deployment template and GitHub OIDC workflow are provided, but
-FinalSay is **not deployed**. Production requires managed PostgreSQL, AWS
-Secrets Manager values, a GitHub OIDC role, an HTTPS load balancer, and a
-frontend origin. SQLite and wildcard CORS are not production configuration.
-See [`docs/AWS-DEPLOYMENT-GUIDE.md`](docs/AWS-DEPLOYMENT-GUIDE.md) for exact
-prerequisites. The EC2 helper is loopback-only and requires externally
-configured PostgreSQL and secrets; it is not a turnkey public deployment.
+FinalSay is configured exclusively for **Microsoft Azure** production hosting:
+
+- **Frontend PWA**: Azure Static Web Apps (`apps/web/dist` with CSP/HSTS headers in `apps/web/public/staticwebapp.config.json`)
+- **Backend API**: Azure Container Apps (`Dockerfile` running uvicorn on `0.0.0.0:$PORT`, GZip compression, `/health` and `/api/health/ready`)
+- **Database**: Azure Database for PostgreSQL Flexible Server with automatic `sslmode=require` (SQLite is for local/CI demos only)
+- **File Uploads**: Optional persistent upload archival in Azure Blob Storage (`FINALSAY_AZURE_BLOB_CONNECTION_STRING`)
+
+Automatic production deployment via [`.github/workflows/azure-deploy.yml`](.github/workflows/azure-deploy.yml) is gated so backend (`pytest`, `compileall`), frontend unit (`vitest`), Playwright Chromium E2E, and Vite production builds must all pass before deploying to `main`.
+
+See [`AZURE_DEPLOYMENT.md`](AZURE_DEPLOYMENT.md) for provisioning commands, environment variables, monitoring, and database backup/recovery steps, and [`RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md) for the release sign-off gates.
 
 ## Configuration (environment switches)
 
@@ -285,7 +288,7 @@ Most application settings use the `FINALSAY_` prefix (pydantic-settings; a
 | Variable | Default | Effect |
 |---|---|---|
 | `FINALSAY_DATABASE_URL` | `sqlite:///./finalsay.db` | SQLAlchemy URL. Set to your PostgreSQL URL to use Postgres. |
-| `FINALSAY_COMPARISON_MODEL` | `semantic` | `semantic` (local embedding retrieval + NLI), `mock` (rule engine), or `hf` (legacy BART zero-shot). |
+| `FINALSAY_COMPARISON_MODEL` | `mock` (`semantic` in ML builds) | `mock` (rule engine), `semantic` (local embedding retrieval + NLI), or `hf` (legacy BART zero-shot). Production mode requires a non-mock engine unless configured otherwise. |
 | `FINALSAY_SEMANTIC_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local semantic candidate retrieval model. |
 | `FINALSAY_SEMANTIC_NLI_MODEL` | `cross-encoder/nli-deberta-v3-small` | Local pairwise entailment model. |
 | `FINALSAY_SEMANTIC_CANDIDATE_THRESHOLD` | `0.55` | Minimum embedding cosine for a candidate to be compared. |
@@ -329,8 +332,14 @@ FinalSay redacts personal data before it stores anything:
 ## Testing and evaluation
 
 ```bash
-make test          # backend pytest suite
-make eval          # evaluation harness, temporal + institution splits
+# Backend compile + pytest suite
+cd backend && .venv/bin/python -m compileall -q finalsay && .venv/bin/python -m pytest finalsay/tests -q -o addopts=""
+
+# Frontend unit tests + Playwright Chromium E2E + production build
+cd apps/web && npx vitest run && npx playwright test && VITE_BASE_URL="/" npm run build
+
+# Offline evaluation harness (temporal + institution splits)
+make eval
 ```
 
 The harness prints per-field extraction F1, relationship metrics, false

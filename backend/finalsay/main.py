@@ -9,6 +9,7 @@ import time
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -19,6 +20,7 @@ from finalsay import __version__
 from finalsay.api import auth as auth_api
 from finalsay.api import alerts as alerts_api
 from finalsay.api import admin_notices as admin_notices_api
+from finalsay.api import admin_users as admin_users_api
 from finalsay.api import benchmark_admin as benchmark_admin_api
 from finalsay.api import comparison as comparison_api
 from finalsay.api import ingestion as ingestion_api
@@ -92,6 +94,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(GZipMiddleware, minimum_size=500)
 
     # Create tables on startup (fine for SQLite demo; Postgres uses same models).
     Base.metadata.create_all(bind=engine)
@@ -170,6 +173,13 @@ def create_app() -> FastAPI:
     async def request_logging_middleware(request: Request, call_next):
         start = time.perf_counter()
         response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if settings.environment == "production":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
         elapsed_ms = (time.perf_counter() - start) * 1000
         logger.info(
             "%s %s -> %s (%.1fms)",
@@ -193,6 +203,7 @@ def create_app() -> FastAPI:
             content={"detail": detail},
         )
 
+    @app.get("/health", response_model=HealthResponse, tags=["health"])
     @app.get("/api/health", response_model=HealthResponse, tags=["health"])
     def health() -> HealthResponse:
         return HealthResponse(status="ok")
@@ -210,6 +221,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_api.router)
     app.include_router(alerts_api.router)
     app.include_router(admin_notices_api.router)
+    app.include_router(admin_users_api.router)
     app.include_router(benchmark_admin_api.router)
     app.include_router(provenance_api.router)
     app.include_router(comparison_api.router)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -15,7 +16,7 @@ class Base(DeclarativeBase):
 
 
 def _make_engine(database_url: str):
-    """Build an engine, applying SQLite-specific connect args when needed."""
+    """Build an engine, applying SQLite pragmas or Azure PostgreSQL SSL when needed."""
     connect_args: dict = {}
     engine_kwargs: dict = {"future": True}
     if database_url.startswith("sqlite"):
@@ -24,6 +25,13 @@ def _make_engine(database_url: str):
         connect_args["timeout"] = 30.0
     else:
         engine_kwargs["pool_pre_ping"] = True
+        parsed = urlsplit(database_url)
+        host = (parsed.hostname or "").lower()
+        query_lower = parsed.query.lower()
+        if "sslmode=" not in query_lower and (
+            host.endswith(".postgres.database.azure.com") or get_settings().database_ssl_require
+        ):
+            connect_args["sslmode"] = "require"
     eng = create_engine(database_url, connect_args=connect_args, **engine_kwargs)
     if database_url.startswith("sqlite"):
         from sqlalchemy import event

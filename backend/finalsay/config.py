@@ -92,6 +92,19 @@ class Settings(BaseSettings):
     )
     polygon_receipt_timeout: int = 45
 
+    # Optional Azure Blob Storage for persisting redacted submission artifacts.
+    azure_blob_connection_string: str | None = Field(default=None, repr=False)
+    azure_blob_container: str = "finalsay-uploads"
+
+    # Optional Postgres SSL enforcement (auto-enabled for *.postgres.database.azure.com).
+    database_ssl_require: bool = False
+
+    # Sliding-window auth rate limiting (protects login, register, password reset).
+    rate_limit_enabled: bool = True
+    auth_rate_limit_max: int = Field(default=30, ge=1)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1)
+    password_reset_ttl_minutes: int = Field(default=15, ge=1, le=1440)
+
     # OCR: path to the tesseract binary, if present ("auto" -> autodetect).
     tesseract_cmd: str = "auto"
     tesseract_languages: str = "eng"

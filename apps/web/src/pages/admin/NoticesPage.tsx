@@ -14,11 +14,16 @@ export default function AdminNoticesPage() {
   const [total, setTotal] = useState(0)
   const [institutionId, setInstitutionId] = useState(initialInstitutionId)
   const [status, setStatus] = useState('active')
+  const [sort, setSort] = useState<'newest' | 'oldest' | 'title_asc'>('newest')
   const [searchInput, setSearchInput] = useState('')
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
   const [busyId, setBusyId] = useState<number | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [reviewNote, setReviewNote] = useState('')
   const [editingId, setEditingId] = useState<number | null>(null)
   const [noticeDraft, setNoticeDraft] = useState<AdminOfficialNoticeWrite>({
     institution_id: 0, title: '', text: '', source_url: '', published_date: '',
@@ -71,6 +76,7 @@ export default function AdminNoticesPage() {
         params: {
           institution_id: institutionId || undefined,
           status: status || undefined,
+          sort,
           q: query.trim() || undefined,
           page,
           page_size: pageSize,
@@ -79,12 +85,13 @@ export default function AdminNoticesPage() {
       if (seq !== loadSeqRef.current) return
       setItems(pageResponse.data.items)
       setTotal(pageResponse.data.total)
+      setSelectedIds([])
     } catch (err) {
       if (seq === loadSeqRef.current) setError(errorMessage(err))
     } finally {
       if (seq === loadSeqRef.current) setLoading(false)
     }
-  }, [institutionId, page, query, status])
+  }, [institutionId, page, query, sort, status])
 
   useEffect(() => {
     void loadNotices()
@@ -94,20 +101,94 @@ export default function AdminNoticesPage() {
   }, [loadNotices])
 
   const updateStatus = async (notice: AdminNotice, nextStatus: typeof STATUSES[number]) => {
-    if (busyId !== null) return
+    if (busyId !== null || bulkBusy) return
     setBusyId(notice.id)
     setError('')
+    setMessage('')
     try {
       await api.patch<AdminNotice>(`/admin/notices/${notice.id}/review`, {
         status: nextStatus,
-        note: notice.admin_review_note,
+        note: reviewNote.trim() || notice.admin_review_note,
       })
+      setMessage(`Updated notice #${notice.id} to ${nextStatus}.`)
       await loadNotices()
     } catch (err) {
       setError(errorMessage(err))
     } finally {
       setBusyId(null)
     }
+  }
+
+  const bulkUpdateStatus = async (nextStatus: typeof STATUSES[number]) => {
+    if (bulkBusy || selectedIds.length === 0) return
+    setBulkBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const res = await api.post<{ updated: number }>('/admin/notices/bulk-review', {
+        notice_ids: selectedIds,
+        status: nextStatus,
+        note: reviewNote.trim() || null,
+      })
+      setMessage(`Updated ${res.data.updated} selected notices to ${nextStatus}.`)
+      await loadNotices()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBulkBusy(false)
+    }
+  }
+
+  const deleteNotice = async (notice: AdminNotice) => {
+    if (busyId !== null || bulkBusy) return
+    if (!window.confirm(`Delete official notice #${notice.id} (${notice.title || 'untitled'})?`)) return
+    setBusyId(notice.id)
+    setError('')
+    setMessage('')
+    try {
+      const res = await api.delete<{ message: string }>(`/admin/notices/${notice.id}`)
+      setMessage(res.data.message)
+      await loadNotices()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const exportCsv = async () => {
+    setError('')
+    try {
+      const res = await api.get<Blob>('/admin/notices/export', {
+        params: {
+          institution_id: institutionId || undefined,
+          status: status || undefined,
+          q: query.trim() || undefined,
+        },
+        responseType: 'blob',
+      })
+      const url = URL.createObjectURL(res.data)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'finalsay-official-notices.csv'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(errorMessage(err))
+    }
+  }
+
+  const toggleSelection = (id: number) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    )
+  }
+
+  const toggleSelectAll = () => {
+    if (selectedIds.length === items.length) setSelectedIds([])
+    else setSelectedIds(items.map((item) => item.id))
   }
 
   const createNotice = async (event: FormEvent) => {
@@ -211,11 +292,56 @@ export default function AdminNoticesPage() {
             </select>
           </label>
           <label>
+            Sort
+            <select
+              value={sort}
+              onChange={(event) => {
+                setSort(event.target.value as 'newest' | 'oldest' | 'title_asc')
+                setPage(1)
+              }}
+            >
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="title_asc">Title A–Z</option>
+            </select>
+          </label>
+          <label>
             Search
             <input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Title or notice text" />
           </label>
           <button type="submit" disabled={loading}>Search</button>
+          <button type="button" className="btn-secondary" disabled={loading} onClick={() => void exportCsv()}>
+            Export CSV
+          </button>
         </form>
+        <div className="row" style={{ marginTop: '0.75rem' }}>
+          <label className="grow">
+            Optional review note (applied to status changes)
+            <input
+              value={reviewNote}
+              onChange={(event) => setReviewNote(event.target.value)}
+              maxLength={1000}
+              placeholder="Reason for flagging, archiving, or restoring"
+            />
+          </label>
+        </div>
+        {selectedIds.length > 0 && (
+          <div className="banner row" role="region" aria-label="Bulk actions">
+            <strong>{selectedIds.length} selected</strong>
+            {STATUSES.map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="btn-secondary"
+                disabled={bulkBusy}
+                onClick={() => void bulkUpdateStatus(value)}
+              >
+                Mark {value}
+              </button>
+            ))}
+          </div>
+        )}
+        {message && <p className="banner banner-ok" role="status">{message}</p>}
         {error && <p className="error" role="alert">{error}</p>}
         <details className="admin-create-notice">
           <summary>Publish an official notice</summary>
@@ -237,9 +363,17 @@ export default function AdminNoticesPage() {
         {loading && items.length === 0 ? <p className="muted">Loading notices…</p> : items.length === 0 ? <p className="muted">No notices match these filters.</p> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>Notice</th><th>Source status</th><th>Review status</th><th>Published</th><th>Retrieved</th><th>Actions</th></tr></thead>
+              <thead><tr><th><input type="checkbox" aria-label="Select all notices on page" checked={items.length > 0 && selectedIds.length === items.length} onChange={toggleSelectAll} /></th><th>Notice</th><th>Source status</th><th>Review status</th><th>Published</th><th>Retrieved</th><th>Actions</th></tr></thead>
               <tbody>{items.map((notice) => (
                 <tr key={notice.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select notice #${notice.id}`}
+                      checked={selectedIds.includes(notice.id)}
+                      onChange={() => toggleSelection(notice.id)}
+                    />
+                  </td>
                   <td>
                     <strong>{notice.title || `Official notice #${notice.id}`}</strong>
                     <div className="muted">{sources.find((source) => source.id === notice.institution_id)?.name || `Institution #${notice.institution_id ?? '—'}`} · #{notice.id}</div>
@@ -269,6 +403,9 @@ export default function AdminNoticesPage() {
                         {busyId === notice.id ? 'Saving…' : value === 'active' ? 'Keep active' : value[0].toUpperCase() + value.slice(1)}
                       </button>
                     ))}
+                    <button type="button" className="btn-secondary" disabled={busyId === notice.id} onClick={() => void deleteNotice(notice)}>
+                      Delete
+                    </button>
                   </div></td>
                 </tr>
               ))}</tbody>

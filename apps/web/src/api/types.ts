@@ -20,6 +20,8 @@ export interface UserOut {
   role: Role
   display_name: string | null
   institution_id: number | null
+  active?: boolean
+  created_at?: string | null
 }
 
 export interface InstitutionChoice {
@@ -167,6 +169,11 @@ export interface ComparisonResponse {
   evidence?: string[]
   student_summary?: string | null
   student_verdict?: 'CONFIRMED' | 'CONTRADICTED' | 'PARTIALLY_SUPPORTED' | 'NOT_FOUND' | 'NEEDS_MANUAL_VERIFICATION'
+  authenticity_tier?:
+    | 'Verified against an authoritative source'
+    | 'Likely genuine but not independently confirmed'
+    | 'Suspicious'
+    | 'Unverified'
   verification_status?: string
   suspicious_signals?: string[]
   missing_elements?: string[]
@@ -357,4 +364,60 @@ export interface KappaResponse {
   pairs_compared: number
   per_label: Record<string, unknown>
   is_seed_demo: boolean
+}
+
+export interface AdminStats {
+  total_users: number
+  total_students: number
+  active_users: number
+  total_official_notices: number
+  active_official_notices: number
+  flagged_official_notices: number
+  archived_official_notices: number
+  rejected_official_notices: number
+  total_submissions: number
+  open_review_cases: number
+  active_sources: number
+  poll_enabled_sources: number
+  total_merkle_roots: number
+}
+
+export interface AdminUser {
+  id: number
+  email: string
+  role: Role
+  display_name: string | null
+  institution_id: number | null
+  institution_name: string | null
+  active: boolean
+  created_at: string | null
+}
+
+export interface AdminUserPage {
+  items: AdminUser[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface StudentSubmissionHistoryItem {
+  submission_id: number
+  title: string | null
+  submission_mode: string
+  institution_id: number | null
+  institution_name: string | null
+  preview: string | null
+  label: RelationshipLabel
+  confidence: number
+  edge_status: string
+  candidate_id: number | null
+  candidate_title: string | null
+  created_at: string
+}
+
+export interface StudentSubmissionHistoryPage {
+  items: StudentSubmissionHistoryItem[]
+  total: number
+  page: number
+  page_size: number
 }

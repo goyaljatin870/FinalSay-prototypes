@@ -14,14 +14,18 @@ interface NavItem {
 // Role-aware navigation: only links the signed-in role can use are shown.
 const NAV: NavItem[] = [
   { to: '/submit', label: 'Submit', roles: ['student'] },
+  { to: '/history', label: 'History', roles: ['student'] },
   { to: '/notices', label: 'Notices', roles: ['student'] },
   { to: '/alerts', label: 'Alerts', roles: ['student'] },
-  { to: '/reviewer/queue', label: 'Queue', roles: ['reviewer', 'admin'] },
-  { to: '/reviewer/benchmark', label: 'Benchmark', roles: ['reviewer'] },
+  { to: '/admin/dashboard', label: 'Dashboard', roles: ['admin'] },
   { to: '/admin/sources', label: 'Sources', roles: ['admin'] },
   { to: '/admin/notices', label: 'Notice review', roles: ['admin'] },
+  { to: '/admin/users', label: 'Users', roles: ['admin'] },
+  { to: '/reviewer/queue', label: 'Queue', roles: ['reviewer', 'admin'] },
+  { to: '/reviewer/benchmark', label: 'Benchmark', roles: ['reviewer'] },
   { to: '/admin/provenance', label: 'Integrity', roles: ['admin'] },
   { to: '/issuer/publish', label: 'Publish', roles: ['issuer'] },
+  { to: '/profile', label: 'Profile', roles: ['student', 'reviewer', 'admin', 'issuer'] },
 ]
 
 export default function NavBar() {

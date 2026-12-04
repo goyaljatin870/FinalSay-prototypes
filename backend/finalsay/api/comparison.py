@@ -53,6 +53,7 @@ def build_comparison_response(
         student_summary = outcome.student_summary
         student_verdict = outcome.student_verdict
         verification_status = outcome.verification_status
+        authenticity_tier = outcome.authenticity_tier
         suspicious_signals = outcome.suspicious_signals
         missing_elements = outcome.missing_elements
         duplicate_submission_id = outcome.duplicate_submission_id
@@ -74,7 +75,7 @@ def build_comparison_response(
         student_verdict = comparison.student_verdict_for(
             submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
         )
-        verification_status, suspicious_signals, missing_elements, duplicate_submission_id = (
+        verification_status, authenticity_tier, suspicious_signals, missing_elements, duplicate_submission_id = (
             comparison.verification_audit_for(
                 db,
                 submission,
@@ -120,6 +121,7 @@ def build_comparison_response(
         student_summary=student_summary,
         student_verdict=student_verdict,
         verification_status=verification_status,
+        authenticity_tier=authenticity_tier,
         suspicious_signals=suspicious_signals,
         missing_elements=missing_elements,
         duplicate_submission_id=duplicate_submission_id,
@@ -145,7 +147,11 @@ def compare(
         )
     ensure_notice_access(submission, current_user)
 
-    outcome = comparison.classify_submission(db, submission)
-    db.commit()
+    try:
+        outcome = comparison.classify_submission(db, submission)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return build_comparison_response(db, submission, outcome=outcome)

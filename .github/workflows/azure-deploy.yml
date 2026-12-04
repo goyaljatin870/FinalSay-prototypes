@@ -1,0 +1,166 @@
+name: Azure CI/CD (Test, Build & Deploy)
+
+on:
+  push:
+    branches:
+      - main
+      - azure-fix
+      - full-project-audit
+  pull_request:
+    branches:
+      - main
+      - azure-fix
+      - full-project-audit
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: azure-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-backend:
+    name: Backend Tests & Compile Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+
+      - name: Run pytest suite
+        working-directory: backend
+        run: python -m pytest finalsay/tests -q -o addopts=''
+
+      - name: Verify bytecode compilation
+        working-directory: backend
+        run: python -m compileall -q finalsay
+
+  test-frontend-and-e2e:
+    name: Frontend Unit, Playwright E2E & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install backend dependencies for E2E server
+        working-directory: backend
+        run: python -m pip install -r requirements.txt
+
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm ci --no-fund --no-audit
+
+      - name: Install Playwright Chromium browser
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run full frontend & E2E test suite
+        working-directory: apps/web
+        run: npm test
+
+      - name: Build production Azure bundle
+        working-directory: apps/web
+        env:
+          VITE_BASE_URL: "/"
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
+        run: npm run build
+
+  deploy-azure:
+    name: Build Container & Deploy to Azure
+    needs: [test-backend, test-frontend-and-e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve lowercase image name
+        id: img
+        run: |
+          echo "name=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]'):latest" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Azure Container image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          build-args: |
+            INSTALL_ML=false
+          tags: ${{ steps.img.outputs.name }}
+
+      - name: Check Azure credentials
+        id: azure_check
+        env:
+          SWA_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00 }}
+          CREDS: ${{ secrets.AZURE_CREDENTIALS }}
+          APP: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          if [ -z "$SWA_TOKEN" ]; then
+            echo "swa_ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "swa_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -z "$CREDS" ] || [ -z "$APP" ] || [ -z "$RG" ]; then
+            echo "aca_ready=false" >> "$GITHUB_OUTPUT"
+            echo "Azure Container Apps rollout skipped: set AZURE_CREDENTIALS, AZURE_CONTAINER_APP_NAME, AZURE_RESOURCE_GROUP." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "aca_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy Frontend to Azure Static Web Apps
+        if: steps.azure_check.outputs.swa_ready == 'true'
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00 }}
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          action: upload
+          app_location: apps/web
+          output_location: dist
+        env:
+          VITE_BASE_URL: "/"
+          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
+
+      - name: Log in to Azure
+        if: steps.azure_check.outputs.aca_ready == 'true'
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy Backend to Azure Container Apps
+        if: steps.azure_check.outputs.aca_ready == 'true'
+        uses: azure/container-apps-deploy-action@v2
+        with:
+          imageToDeploy: ${{ steps.img.outputs.name }}
+          containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+          resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP }}
+          targetPort: 8000

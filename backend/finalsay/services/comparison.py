@@ -11,11 +11,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-
 from dataclasses import dataclass, field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from finalsay.config import get_settings
 from finalsay.models import Notice, NoticeDocumentExtraction, RelationEdge, ReviewCase
@@ -668,12 +666,16 @@ def retrieve_candidates(
             submission.title = recovered_title
     effective_submission_title = submission.title
 
-    query = select(Notice).where(
-        Notice.kind == "official",
-        Notice.is_current.is_(True),
-        Notice.admin_status == "active",
-        Notice.source_state == "active",
-        Notice.id != submission.id,
+    query = (
+        select(Notice)
+        .options(selectinload(Notice.fields))
+        .where(
+            Notice.kind == "official",
+            Notice.is_current.is_(True),
+            Notice.admin_status == "active",
+            Notice.source_state == "active",
+            Notice.id != submission.id,
+        )
     )
     if submission.institution_id is not None:
         query = query.where(Notice.institution_id == submission.institution_id)
@@ -786,6 +788,53 @@ def retrieve_candidates(
     return _revision_first(submission, scored)[:top_k]
 
 
+_SIGNATURE_OR_SEAL_RE = re.compile(
+    r"\b(?:sd/-|controller\s+of\s+examinations|authorized\s+signatory|"
+    r"official\s+seal|university\s+seal|registrar(?:\s*\(evaluation\))?|"
+    r"\[?(?:seal|stamp|signature)\]?)\b",
+    re.IGNORECASE,
+)
+_UNOFFICIAL_LINK_RE = re.compile(
+    r"(?:https?://)?(?:bit\.ly|tinyurl\.com|t\.co|rb\.gy|t\.me|chat\.whatsapp\.com|wa\.me)/\S+",
+    re.IGNORECASE,
+)
+_PRIVATE_PAYMENT_RE = re.compile(
+    r"(?:[\w.-]+@(?:okicici|okhdfcbank|okaxis|oksbi|ybl|paytm|ibl)\b|"
+    r"\b(?:send|transfer|pay)\s+(?:fee|fees|amount)\s+(?:directly\s+)?via\s+"
+    r"(?:upi|paytm|gpay|google\s+pay|phonepe|whatsapp)\b)",
+    re.IGNORECASE,
+)
+
+
+def _notice_reference_no(notice: Notice | None) -> str | None:
+    if notice is None:
+        return None
+    for field_row in getattr(notice, "fields", ()) or ():
+        if field_row.field_name == "reference_no" and field_row.value:
+            return field_row.value.strip()
+    from finalsay.services.extraction import _extract_reference_no
+
+    ref, _ = _extract_reference_no(notice.redacted_text or "")
+    return ref
+
+
+def _normalize_ref_token(value: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", value or "").upper()
+
+
+def _detect_suspicious_manipulation_cues(text: str) -> list[str]:
+    cues: list[str] = []
+    if _UNOFFICIAL_LINK_RE.search(text):
+        cues.append(
+            "Contains shortened or messaging-group links (e.g., bit.ly, t.me, or WhatsApp invite) instead of an official portal URL."
+        )
+    if _PRIVATE_PAYMENT_RE.search(text):
+        cues.append(
+            "Contains direct UPI or personal wallet fee-transfer wording, which requires manual verification with the institution."
+        )
+    return cues
+
+
 @dataclass
 class ComparisonOutcome:
     edge: RelationEdge
@@ -800,6 +849,7 @@ class ComparisonOutcome:
     student_summary: str | None = None
     student_verdict: str = "NEEDS_MANUAL_VERIFICATION"
     verification_status: str = "Requires Manual Verification"
+    authenticity_tier: str = "Unverified"
     suspicious_signals: list[str] = field(default_factory=list)
     missing_elements: list[str] = field(default_factory=list)
     duplicate_submission_id: int | None = None
@@ -813,7 +863,7 @@ def verification_audit_for(
     rationale: str | None,
     student_verdict: str,
     evidence: list[str] | None = None,
-) -> tuple[str, list[str], list[str], int | None]:
+) -> tuple[str, str, list[str], list[str], int | None]:
     """Derive transparent audit signals strictly from stored records and comparison evidence."""
     status_map = {
         "CONFIRMED": "Verified / Likely Genuine",
@@ -837,25 +887,64 @@ def verification_audit_for(
             dup_query = dup_query.where(Notice.submitted_by == submission.submitted_by)
         duplicate_id = db.scalar(dup_query.order_by(Notice.id.desc()).limit(1))
 
+    listing_only_candidate = candidate is not None and _has_listing_only_evidence(candidate)
     suspicious: list[str] = []
-    if label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
-        if rationale:
-            suspicious.append(rationale)
-    if label != "consistent":
-        for item in evidence or ():
-            if item not in suspicious and any(
-                cue in item.lower()
-                for cue in ("conflict", "date safety check", "contradict", "supersed", "cancel", "altered", "claim check:")
-            ):
-                suspicious.append(item)
+    if not listing_only_candidate:
+        if label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
+            if rationale:
+                suspicious.append(rationale)
+        if label != "consistent":
+            for item in evidence or ():
+                if item not in suspicious and any(
+                    cue in item.lower()
+                    for cue in (
+                        "conflict",
+                        "date safety check",
+                        "contradict",
+                        "supersed",
+                        "cancel",
+                        "altered",
+                        "claim check:",
+                        "reference number mismatch",
+                        "shortened or messaging-group",
+                        "upi or personal wallet",
+                    )
+                ):
+                    suspicious.append(item)
+
+    text = submission.redacted_text or ""
+    for cue in _detect_suspicious_manipulation_cues(text):
+        if cue not in suspicious:
+            suspicious.append(cue)
+
+    sub_ref = _notice_reference_no(submission)
+    cand_ref = _notice_reference_no(candidate)
+    ref_mismatch = bool(
+        sub_ref and cand_ref and _normalize_ref_token(sub_ref) != _normalize_ref_token(cand_ref)
+    )
+    if ref_mismatch:
+        msg = f"Reference number mismatch: submitted copy cites '{sub_ref}', official record cites '{cand_ref}'."
+        if msg not in suspicious:
+            suspicious.append(msg)
 
     missing: list[str] = []
     if candidate is None or student_verdict == "NOT_FOUND":
         missing.append("No matching official institutional notice was found in the current registry.")
-    elif _has_listing_only_evidence(candidate):
+    elif listing_only_candidate:
         missing.append("Official portal listing lacks extractable document text for full physical verification.")
 
-    text = submission.redacted_text or ""
+    has_sig_or_seal = bool(_SIGNATURE_OR_SEAL_RE.search(text))
+    if has_sig_or_seal and (student_verdict != "CONFIRMED" or suspicious):
+        sig_note = (
+            "Submitted copy contains signature, stamp, or authority wording; "
+            "this never confirms authenticity without a matching authoritative record."
+        )
+        if suspicious or student_verdict == "CONTRADICTED":
+            if sig_note not in suspicious:
+                suspicious.append(sig_note)
+        elif sig_note not in missing:
+            missing.append(sig_note)
+
     if not _likely_typed_claim(submission):
         if not submission.issuer and not re.search(
             r"\b(?:university|institute|dean|registrar|office\s+of|principal|controller\s+of\s+examinations)\b",
@@ -863,7 +952,7 @@ def verification_audit_for(
             re.IGNORECASE,
         ):
             missing.append("No explicit issuing university or administrative office header detected.")
-        if not re.search(
+        if not sub_ref and not re.search(
             r"\b(?:ref(?:erence)?\s*(?:no|number)?|circular\s*(?:no|code)?)\b",
             text,
             re.IGNORECASE,
@@ -874,7 +963,25 @@ def verification_audit_for(
     elif student_verdict == "PARTIALLY_SUPPORTED":
         missing.append("Notice does not explicitly specify all scope restrictions in your claim.")
 
-    return verification_status, suspicious, missing, duplicate_id
+    authoritative_candidate = bool(
+        candidate is not None
+        and not _has_listing_only_evidence(candidate)
+        and (
+            (candidate.source_url or "").startswith("https://")
+            or candidate.extraction_quality in ("extracted", "issuer_submitted")
+        )
+    )
+    if suspicious or student_verdict == "CONTRADICTED":
+        authenticity_tier = "Suspicious"
+        verification_status = "Suspicious / Conflicts Detected"
+    elif student_verdict == "CONFIRMED" and authoritative_candidate:
+        authenticity_tier = "Verified against an authoritative source"
+    elif student_verdict in ("CONFIRMED", "PARTIALLY_SUPPORTED"):
+        authenticity_tier = "Likely genuine but not independently confirmed"
+    else:
+        authenticity_tier = "Unverified"
+
+    return verification_status, authenticity_tier, suspicious, missing, duplicate_id
 
 
 def student_verdict_for(
@@ -1083,6 +1190,35 @@ def classify_submission(
                     gated = True
                     student_verdict = "NEEDS_MANUAL_VERIFICATION"
 
+            sub_ref = _notice_reference_no(submission)
+            cand_ref = _notice_reference_no(best)
+            if (
+                sub_ref
+                and cand_ref
+                and _normalize_ref_token(sub_ref) != _normalize_ref_token(cand_ref)
+            ):
+                ref_msg = f"Reference number mismatch: submitted copy cites '{sub_ref}', official record cites '{cand_ref}'."
+                evidence.append(ref_msg)
+                if label == "consistent":
+                    label = "contradictory"
+                    confidence = max(confidence, 0.88)
+                    rationale = ref_msg
+                    student_verdict = "CONTRADICTED"
+                    gated = False
+
+            manipulation_cues = _detect_suspicious_manipulation_cues(
+                submission.redacted_text or ""
+            )
+            if manipulation_cues:
+                for cue in manipulation_cues:
+                    evidence.append(cue)
+                if label == "consistent":
+                    label = "contradictory"
+                    confidence = max(confidence, 0.82)
+                    rationale = manipulation_cues[0]
+                    student_verdict = "CONTRADICTED"
+                    gated = False
+
         if _has_listing_only_evidence(best):
             evidence.append(
                 "The likely official match is available only as a portal listing; its source document text was not retrieved."
@@ -1156,7 +1292,7 @@ def classify_submission(
         db.add(review_case)
         db.flush()
 
-    verification_status, suspicious_signals, missing_elements, duplicate_submission_id = (
+    verification_status, authenticity_tier, suspicious_signals, missing_elements, duplicate_submission_id = (
         verification_audit_for(
             db,
             submission,
@@ -1185,6 +1321,7 @@ def classify_submission(
         student_summary=student_summary,
         student_verdict=student_verdict,
         verification_status=verification_status,
+        authenticity_tier=authenticity_tier,
         suspicious_signals=suspicious_signals,
         missing_elements=missing_elements,
         duplicate_submission_id=duplicate_submission_id,

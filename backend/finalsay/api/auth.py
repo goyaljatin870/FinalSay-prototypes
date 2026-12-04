@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
+import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
@@ -13,13 +16,25 @@ from sqlalchemy.orm import Session
 from finalsay.auth import (
     authenticate_user,
     create_access_token,
+    enforce_auth_rate_limit,
     get_current_user,
     hash_password,
     normalize_email_address,
+    verify_password,
 )
+from finalsay.config import get_settings
 from finalsay.db import get_db
-from finalsay.models import Institution, User
-from finalsay.schemas import StudentInstitutionUpdate, Token, UserOut, UserRegister
+from finalsay.models import Institution, PasswordResetToken, User
+from finalsay.schemas import (
+    ChangePasswordRequest,
+    ForgotPasswordRequest,
+    ProfileUpdate,
+    ResetPasswordRequest,
+    StudentInstitutionUpdate,
+    Token,
+    UserOut,
+    UserRegister,
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -31,7 +46,12 @@ logger = logging.getLogger(__name__)
 SELF_REGISTER_ROLE = "student"
 
 
-@router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=UserOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 def register(payload: UserRegister, db: Session = Depends(get_db)) -> UserOut:
     email = normalize_email_address(str(payload.email))
     institution = None
@@ -87,7 +107,11 @@ def register(payload: UserRegister, db: Session = Depends(get_db)) -> UserOut:
         ) from exc
 
 
-@router.post("/login", response_model=Token)
+@router.post(
+    "/login",
+    response_model=Token,
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
 def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
@@ -108,8 +132,21 @@ def login(
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    token = create_access_token(subject=user.id, role=user.role)
+    token = create_access_token(
+        subject=user.id, role=user.role, token_version=user.token_version
+    )
     return Token(access_token=token)
+
+
+@router.post("/logout")
+def logout(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Revoke all active access tokens issued for the signed-in user."""
+    current_user.token_version += 1
+    db.commit()
+    return {"message": "Logged out."}
 
 
 @router.get("/me", response_model=UserOut)
@@ -143,3 +180,138 @@ def update_student_institution(
     db.commit()
     db.refresh(current_user)
     return current_user
+
+
+@router.patch("/me", response_model=UserOut)
+def update_profile(
+    payload: ProfileUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Update the signed-in user's display name and (for students) college."""
+    updates = payload.model_dump(exclude_unset=True)
+    if "display_name" in updates:
+        current_user.display_name = updates["display_name"]
+    if "institution_id" in updates and updates["institution_id"] is not None:
+        if current_user.role != SELF_REGISTER_ROLE:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only student accounts have a personal college preference.",
+            )
+        institution = db.get(Institution, updates["institution_id"])
+        if (
+            institution is None
+            or not institution.active
+            or institution.scrape_type == "fixture"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Select an active supported college.",
+            )
+        current_user.institution_id = institution.id
+    db.commit()
+    db.refresh(current_user)
+    return current_user
+
+
+@router.post("/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Verify the current password and store a new hashed password."""
+    if not verify_password(payload.current_password, current_user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+    current_user.hashed_password = hash_password(payload.new_password)
+    current_user.token_version += 1
+    db.commit()
+    fresh_token = create_access_token(
+        subject=current_user.id,
+        role=current_user.role,
+        token_version=current_user.token_version,
+    )
+    return {
+        "message": "Password updated.",
+        "access_token": fresh_token,
+        "token_type": "bearer",
+    }
+
+
+def _hash_reset_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+@router.post(
+    "/forgot-password",
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Issue a short-lived hashed reset token without leaking user existence."""
+    email = normalize_email_address(payload.email)
+    user = db.scalar(
+        select(User).where(func.lower(User.email) == email, User.active.is_(True))
+    )
+    if user is not None:
+        settings = get_settings()
+        raw_token = secrets.token_urlsafe(32)
+        reset_row = PasswordResetToken(
+            user_id=user.id,
+            token_hash=_hash_reset_token(raw_token),
+            expires_at=datetime.now(timezone.utc)
+            + timedelta(minutes=settings.password_reset_ttl_minutes),
+        )
+        db.add(reset_row)
+        db.commit()
+        logger.info("Password reset token generated for user_id=%s", user.id)
+    return {
+        "message": (
+            "If an active account matches that email, password reset instructions have been issued."
+        )
+    }
+
+
+@router.post(
+    "/reset-password",
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Validate a single-use reset token and update the account password."""
+    token_hash = _hash_reset_token(payload.token)
+    reset_row = db.scalar(
+        select(PasswordResetToken).where(PasswordResetToken.token_hash == token_hash)
+    )
+    now = datetime.now(timezone.utc)
+    if reset_row is None or reset_row.used_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or already used password reset token.",
+        )
+    expires_at = reset_row.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at < now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password reset token has expired.",
+        )
+    user = db.get(User, reset_row.user_id)
+    if user is None or not user.active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Account is unavailable for password reset.",
+        )
+    user.hashed_password = hash_password(payload.new_password)
+    user.token_version += 1
+    reset_row.used_at = now
+    db.commit()
+    return {"message": "Password has been reset. You can now log in."}

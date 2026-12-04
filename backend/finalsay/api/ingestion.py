@@ -12,8 +12,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import io
 import logging
 import sys
+
+from PIL import Image, UnidentifiedImageError
 
 from fastapi import (
     APIRouter,
@@ -64,8 +68,51 @@ logger = logging.getLogger(__name__)
 _SCRAPE_INTERVAL_SETTING = "scrape_interval_seconds"
 
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _PDF_TYPES = {"application/pdf"}
+_ALLOWED_UPLOAD_EXTENSIONS = {".pdf", *_IMAGE_EXTENSIONS}
+_DANGEROUS_UPLOAD_EXTENSIONS = {
+    ".exe", ".bat", ".cmd", ".sh", ".ps1", ".msi", ".dll",
+    ".js", ".mjs", ".cjs", ".html", ".htm", ".svg", ".php",
+    ".py", ".jar", ".zip", ".rar", ".7z",
+}
 MAX_SUBMISSION_UPLOAD_BYTES = 20_000_000
+
+
+def _validate_upload_filename(raw_filename: str | None, content_type: str) -> str:
+    """Validate and normalize an uploaded filename to block traversal and polyglots."""
+    if not raw_filename:
+        return ""
+    if "\x00" in raw_filename or "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid filename.",
+        )
+    parts = [p.lower() for p in raw_filename.split(".") if p]
+    if len(parts) > 1:
+        suffixes = [f".{part}" for part in parts[1:]]
+        if any(ext in _DANGEROUS_UPLOAD_EXTENSIONS for ext in suffixes):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported or executable file extension.",
+            )
+        final_ext = suffixes[-1]
+        if final_ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Unsupported file type; upload a PDF or image, or paste text.",
+            )
+        if content_type in _PDF_TYPES and final_ext != ".pdf":
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Uploaded filename does not match application/pdf.",
+            )
+        if content_type in _IMAGE_TYPES and final_ext not in _IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="Uploaded filename does not match image media type.",
+            )
+    return raw_filename.strip()
 
 
 def _schedule_state(db: Session) -> ScrapeScheduleState:
@@ -175,7 +222,8 @@ async def submit(
                 detail="Uploaded file exceeds the 20 MB limit.",
             )
         content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-        filename_lower = (file.filename or "").lower()
+        safe_filename = _validate_upload_filename(file.filename, content_type)
+        filename_lower = safe_filename.lower()
         generic_mime = content_type in {"", "application/octet-stream"}
         if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
             if not data.lstrip().startswith(b"%PDF-"):
@@ -187,6 +235,16 @@ async def submit(
         elif content_type in _IMAGE_TYPES or (
             generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
         ):
+            try:
+                if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > 40_000_000:
+                    Image.MAX_IMAGE_PIXELS = 40_000_000
+                with Image.open(io.BytesIO(data)) as img:
+                    img.verify()
+            except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Uploaded file is not a valid image document.",
+                ) from exc
             image_bytes = data
         else:
             raise HTTPException(
@@ -202,19 +260,35 @@ async def submit(
             institution_id=institution_id,
             submitted_by=current_user.id,
         )
+        outcome = comparison.classify_submission(db, submission)
+        db.commit()
     except OcrUnavailable as exc:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
     except InvalidDocumentError as exc:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
-    outcome = comparison.classify_submission(db, submission)
-    db.commit()
+    if file is not None and (pdf_bytes is not None or image_bytes is not None):
+        from finalsay.services.azure_storage import upload_submission_artifact
+
+        blob_payload = pdf_bytes if pdf_bytes is not None else image_bytes
+        if blob_payload is not None:
+            upload_submission_artifact(
+                submission_id=submission.id,
+                sha256_hex=hashlib.sha256(blob_payload).hexdigest(),
+                content_type=(file.content_type or "application/octet-stream").split(";", 1)[0].strip(),
+                payload=blob_payload,
+            )
 
     from finalsay.api.comparison import build_comparison_response
 
@@ -414,6 +488,9 @@ def _institution_out(
     source: Institution,
     *,
     quality_counts: dict[str, int] | None = None,
+    progress: ScrapeProgress | None = None,
+    latest_success: ScrapeRun | None = None,
+    prefetched: bool = False,
 ) -> dict:
     if quality_counts is None:
         rows = db.execute(
@@ -428,17 +505,18 @@ def _institution_out(
         source_quality = {(quality or "unknown"): int(count) for quality, count in rows}
     else:
         source_quality = quality_counts
-    progress = db.get(ScrapeProgress, source.id)
-    latest_success = db.scalar(
-        select(ScrapeRun)
-        .where(
-            ScrapeRun.institution_id == source.id,
-            ScrapeRun.status.in_(("ok", "partial")),
-            ScrapeRun.completed_at.is_not(None),
+    if not prefetched:
+        progress = db.get(ScrapeProgress, source.id)
+        latest_success = db.scalar(
+            select(ScrapeRun)
+            .where(
+                ScrapeRun.institution_id == source.id,
+                ScrapeRun.status.in_(("ok", "partial")),
+                ScrapeRun.completed_at.is_not(None),
+            )
+            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+            .limit(1)
         )
-        .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
-        .limit(1)
-    )
     return {
         "id": source.id,
         "name": source.name,
@@ -488,11 +566,35 @@ def list_sources(
     for institution_id, quality, count in quality_rows:
         counts = quality_counts.setdefault(institution_id, {})
         counts[quality or "unknown"] = int(count)
+
+    source_ids = [source.id for source in sources]
+    progress_map: dict[int, ScrapeProgress] = {}
+    latest_success_map: dict[int, ScrapeRun] = {}
+    if source_ids:
+        for row in db.scalars(
+            select(ScrapeProgress).where(ScrapeProgress.institution_id.in_(source_ids))
+        ):
+            progress_map[row.institution_id] = row
+        for run in db.scalars(
+            select(ScrapeRun)
+            .where(
+                ScrapeRun.institution_id.in_(source_ids),
+                ScrapeRun.status.in_(("ok", "partial")),
+                ScrapeRun.completed_at.is_not(None),
+            )
+            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+        ):
+            if run.institution_id not in latest_success_map:
+                latest_success_map[run.institution_id] = run
+
     return [
         _institution_out(
             db,
             source,
             quality_counts=quality_counts.get(source.id, {}),
+            progress=progress_map.get(source.id),
+            latest_success=latest_success_map.get(source.id),
+            prefetched=True,
         )
         for source in sources
     ]

@@ -96,7 +96,7 @@ export default function NoticesPage() {
   const query = searchParams.get('q') ?? ''
   const noticeParam = searchParams.get('notice')
   const parsedPage = Number(searchParams.get('page') ?? '1')
-  const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1
+  const page = Number.isInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1
   const [searchInput, setSearchInput] = useState(query)
   const [feed, setFeed] = useState<StudentNoticeFeed | null>(null)
   const [selected, setSelected] = useState<NoticeDetail | null>(null)
@@ -378,7 +378,7 @@ export default function NoticesPage() {
                       <button
                         type="button"
                         className="btn-secondary"
-                        disabled={detailLoadingId !== null && detailLoadingId !== notice.id}
+                        disabled={detailLoadingId !== null}
                         onClick={() => {
                           if (selected?.id === notice.id) setSelected(null)
                           else void openDetail(notice.id)

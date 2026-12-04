@@ -20,6 +20,8 @@ _COLUMNS: dict[str, dict[str, str]] = {
     },
     "user": {
         "institution_id": "INTEGER REFERENCES institution(id)",
+        "active": "BOOLEAN NOT NULL DEFAULT TRUE",
+        "token_version": "INTEGER NOT NULL DEFAULT 1",
     },
     "notice": {
         "submission_mode": "VARCHAR(20) NOT NULL DEFAULT 'legacy'",
@@ -113,6 +115,10 @@ def run_migrations(engine: Engine) -> None:
                 "ON notice (institution_id, kind, is_current, published_on, id)"
             )
             connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_notice_official_lookup "
+                "ON notice (kind, is_current, admin_status, source_state, institution_id)"
+            )
+            connection.exec_driver_sql(
                 "CREATE INDEX IF NOT EXISTS ix_notice_source_key ON notice (source_key)"
             )
             duplicate = connection.exec_driver_sql(
@@ -139,6 +145,15 @@ def run_migrations(engine: Engine) -> None:
                 ON notice (institution_id, source_key)
                 WHERE kind = 'official' AND is_current = TRUE AND source_key IS NOT NULL
                 """
+            )
+        if "scrape_run" in existing_tables:
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_scrape_run_inst_completed "
+                "ON scrape_run (institution_id, status, completed_at, id)"
+            )
+        if "user" in existing_tables:
+            connection.exec_driver_sql(
+                'CREATE INDEX IF NOT EXISTS ix_user_role_active ON "user" (role, active)'
             )
         if "benchmark_annotation" in existing_tables:
             duplicate_annotation = connection.exec_driver_sql(

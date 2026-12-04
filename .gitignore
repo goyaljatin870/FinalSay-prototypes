@@ -15,6 +15,9 @@ backend/.venv-*/
 finalsay.db
 backend/finalsay.db
 backend/finalsay-test-*/
+backend/finalsay-e2e-*/
+apps/web/playwright-report/
+apps/web/test-results/
 .env
 
 # Node / frontend
