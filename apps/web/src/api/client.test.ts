@@ -1,6 +1,6 @@
 import { AxiosError, AxiosHeaders } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { errorMessage, getToken, safeHttpUrl, setToken } from './client'
+import { errorMessage, getToken, isTransientColdStartError, safeHttpUrl, setToken } from './client'
 
 describe('safeHttpUrl', () => {
   it('allows http and https URLs and rejects unsafe schemes', () => {
@@ -62,5 +62,27 @@ describe('errorMessage', () => {
     expect(errorMessage(netErr)).toContain('Cannot reach FinalSay')
     expect(errorMessage(new Error('other'))).toBe('Something went wrong. Please try again.')
     vi.restoreAllMocks()
+  })
+
+  it('identifies transient cold-start errors without falsely matching 4xx validation', () => {
+    const headers = new AxiosHeaders()
+    const netErr = new AxiosError('Network Error', 'ERR_NETWORK', { headers })
+    const badGateway = new AxiosError(
+      'Bad Gateway',
+      'ERR_BAD_RESPONSE',
+      { headers },
+      null,
+      { status: 502, statusText: 'Bad Gateway', headers, config: { headers }, data: {} },
+    )
+    const conflict = new AxiosError(
+      'Conflict',
+      'ERR_BAD_REQUEST',
+      { headers },
+      null,
+      { status: 409, statusText: 'Conflict', headers, config: { headers }, data: {} },
+    )
+    expect(isTransientColdStartError(netErr)).toBe(true)
+    expect(isTransientColdStartError(badGateway)).toBe(true)
+    expect(isTransientColdStartError(conflict)).toBe(false)
   })
 })

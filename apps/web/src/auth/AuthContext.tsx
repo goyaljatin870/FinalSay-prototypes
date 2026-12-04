@@ -7,7 +7,8 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { api, getToken, setToken } from '../api/client'
+import { AxiosError } from 'axios'
+import { api, getToken, isTransientColdStartError, setToken } from '../api/client'
 import { clearResultCache } from '../api/resultCache'
 import type { Token, UserOut } from '../api/types'
 
@@ -77,9 +78,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const body = new URLSearchParams()
     body.set('username', email)
     body.set('password', password)
-    const res = await api.post<Token>('/auth/login', body, {
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    })
+    const postLogin = () =>
+      api.post<Token>('/auth/login', body, {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      })
+    let res
+    try {
+      res = await postLogin()
+    } catch (err) {
+      if (!isTransientColdStartError(err)) throw err
+      // Wake Azure Container Apps via GET /health/ready (which auto-retries) before retrying POST.
+      await api.get('/health/ready')
+      res = await postLogin()
+    }
     setToken(res.data.access_token)
     clearResultCache()
     const me = await api.get<UserOut>('/auth/me')
@@ -90,12 +101,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (email: string, password: string, displayName?: string, institutionId?: number) => {
       // Public registration always creates a student account server-side; no
       // role is sent (privileged roles are provisioned by an admin/seed).
-      await api.post('/auth/register', {
+      const payload = {
         email,
         password,
         display_name: displayName || null,
         institution_id: institutionId ?? null,
-      })
+      }
+      try {
+        await api.post('/auth/register', payload)
+      } catch (err) {
+        if (!isTransientColdStartError(err)) throw err
+        await api.get('/health/ready')
+        try {
+          await api.post('/auth/register', payload)
+        } catch (retryErr) {
+          // If the first POST actually created the user before the response dropped,
+          // logging in with the just-submitted password verifies ownership cleanly.
+          if (retryErr instanceof AxiosError && retryErr.response?.status === 409) {
+            try {
+              await login(email, password)
+              return
+            } catch {
+              throw retryErr
+            }
+          }
+          throw retryErr
+        }
+      }
       // Registration does not return a token; log in immediately after.
       await login(email, password)
     },

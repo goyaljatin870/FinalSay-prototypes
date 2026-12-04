@@ -58,6 +58,17 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+export function isTransientColdStartError(err: unknown): boolean {
+  if (!(err instanceof AxiosError)) return false
+  const status = err.response?.status
+  return (
+    err.code === 'ERR_NETWORK' ||
+    err.code === 'ECONNABORTED' ||
+    !err.response ||
+    (status !== undefined && COLD_START_RETRY_STATUSES.has(status))
+  )
+}
+
 // Retry safe idempotent GET/HEAD requests briefly when Azure Container Apps wakes from idle.
 api.interceptors.response.use(
   (response) => response,
@@ -68,11 +79,7 @@ api.interceptors.response.use(
     const config = err.config as RetryableConfig
     const method = (config.method ?? 'get').toLowerCase()
     const status = err.response?.status
-    const isTransient =
-      err.code === 'ERR_NETWORK' ||
-      err.code === 'ECONNABORTED' ||
-      !err.response ||
-      (status !== undefined && COLD_START_RETRY_STATUSES.has(status))
+    const isTransient = isTransientColdStartError(err)
     const retryCount = config.__retryCount ?? 0
 
     if ((method === 'get' || method === 'head') && isTransient && retryCount < COLD_START_MAX_RETRIES) {
