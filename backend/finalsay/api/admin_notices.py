@@ -268,6 +268,16 @@ def bulk_review_notices(
     return {"updated": updated}
 
 
+@router.post("/import-corpus")
+def import_offline_official_corpus(
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Idempotently load bundled offline official notices without modifying existing rows or users."""
+    from finalsay.services.restore_seed import import_official_corpus
+
+    return import_official_corpus(db)
+
+
 @router.delete("/{notice_id}")
 def delete_admin_notice(
     notice_id: int,
@@ -314,13 +324,3 @@ def delete_admin_notice(
     db.delete(notice)
     db.commit()
     return {"status": "deleted", "message": f"Official notice #{notice_id} deleted."}
-
-
-@router.post("/import-corpus")
-def import_offline_official_corpus(
-    db: Session = Depends(get_db),
-) -> dict[str, int]:
-    """Idempotently load bundled offline official notices without modifying existing rows or users."""
-    from finalsay.services.restore_seed import import_official_corpus
-
-    return import_official_corpus(db)

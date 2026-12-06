@@ -105,7 +105,9 @@ jobs:
       - name: Resolve lowercase image name
         id: img
         run: |
-          echo "name=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]'):latest" >> "$GITHUB_OUTPUT"
+          REPO_LOWER=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')
+          echo "name=ghcr.io/${REPO_LOWER}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "latest=ghcr.io/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Azure Container image
         uses: docker/build-push-action@v5
@@ -115,7 +117,9 @@ jobs:
           push: true
           build-args: |
             INSTALL_ML=false
-          tags: ${{ steps.img.outputs.name }}
+          tags: |
+            ${{ steps.img.outputs.name }}
+            ${{ steps.img.outputs.latest }}
 
       - name: Check Azure credentials
         id: azure_check
