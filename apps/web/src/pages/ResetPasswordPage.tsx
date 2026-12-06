@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, errorMessage } from '../api/client'
+import { api, errorMessage, warmBackend } from '../api/client'
 
 export default function ResetPasswordPage() {
   const [searchParams] = useSearchParams()
@@ -13,6 +13,10 @@ export default function ResetPasswordPage() {
   const [resetMsg, setResetMsg] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'request' | 'reset' | null>(null)
+
+  useEffect(() => {
+    warmBackend()
+  }, [])
 
   const requestReset = async (ev: FormEvent) => {
     ev.preventDefault()

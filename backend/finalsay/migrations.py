@@ -70,6 +70,12 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "snapshot_keys_json": "TEXT NOT NULL DEFAULT '[]'",
         "snapshot_completed_at": "TIMESTAMP",
     },
+    "relation_edge": {
+        "evidence_json": "TEXT",
+        "candidate_score": "FLOAT",
+        "student_verdict": "VARCHAR(40)",
+        "student_summary": "TEXT",
+    },
 }
 
 

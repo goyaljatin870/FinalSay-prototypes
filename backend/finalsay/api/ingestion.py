@@ -476,7 +476,7 @@ def set_scrape_schedule(
         state.status = "idle"
     db.commit()
     db.refresh(state)
-    if "pytest" not in sys.modules:
+    if get_settings().enable_background_scheduler:
         stop_event = getattr(request.app.state, "scrape_stop_event", None)
         app_logger = getattr(request.app.state, "scrape_logger", logger)
         if stop_event is not None:

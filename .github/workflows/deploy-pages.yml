@@ -39,7 +39,12 @@ jobs:
         env:
           VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
           VITE_BASE_URL: /FinalSay-prototypes/
-        run: npm run build
+        run: |
+          npm run build
+          for route in login register forgot-password reset-password profile onboarding/college submit history notices alerts reviewer/queue reviewer/benchmark admin/dashboard admin/users admin/sources admin/notices admin/provenance issuer/publish; do
+            mkdir -p "dist/$route"
+            cp dist/index.html "dist/$route/index.html"
+          done
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

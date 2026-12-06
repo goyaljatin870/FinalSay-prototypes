@@ -7,6 +7,11 @@ export const api = axios.create({
   timeout: 60000,
 })
 
+/** Pre-warm Azure Container Apps when an unauthenticated entry page mounts. */
+export function warmBackend(): void {
+  void api.get('/health/ready').catch(() => {})
+}
+
 interface RetryableConfig extends InternalAxiosRequestConfig {
   __retryCount?: number
 }

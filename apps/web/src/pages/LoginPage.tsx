@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, Link, Navigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
-import { api, errorMessage } from '../api/client'
+import { errorMessage, warmBackend } from '../api/client'
 
 export default function LoginPage() {
   const { user, loading, sessionNotice, clearSessionNotice, login } = useAuth()
@@ -13,8 +13,7 @@ export default function LoginPage() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    // Wake Azure Container Apps in the background while the user enters credentials.
-    void api.get('/health/ready').catch(() => {})
+    warmBackend()
   }, [])
 
   const rawFrom = (location.state as { from?: string } | null)?.from || '/'

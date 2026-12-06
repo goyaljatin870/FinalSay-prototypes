@@ -7,6 +7,7 @@ apply confidence gating, persist the relation edge, and return the outcome.
 
 from __future__ import annotations
 
+import json
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -62,19 +63,36 @@ def build_comparison_response(
         review_case_id = outcome.review_case.id if outcome.review_case else None
     else:
         rationale = resolved_edge.rationale or "Persisted comparison result."
-        evidence = [rationale] if rationale else []
-        student_summary = (
-            resolved_edge.rationale
-            if (resolved_edge.rationale or "").startswith((
-                "The official notice lists ",
-                "A related official notice was found, but FinalSay could not verify",
-                "A related official portal listing was found",
-            ))
-            else None
-        )
-        student_verdict = comparison.student_verdict_for(
-            submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
-        )
+        evidence: list[str] = []
+        if getattr(resolved_edge, "evidence_json", None):
+            try:
+                parsed_ev = json.loads(resolved_edge.evidence_json)
+                if isinstance(parsed_ev, list):
+                    evidence = [str(item) for item in parsed_ev]
+            except (TypeError, ValueError):
+                evidence = []
+        if not evidence and rationale:
+            evidence = [rationale]
+
+        is_auto_state = resolved_edge.status in {"auto", "unresolved"}
+        if is_auto_state and getattr(resolved_edge, "student_summary", None):
+            student_summary = resolved_edge.student_summary
+        else:
+            student_summary = (
+                resolved_edge.rationale
+                if (resolved_edge.rationale or "").startswith((
+                    "The official notice lists ",
+                    "A related official notice was found, but FinalSay could not verify",
+                    "A related official portal listing was found",
+                ))
+                else None
+            )
+        if is_auto_state and getattr(resolved_edge, "student_verdict", None):
+            student_verdict = resolved_edge.student_verdict
+        else:
+            student_verdict = comparison.student_verdict_for(
+                submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
+            )
         verification_status, authenticity_tier, suspicious_signals, missing_elements, duplicate_submission_id = (
             comparison.verification_audit_for(
                 db,
@@ -87,10 +105,10 @@ def build_comparison_response(
             )
         )
         if duplicate_submission_id is not None:
-            evidence.append(
-                f"Duplicate notice check: content hash matches earlier submission #{duplicate_submission_id}."
-            )
-        candidate_score = None
+            dup_note = f"Duplicate notice check: content hash matches earlier submission #{duplicate_submission_id}."
+            if dup_note not in evidence:
+                evidence.append(dup_note)
+        candidate_score = getattr(resolved_edge, "candidate_score", None)
         gated = resolved_edge.status == "unresolved"
         review_case_id = review_case.id if review_case else None
 

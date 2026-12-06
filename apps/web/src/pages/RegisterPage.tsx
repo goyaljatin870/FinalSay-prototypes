@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
-import { errorMessage } from '../api/client'
+import { errorMessage, warmBackend } from '../api/client'
 import { useInstitutions } from '../hooks/useInstitutions'
 
 export default function RegisterPage() {
@@ -18,6 +18,10 @@ export default function RegisterPage() {
   const [institutionId, setInstitutionId] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    warmBackend()
+  }, [])
 
   if (!loading && user) {
     return <Navigate to="/" replace />

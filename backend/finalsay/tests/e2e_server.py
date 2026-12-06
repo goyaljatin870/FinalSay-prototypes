@@ -16,6 +16,7 @@ os.environ["FINALSAY_ENVIRONMENT"] = "development"
 os.environ["FINALSAY_SEED_DEMO_USERS"] = "true"
 os.environ["FINALSAY_COMPARISON_MODEL"] = "mock"
 os.environ["FINALSAY_SCRAPE_INTERVAL_SECONDS"] = "0"
+os.environ["FINALSAY_ENABLE_BACKGROUND_SCHEDULER"] = "false"
 os.environ["FINALSAY_RATE_LIMIT_ENABLED"] = "false"
 os.environ["FINALSAY_JWT_SECRET"] = "e2e-test-secret-key-not-used-in-production"
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from sqlalchemy import select
@@ -1307,6 +1308,12 @@ def classify_submission(
         dup_note = f"Duplicate notice check: content hash matches earlier submission #{duplicate_submission_id}."
         if dup_note not in evidence:
             evidence.append(dup_note)
+
+    edge.evidence_json = json.dumps(evidence)
+    edge.candidate_score = best_score
+    edge.student_verdict = student_verdict
+    edge.student_summary = student_summary
+    db.flush()
 
     return ComparisonOutcome(
         edge=edge,

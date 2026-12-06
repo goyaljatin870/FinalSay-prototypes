@@ -51,7 +51,7 @@ def create_app() -> FastAPI:
         from finalsay.services.scrape_runtime import ensure_scheduler_started
 
         interval = settings.scrape_interval_seconds
-        if "pytest" not in sys.modules:
+        if settings.enable_background_scheduler:
             with SessionLocal() as db:
                 setting = db.get(ApplicationSetting, "scrape_interval_seconds")
                 if setting is not None:
