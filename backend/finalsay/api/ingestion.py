@@ -450,6 +450,7 @@ def set_scrape_schedule(
 ) -> ScrapeScheduleOut:
     """Persist an interval and reschedule the durable poll job."""
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
+    previous_interval = get_settings().scrape_interval_seconds
     if setting is None:
         setting = ApplicationSetting(
             key=_SCRAPE_INTERVAL_SETTING,
@@ -457,11 +458,19 @@ def set_scrape_schedule(
         )
         db.add(setting)
     else:
+        try:
+            previous_interval = int(setting.value)
+        except ValueError:
+            previous_interval = 0
         setting.value = str(payload.interval_seconds)
     state = _schedule_state(db)
     if state.status != "running":
-        state.next_scheduled_at = datetime.now(timezone.utc) + timedelta(
-            seconds=payload.interval_seconds
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        # Enabling auto-polling from paused should run immediately rather than waiting a full cycle.
+        state.next_scheduled_at = (
+            now
+            if previous_interval <= 0 and payload.interval_seconds > 0
+            else now + timedelta(seconds=payload.interval_seconds)
         )
         state.status = "idle"
     db.commit()
@@ -481,6 +490,54 @@ def set_scrape_schedule(
         next_scheduled_at=state.next_scheduled_at,
         last_error=state.last_error,
     )
+
+
+@router.post("/cron")
+def trigger_scheduled_cron_poll(
+    request: Request,
+    force: bool = False,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Run one due scheduled poll synchronously for external cron triggers (e.g. GitHub Actions)."""
+    import secrets as _secrets
+
+    settings = get_settings()
+    cron_header = request.headers.get("X-Cron-Secret") or ""
+    authorized_by_secret = bool(
+        settings.cron_secret and _secrets.compare_digest(cron_header, settings.cron_secret)
+    )
+    if not authorized_by_secret:
+        auth_header = request.headers.get("Authorization") or ""
+        if not auth_header.lower().startswith("bearer "):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cron secret or admin authorization required.",
+            )
+        from finalsay.auth import get_current_user
+
+        token = auth_header.split(" ", 1)[1].strip()
+        user = get_current_user(token=token, db=db)
+        if user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin authorization required.",
+            )
+
+    setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
+    interval = settings.scrape_interval_seconds
+    if setting is not None:
+        try:
+            interval = int(setting.value)
+        except ValueError:
+            pass
+    if interval <= 0 and not force:
+        return {"status": "paused", "interval_seconds": 0}
+    effective_interval = interval if interval > 0 else 3600
+
+    from finalsay.services.scrape_runtime import run_scheduled_poll_cycle
+
+    app_logger = getattr(request.app.state, "scrape_logger", logger)
+    return run_scheduled_poll_cycle(effective_interval, app_logger, force=force)
 
 
 def _institution_out(

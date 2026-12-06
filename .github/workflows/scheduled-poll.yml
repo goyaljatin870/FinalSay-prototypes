@@ -1,0 +1,27 @@
+name: Scheduled Institutional Notice Poll
+
+on:
+  schedule:
+    - cron: '15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  trigger-azure-poll:
+    name: Wake & Poll Official Sources on Azure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Azure Container App and trigger due scheduled poll
+        env:
+          BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io' }}
+          CRON_SECRET: ${{ secrets.FINALSAY_CRON_SECRET }}
+        run: |
+          echo "Waking Azure Container App..."
+          curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$BACKEND_URL/api/health/ready"
+          echo ""
+          if [ -n "$CRON_SECRET" ]; then
+            echo "Triggering synchronous /api/ingest/cron..."
+            curl -fsS --max-time 180 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$BACKEND_URL/api/ingest/cron"
+            echo ""
+          else
+            echo "FINALSAY_CRON_SECRET not set; container woken for in-process scheduler."
+          fi

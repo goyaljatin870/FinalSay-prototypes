@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     # Poll public notice portals on interval (0 disables background polling to prevent
     # SQLite lock contention on single-worker deployments; admin can still trigger manual scrape).
     scrape_interval_seconds: int = Field(default=0, ge=0)
+    cron_secret: str | None = Field(default=None, repr=False)
 
     # Optional Google service-account file for official Delhi catalog PDFs
     # stored in Drive. The account needs read access to the linked files.

@@ -1094,6 +1094,52 @@ def test_admin_can_persist_poll_interval_and_public_roles_cannot_change_it(clien
     ).status_code == 403
 
 
+def test_cron_poll_endpoint_requires_secret_or_admin_and_runs_cycle(client, make_user, monkeypatch):
+    student = _token(client, make_user, "cron-student@example.com", "s3cret1", "student")
+    admin = _token(client, make_user, "cron-admin@example.com", "s3cret1", "admin")
+
+    assert client.post("/api/ingest/cron").status_code == 403
+    assert client.post("/api/ingest/cron", headers=_auth(student)).status_code == 403
+
+    calls = []
+    monkeypatch.setattr(
+        "finalsay.services.scrape_runtime.run_scheduled_poll_cycle",
+        lambda interval, log, force=False: calls.append((interval, force)) or {
+            "status": "ok",
+            "created": 1,
+            "modified": 0,
+            "skipped": 2,
+            "errors": 0,
+        },
+    )
+
+    monkeypatch.setenv("FINALSAY_CRON_SECRET", "top-cron-secret")
+    from finalsay.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        paused = client.post(
+            "/api/ingest/cron",
+            headers={"X-Cron-Secret": "top-cron-secret"},
+        )
+        assert paused.status_code == 200
+        assert paused.json()["status"] == "paused"
+
+        forced = client.post(
+            "/api/ingest/cron?force=true",
+            headers={"X-Cron-Secret": "top-cron-secret"},
+        )
+        assert forced.status_code == 200
+        assert forced.json()["status"] == "ok"
+        assert calls == [(3600, True)]
+
+        admin_res = client.post("/api/ingest/cron?force=true", headers=_auth(admin))
+        assert admin_res.status_code == 200
+        assert len(calls) == 2
+    finally:
+        get_settings.cache_clear()
+
+
 def test_admin_can_onboard_selected_official_portals(client: TestClient, make_user):
     admin = _token(client, make_user, "official-portals-admin@example.com", "s3cret1", "admin")
     sources = [

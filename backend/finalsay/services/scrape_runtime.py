@@ -437,6 +437,108 @@ def ensure_scheduler_started(
         return worker
 
 
+def run_scheduled_poll_cycle(
+    interval_seconds: int,
+    logger: logging.Logger,
+    *,
+    force: bool = False,
+) -> dict:
+    """Execute one locked scheduled poll cycle; used by both the worker loop and /cron."""
+    if not acquire_scrape_slot():
+        logger.info("Skipping scheduled notice poll because another poll is active")
+        return {"status": "busy"}
+
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        state = db.get(ScrapeScheduleState, 1)
+        if state is None:
+            state = ScrapeScheduleState(id=1, status="idle", next_scheduled_at=now)
+            db.add(state)
+            db.flush()
+        if not force and state.status != "running" and state.next_scheduled_at is not None:
+            due = state.next_scheduled_at
+            if due.tzinfo is not None:
+                due = due.astimezone(timezone.utc).replace(tzinfo=None)
+            if due > now:
+                db.rollback()
+                return {
+                    "status": "not_due",
+                    "next_scheduled_at": state.next_scheduled_at,
+                }
+        failure_streak = state.failure_streak or 0
+        state.status = "running"
+        state.last_attempted_at = now
+        state.last_error = None
+        db.commit()
+
+        summary = fetch_all(db, include_fixtures=False, commit_each_source=True)
+        extraction_refresh = refresh_unknown_document_extractions(db, per_institution=2)
+        _persist_document_extraction_errors(db, extraction_refresh, logger)
+        interval_seconds = _configured_interval_seconds(interval_seconds)
+        if _has_transient_source_errors(summary, extraction_refresh):
+            failure_streak += 1
+            next_delay = _source_retry_delay(interval_seconds, failure_streak)
+            logger.warning(
+                "Source poll had transient errors; retrying in %d seconds (failure streak %d)",
+                next_delay,
+                failure_streak,
+            )
+        else:
+            failure_streak = 0
+            next_delay = interval_seconds
+
+        state = db.get(ScrapeScheduleState, 1)
+        state.status = (
+            "partial"
+            if summary.get("errors") or extraction_refresh.get("errors")
+            else "ok"
+        )
+        state.last_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        state.failure_streak = failure_streak
+        state.next_scheduled_at = state.last_completed_at + timedelta(seconds=next_delay)
+        errors = [
+            f"{item.get('name') or item.get('slug')}: {item['error']}"
+            for item in summary.get("institutions", [])
+            if item.get("error")
+        ]
+        errors.extend(str(error) for error in extraction_refresh.get("errors", []))
+        state.last_error = " | ".join(errors)[:4_000] or None
+        db.commit()
+        logger.info(
+            "Scheduled notice poll completed: created=%d modified=%d unchanged=%d errors=%d extractions=%d extraction_errors=%d",
+            summary["created"], summary["modified"], summary["skipped"], summary["errors"],
+            extraction_refresh["stored"], len(extraction_refresh["errors"]),
+        )
+        return {
+            "status": state.status,
+            "created": summary["created"],
+            "modified": summary["modified"],
+            "skipped": summary["skipped"],
+            "errors": summary["errors"],
+            "next_scheduled_at": state.next_scheduled_at,
+        }
+    except Exception:  # noqa: BLE001 - scheduler must survive a failed cycle
+        db.rollback()
+        logger.exception("Scheduled notice poll failed")
+        try:
+            state = db.get(ScrapeScheduleState, 1)
+            if state is not None:
+                state.failure_streak = (state.failure_streak or 0) + 1
+                delay = _source_retry_delay(interval_seconds, state.failure_streak)
+                state.status = "error"
+                state.last_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                state.next_scheduled_at = state.last_completed_at + timedelta(seconds=delay)
+                state.last_error = "Scheduled notice poll failed; see backend logs for details."
+                db.commit()
+        except Exception:
+            db.rollback()
+        return {"status": "error"}
+    finally:
+        db.close()
+        release_scrape_slot()
+
+
 def scheduled_scrape_loop(stop_event: Event, interval_seconds: int, logger: logging.Logger) -> None:
     """Run a durable, restart-resumable poll job without overlapping another poll.
 
@@ -449,94 +551,13 @@ def scheduled_scrape_loop(stop_event: Event, interval_seconds: int, logger: logg
         if _wait_until_next_poll(stop_event, interval_seconds):
             break
         try:
-            acquired = acquire_scrape_slot()
+            result = run_scheduled_poll_cycle(interval_seconds, logger)
         except Exception:  # noqa: BLE001 - retry coordination outages next cycle
             logger.exception("Could not acquire the source-poll coordination lock")
             if stop_event.wait(min(interval_seconds, 60)):
                 break
             continue
-        if not acquired:
-            logger.info("Skipping scheduled notice poll because another poll is active")
+        if result.get("status") == "busy":
             if stop_event.wait(min(interval_seconds, 60)):
                 break
             continue
-        db = SessionLocal()
-        try:
-            now = datetime.now(timezone.utc).replace(tzinfo=None)
-            state = db.get(ScrapeScheduleState, 1)
-            if state is None:
-                state = ScrapeScheduleState(id=1, status="idle", next_scheduled_at=now)
-                db.add(state)
-                db.flush()
-            if state.status != "running" and state.next_scheduled_at is not None:
-                due = state.next_scheduled_at
-                if due.tzinfo is not None:
-                    due = due.astimezone(timezone.utc).replace(tzinfo=None)
-                if due > now:
-                    # Admin may have changed the interval after the wait check.
-                    db.rollback()
-                    continue
-            failure_streak = state.failure_streak or 0
-            state.status = "running"
-            state.last_attempted_at = now
-            state.last_error = None
-            db.commit()
-            summary = fetch_all(
-                db, include_fixtures=False, commit_each_source=True
-            )
-            extraction_refresh = refresh_unknown_document_extractions(
-                db, per_institution=2
-            )
-            _persist_document_extraction_errors(db, extraction_refresh, logger)
-            interval_seconds = _configured_interval_seconds(interval_seconds)
-            if _has_transient_source_errors(summary, extraction_refresh):
-                failure_streak += 1
-                next_delay = _source_retry_delay(interval_seconds, failure_streak)
-                logger.warning(
-                    "Source poll had transient errors; retrying in %d seconds (failure streak %d)",
-                    next_delay,
-                    failure_streak,
-                )
-            else:
-                failure_streak = 0
-                next_delay = interval_seconds
-            state = db.get(ScrapeScheduleState, 1)
-            state.status = (
-                "partial"
-                if summary.get("errors") or extraction_refresh.get("errors")
-                else "ok"
-            )
-            state.last_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            state.failure_streak = failure_streak
-            state.next_scheduled_at = state.last_completed_at + timedelta(seconds=next_delay)
-            errors = [
-                f"{item.get('name') or item.get('slug')}: {item['error']}"
-                for item in summary.get("institutions", [])
-                if item.get("error")
-            ]
-            errors.extend(str(error) for error in extraction_refresh.get("errors", []))
-            state.last_error = " | ".join(errors)[:4_000] or None
-            db.commit()
-            logger.info(
-                "Scheduled notice poll completed: created=%d modified=%d unchanged=%d errors=%d extractions=%d extraction_errors=%d",
-                summary["created"], summary["modified"], summary["skipped"], summary["errors"],
-                extraction_refresh["stored"], len(extraction_refresh["errors"]),
-            )
-        except Exception:  # noqa: BLE001 - scheduler must survive a failed cycle
-            db.rollback()
-            logger.exception("Scheduled notice poll failed")
-            try:
-                state = db.get(ScrapeScheduleState, 1)
-                if state is not None:
-                    state.failure_streak = (state.failure_streak or 0) + 1
-                    delay = _source_retry_delay(interval_seconds, state.failure_streak)
-                    state.status = "error"
-                    state.last_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    state.next_scheduled_at = state.last_completed_at + timedelta(seconds=delay)
-                    state.last_error = "Scheduled notice poll failed; see backend logs for details."
-                    db.commit()
-            except Exception:
-                db.rollback()
-        finally:
-            db.close()
-            release_scrape_slot()
