@@ -83,7 +83,8 @@ def _validate_upload_filename(raw_filename: str | None, content_type: str) -> st
     """Validate and normalize an uploaded filename to block traversal and polyglots."""
     if not raw_filename:
         return ""
-    if "\x00" in raw_filename or "/" in raw_filename or "\\" in raw_filename or ".." in raw_filename:
+    cleaned = raw_filename.strip()
+    if "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or cleaned in {".", ".."}:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid filename.",
@@ -133,7 +134,7 @@ def _schedule_state(db: Session) -> ScrapeScheduleState:
 # override / demo convenience) rather than any authenticated role, keeping the
 # per-actor route model consistent. Reviewers and issuers have their own routes.
 @router.post("/submit", response_model=ComparisonResponse)
-async def submit(
+def submit(
     text: str | None = Form(default=None),
     institution_id: int | None = Form(default=None),
     file: UploadFile | None = File(default=None),
@@ -215,7 +216,7 @@ async def submit(
         # Read at most one byte beyond the cap. UploadFile is backed by a
         # spooled temporary file, but an unbounded read would still copy an
         # arbitrarily large upload into application memory.
-        data = await file.read(MAX_SUBMISSION_UPLOAD_BYTES + 1)
+        data = file.file.read(MAX_SUBMISSION_UPLOAD_BYTES + 1)
         if len(data) > MAX_SUBMISSION_UPLOAD_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -504,7 +505,11 @@ def trigger_scheduled_cron_poll(
     settings = get_settings()
     cron_header = request.headers.get("X-Cron-Secret") or ""
     authorized_by_secret = bool(
-        settings.cron_secret and _secrets.compare_digest(cron_header, settings.cron_secret)
+        settings.cron_secret
+        and _secrets.compare_digest(
+            cron_header.encode("utf-8"),
+            settings.cron_secret.encode("utf-8"),
+        )
     )
     if not authorized_by_secret:
         auth_header = request.headers.get("Authorization") or ""

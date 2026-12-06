@@ -26,8 +26,8 @@ from finalsay.services import ingestion
 def test_submission_title_parses_curly_quoted_wrapped_ocr_subject():
     text = (
         "NOTIFICATION\n\n"
-        "‘Subject: Filling up Examination form for Regular, NCWEB & SOL students for\n"
-        "‘Session December 2026-2027 Examination of date reg.\n\n"
+        "\u2018Subject: Filling up Examination form for Regular, NCWEB & SOL students for\n"
+        "\u2018Session December 2026-2027 Examination of date reg.\n\n"
         "In continuation to our earlier Notification Ref. No. Exam-VII/2028/01"
     )
     assert ingestion._extract_title(text) == (
@@ -437,7 +437,7 @@ def test_upsert_repairs_broken_unicode_in_real_source_text_and_title(db_session)
         db_session, "unicode-test", "Unicode Test University", "https://mu.ac.in/circular.php"
     )
     raw = RawNotice(
-        text="Official circular 🎓 with malformed extracted text \ud83c",
+        text="Official circular ðŸŽ“ with malformed extracted text \ud83c",
         source_url="https://mu.ac.in/admin/upload/circular/unicode-test.pdf",
         institution_slug="unicode-test",
         external_id="mumbai:unicode-test",
@@ -449,7 +449,7 @@ def test_upsert_repairs_broken_unicode_in_real_source_text_and_title(db_session)
 
     assert outcome == "created"
     assert notice.title == "Circular \ufffd"
-    assert "🎓" in notice.redacted_text
+    assert "ðŸŽ“" in notice.redacted_text
     assert "\ufffd" in notice.redacted_text
     assert "\ud83c" not in notice.redacted_text
 
@@ -612,7 +612,7 @@ def test_scheduled_source_batches_commit_independently(db_session, monkeypatch):
 
 
 def test_admin_fetch_endpoint_no_duplicates(client: TestClient, make_user, monkeypatch):
-    token = _token(client, make_user, "admin1@example.com", "s3cret1", "admin")
+    token = _token(client, make_user, "admin1@example.com", "s3cret12", "admin")
 
     source = client.post(
         "/api/ingest/sources",
@@ -661,7 +661,7 @@ def test_admin_fetch_endpoint_no_duplicates(client: TestClient, make_user, monke
 
 
 def test_fetch_requires_admin(client: TestClient, make_user):
-    student = _token(client, make_user, "stud2@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud2@example.com", "s3cret12", "student")
     resp = client.post("/api/ingest/fetch", headers=_auth(student))
     assert resp.status_code == 403
 
@@ -682,7 +682,7 @@ def test_submit_paste_returns_classified_result(client: TestClient, make_user, d
         )
     )
     db_session.commit()
-    student = _token(client, make_user, "stud3@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud3@example.com", "s3cret12", "student")
     assigned = client.patch(
         "/api/auth/me/institution",
         json={"institution_id": institution.id},
@@ -730,7 +730,7 @@ def test_typed_schedule_claim_api_returns_same_evidence_notice_as_persisted_resu
         extraction_quality="extracted",
         redacted_text=(
             "Date: 12 Nov 2026\n"
-            "NOTICE – Hostel Retention & Fee Payment for EVEN Semester 2026–27\n"
+            "NOTICE â€“ Hostel Retention & Fee Payment for EVEN Semester 2026â€“27\n"
             "UG / TSLAS 3rd Year\n15 Nov to 25 Nov, 2026\n"
         ),
         source_url="https://example.test/retention.pdf",
@@ -752,7 +752,7 @@ def test_typed_schedule_claim_api_returns_same_evidence_notice_as_persisted_resu
             raise AssertionError("typed deadline claims should use schedule evidence")
 
     monkeypatch.setattr(comparison, "get_comparison_model", lambda: _SemanticDecoyFirst())
-    token = _token(client, make_user, "thapar-claim@example.com", "s3cret1", "student")
+    token = _token(client, make_user, "thapar-claim@example.com", "s3cret12", "student")
     assigned = client.patch(
         "/api/auth/me/institution", json={"institution_id": institution.id},
         headers=_auth(token),
@@ -790,13 +790,13 @@ def test_typed_schedule_claim_api_returns_same_evidence_notice_as_persisted_resu
 
 
 def test_submit_without_input_is_422(client: TestClient, make_user):
-    student = _token(client, make_user, "stud4@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud4@example.com", "s3cret12", "student")
     resp = client.post("/api/ingest/submit", data={}, headers=_auth(student))
     assert resp.status_code == 422
 
 
 def test_submit_rejects_whitespace_only_text(client: TestClient, make_user):
-    student = _token(client, make_user, "empty-text@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "empty-text@example.com", "s3cret12", "student")
     resp = client.post(
         "/api/ingest/submit", data={"text": " \n  "}, headers=_auth(student)
     )
@@ -805,7 +805,7 @@ def test_submit_rejects_whitespace_only_text(client: TestClient, make_user):
 
 
 def test_submit_rejects_overlong_pasted_text(client: TestClient, make_user):
-    student = _token(client, make_user, "long-text@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "long-text@example.com", "s3cret12", "student")
     response = client.post(
         "/api/ingest/submit",
         data={"text": "x" * 100_001},
@@ -831,7 +831,7 @@ def test_submit_rejects_upload_over_size_limit_without_persisting(
         title="Reference", redacted_text="Reference notice text.",
     ))
     db_session.commit()
-    student = _token(client, make_user, "upload-limit@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "upload-limit@example.com", "s3cret12", "student")
     client.patch(
         "/api/auth/me/institution", json={"institution_id": institution.id},
         headers=_auth(student),
@@ -863,7 +863,7 @@ def test_submit_reports_empty_and_corrupt_pdfs_as_client_errors(
         title="Reference", redacted_text="Reference notice text.",
     ))
     db_session.commit()
-    student = _token(client, make_user, "pdf-errors@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "pdf-errors@example.com", "s3cret12", "student")
     client.patch(
         "/api/auth/me/institution", json={"institution_id": institution.id},
         headers=_auth(student),
@@ -893,7 +893,7 @@ def test_submit_rejects_unsupported_upload_format(client: TestClient, make_user,
         title="Reference", redacted_text="Reference notice text.",
     ))
     db_session.commit()
-    student = _token(client, make_user, "unsupported-file@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "unsupported-file@example.com", "s3cret12", "student")
     client.patch(
         "/api/auth/me/institution", json={"institution_id": institution.id},
         headers=_auth(student),
@@ -937,7 +937,7 @@ def test_real_thapar_pdf_upload_is_compared_and_persisted(
     )
     db_session.add(official)
     db_session.commit()
-    student = _token(client, make_user, "real-thapar-upload@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "real-thapar-upload@example.com", "s3cret12", "student")
     client.patch(
         "/api/auth/me/institution", json={"institution_id": institution.id},
         headers=_auth(student),
@@ -961,7 +961,7 @@ def test_real_thapar_pdf_upload_is_compared_and_persisted(
     saved = db_session.get(Notice, body["submission_id"])
     assert saved is not None
     assert saved.submitted_by == make_user(
-        "real-thapar-upload@example.com", "s3cret1", "student"
+        "real-thapar-upload@example.com", "s3cret12", "student"
     ).id
     assert saved.institution_id == institution.id
     assert saved.submission_mode == "document"
@@ -991,7 +991,7 @@ def test_submit_image_without_ocr_engine_is_422(client: TestClient, make_user, m
         )
     )
     db_session.commit()
-    student = _token(client, make_user, "stud5@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud5@example.com", "s3cret12", "student")
     assigned = client.patch(
         "/api/auth/me/institution",
         json={"institution_id": institution.id},
@@ -1005,7 +1005,7 @@ def test_submit_image_without_ocr_engine_is_422(client: TestClient, make_user, m
 
 
 def test_sources_crud(client: TestClient, make_user):
-    admin = _token(client, make_user, "admin3@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "admin3@example.com", "s3cret12", "admin")
 
     created = client.post(
         "/api/ingest/sources",
@@ -1064,8 +1064,8 @@ def test_sources_crud(client: TestClient, make_user):
 
 
 def test_admin_can_persist_poll_interval_and_public_roles_cannot_change_it(client, make_user):
-    admin = _token(client, make_user, "poll-schedule-admin@example.com", "s3cret1", "admin")
-    student = _token(client, make_user, "poll-schedule-student@example.com", "s3cret1", "student")
+    admin = _token(client, make_user, "poll-schedule-admin@example.com", "s3cret12", "admin")
+    student = _token(client, make_user, "poll-schedule-student@example.com", "s3cret12", "student")
 
     initial = client.get("/api/ingest/schedule", headers=_auth(admin))
     assert initial.status_code == 200
@@ -1095,8 +1095,8 @@ def test_admin_can_persist_poll_interval_and_public_roles_cannot_change_it(clien
 
 
 def test_cron_poll_endpoint_requires_secret_or_admin_and_runs_cycle(client, make_user, monkeypatch):
-    student = _token(client, make_user, "cron-student@example.com", "s3cret1", "student")
-    admin = _token(client, make_user, "cron-admin@example.com", "s3cret1", "admin")
+    student = _token(client, make_user, "cron-student@example.com", "s3cret12", "student")
+    admin = _token(client, make_user, "cron-admin@example.com", "s3cret12", "admin")
 
     assert client.post("/api/ingest/cron").status_code == 403
     assert client.post("/api/ingest/cron", headers=_auth(student)).status_code == 403
@@ -1141,7 +1141,7 @@ def test_cron_poll_endpoint_requires_secret_or_admin_and_runs_cycle(client, make
 
 
 def test_admin_can_onboard_selected_official_portals(client: TestClient, make_user):
-    admin = _token(client, make_user, "official-portals-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "official-portals-admin@example.com", "s3cret12", "admin")
     sources = [
         ("vtu", "vtu_examination", "https://vtu.ac.in/category/examination/"),
         ("university-of-delhi", "du_examination", "https://exam.du.ac.in/exam/index.php/notifications"),
@@ -1178,7 +1178,7 @@ def test_admin_can_onboard_selected_official_portals(client: TestClient, make_us
 def test_source_listing_reports_latest_success_and_admin_can_disable_source(
     client: TestClient, make_user, db_session
 ):
-    admin = _token(client, make_user, "source-status-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "source-status-admin@example.com", "s3cret12", "admin")
     institution = Institution(
         name="Status University", slug="status-university",
         source_url="https://vtu.ac.in/category/examination/",
@@ -1249,7 +1249,7 @@ def test_source_listing_reports_latest_success_and_admin_can_disable_source(
 def test_manual_poll_returns_conflict_if_a_poll_is_already_running(client: TestClient, make_user):
     from finalsay.services.scrape_runtime import acquire_scrape_slot, release_scrape_slot
 
-    token = _token(client, make_user, "busy-poll-admin@example.com", "s3cret1", "admin")
+    token = _token(client, make_user, "busy-poll-admin@example.com", "s3cret12", "admin")
     assert acquire_scrape_slot()
     try:
         response = client.post("/api/ingest/fetch", headers=_auth(token))
@@ -1263,7 +1263,7 @@ def test_manual_fetch_clears_stale_schedule_error_and_fetch_start_runs_async(
 ):
     from finalsay.models import ScrapeScheduleState
 
-    admin = _token(client, make_user, "schedule-sync-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "schedule-sync-admin@example.com", "s3cret12", "admin")
     db_session.add(
         ScrapeScheduleState(
             id=1,
@@ -1303,7 +1303,7 @@ def test_manual_fetch_clears_stale_schedule_error_and_fetch_start_runs_async(
 
 
 def test_issuer_publish_creates_official(client: TestClient, make_user):
-    admin = _token(client, make_user, "admin4@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "admin4@example.com", "s3cret12", "admin")
     source = client.post(
         "/api/ingest/sources",
         json={
@@ -1316,7 +1316,7 @@ def test_issuer_publish_creates_official(client: TestClient, make_user):
     )
     assert source.status_code == 201, source.text
 
-    issuer = _token(client, make_user, "issuer1@example.com", "s3cret1", "issuer")
+    issuer = _token(client, make_user, "issuer1@example.com", "s3cret12", "issuer")
     grant = client.post(
         "/api/issuer-memberships",
         json={"issuer_email": "issuer1@example.com", "institution_id": source.json()["id"]},
@@ -1340,7 +1340,7 @@ def test_issuer_publish_creates_official(client: TestClient, make_user):
     assert body["source_url"] is None
 
     # A student cannot publish.
-    student = _token(client, make_user, "stud6@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud6@example.com", "s3cret12", "student")
     forbidden = client.post(
         "/api/issuer/publish",
         json={"institution_slug": "issuer-uni", "text": "x"},
@@ -1350,7 +1350,7 @@ def test_issuer_publish_creates_official(client: TestClient, make_user):
 
 
 def test_issuer_grant_scopes_publishing_and_admin_can_revoke(client: TestClient, make_user):
-    admin = _token(client, make_user, "grant-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "grant-admin@example.com", "s3cret12", "admin")
     source = client.post(
         "/api/ingest/sources",
         json={
@@ -1361,8 +1361,8 @@ def test_issuer_grant_scopes_publishing_and_admin_can_revoke(client: TestClient,
         },
         headers=_auth(admin),
     )
-    issuer = _token(client, make_user, "scoped-issuer@example.com", "s3cret1", "issuer")
-    student = _token(client, make_user, "grant-student@example.com", "s3cret1", "student")
+    issuer = _token(client, make_user, "scoped-issuer@example.com", "s3cret12", "issuer")
+    student = _token(client, make_user, "grant-student@example.com", "s3cret12", "student")
     institution_id = source.json()["id"]
 
     forbidden_grant = client.post(
@@ -1405,7 +1405,7 @@ def test_issuer_grant_scopes_publishing_and_admin_can_revoke(client: TestClient,
     assert denied_again.status_code == 403
 
 
-# --- Retention / redaction-before-storage (scope note §1, §6; GC-5, R2.4-R2.8) ---
+# --- Retention / redaction-before-storage (scope note Â§1, Â§6; GC-5, R2.4-R2.8) ---
 
 # Original PII strings that MUST never survive into persisted storage.
 _PII_ORIGINALS = (
@@ -1632,7 +1632,7 @@ def test_student_old_notice_finds_revised_notice_published_at_new_url(
     db_session.commit()
 
     student_token = _token(
-        client, make_user, "revision-student@example.com", "s3cret1", "student"
+        client, make_user, "revision-student@example.com", "s3cret12", "student"
     )
     selected = client.patch(
         "/api/auth/me/institution",
@@ -1781,7 +1781,7 @@ def test_source_and_notice_schemas_reject_non_http_urls(client: TestClient, make
         IssuerPublishRequest,
     )
 
-    admin = _token(client, make_user, "url-sec-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "url-sec-admin@example.com", "s3cret12", "admin")
     resp = client.post(
         "/api/ingest/sources",
         json={
@@ -1813,7 +1813,7 @@ def test_submit_rejects_spoofed_pdf_magic_bytes(client: TestClient, make_user, d
         Notice(kind="official", institution_id=inst.id, title="Official", redacted_text="Semester dates.", extraction_quality="extracted")
     )
     db_session.commit()
-    student = _token(client, make_user, "pdf-magic@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "pdf-magic@example.com", "s3cret12", "student")
     client.patch("/api/auth/me/institution", json={"institution_id": inst.id}, headers=_auth(student))
 
     resp = client.post(
@@ -1847,7 +1847,7 @@ def test_duplicate_student_submission_sets_duplicate_id_and_audit_signals(
         )
     )
     db_session.commit()
-    student = _token(client, make_user, "dup-audit@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "dup-audit@example.com", "s3cret12", "student")
     client.patch("/api/auth/me/institution", json={"institution_id": inst.id}, headers=_auth(student))
 
     payload = (

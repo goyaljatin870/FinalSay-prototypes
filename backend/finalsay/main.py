@@ -79,10 +79,41 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="FinalSay", version=__version__, lifespan=lifespan)
 
-    # CORS for split deployment (e.g. GitHub Pages frontend talking to an EC2
-    # backend). Auth rides in the Authorization header, not cookies, so
-    # credentialed requests are never needed — which is what lets a deployment
-    # keep the wildcard default without the browser rejecting the response.
+    @app.middleware("http")
+    async def request_logging_middleware(request: Request, call_next):
+        start = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Unhandled error processing %s %s: %s", request.method, request.url.path, exc)
+            detail = (
+                f"Server processing error: {str(exc)}"
+                if settings.debug and settings.environment != "production"
+                else "Internal server error"
+            )
+            response = JSONResponse(status_code=500, content={"detail": detail})
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        if settings.environment == "production":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        logger.info(
+            "%s %s -> %s (%.1fms)",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+        return response
+
+    app.add_middleware(GZipMiddleware, minimum_size=500)
+
+    # CORS for split deployment (e.g. Azure SWA frontend talking to ACA backend).
+    # Auth rides in the Authorization header, not cookies, so credentialed requests
+    # are never needed. Registered last so it wraps all responses, including 500s.
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
     allow_origin_regex = (
         r"^https://.*\.azurestaticapps\.net$" if settings.environment != "production" else None
@@ -94,7 +125,6 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_middleware(GZipMiddleware, minimum_size=500)
 
     # Create tables on startup (fine for SQLite demo; Postgres uses same models).
     Base.metadata.create_all(bind=engine)
@@ -121,8 +151,8 @@ def create_app() -> FastAPI:
             except IntegrityError:
                 db.rollback()
 
-        # Provision fallback demo accounts in non-production environments only.
-        if settings.environment != "production":
+        # Provision demo accounts only when explicitly opted in outside production.
+        if settings.environment != "production" and settings.seed_demo_users:
             admin_email = "admin@finalsay.local"
             existing_admin = db.scalar(
                 select(User).where(func.lower(User.email) == admin_email)
@@ -168,40 +198,6 @@ def create_app() -> FastAPI:
                     )
                 except IntegrityError:
                     db.rollback()
-
-    @app.middleware("http")
-    async def request_logging_middleware(request: Request, call_next):
-        start = time.perf_counter()
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        if settings.environment == "production":
-            response.headers.setdefault(
-                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-            )
-        elapsed_ms = (time.perf_counter() - start) * 1000
-        logger.info(
-            "%s %s -> %s (%.1fms)",
-            request.method,
-            request.url.path,
-            response.status_code,
-            elapsed_ms,
-        )
-        return response
-
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception):
-        logger.exception("Unhandled error processing %s %s: %s", request.method, request.url.path, exc)
-        detail = (
-            "Internal server error"
-            if settings.environment == "production"
-            else f"Server processing error: {str(exc)}"
-        )
-        return JSONResponse(
-            status_code=500,
-            content={"detail": detail},
-        )
 
     @app.get("/health", response_model=HealthResponse, tags=["health"])
     @app.get("/api/health", response_model=HealthResponse, tags=["health"])

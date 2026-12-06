@@ -43,7 +43,7 @@ def test_register_login_me(client: TestClient, db_session):
         "/api/auth/register",
         json={
             "email": "Student@Example.com",
-            "password": "s3cret1",
+            "password": "s3cret12",
             "display_name": "New Student",
             "role": "student",
         },
@@ -55,10 +55,10 @@ def test_register_login_me(client: TestClient, db_session):
     assert body["display_name"] == "New Student"
     user = db_session.get(User, body["id"])
     assert user is not None
-    assert user.hashed_password != "s3cret1"
-    assert verify_password("s3cret1", user.hashed_password)
+    assert user.hashed_password != "s3cret12"
+    assert verify_password("s3cret12", user.hashed_password)
 
-    login = _login(client, "STUDENT@EXAMPLE.COM", "s3cret1")
+    login = _login(client, "STUDENT@EXAMPLE.COM", "s3cret12")
     assert login.status_code == 200, login.text
     token = login.json()["access_token"]
     assert token
@@ -69,8 +69,8 @@ def test_register_login_me(client: TestClient, db_session):
 
 
 def test_duplicate_registration_conflicts(client: TestClient):
-    assert _register(client, "dup@example.com", "s3cret1").status_code == 201
-    duplicate = _register(client, "DUP@example.com", "s3cret1")
+    assert _register(client, "dup@example.com", "s3cret12").status_code == 201
+    duplicate = _register(client, "DUP@example.com", "s3cret12")
     assert duplicate.status_code == 409
     assert duplicate.json()["detail"] == "Email already registered"
 
@@ -95,7 +95,7 @@ def test_database_failure_during_registration_is_sanitized(client: TestClient, m
         raise SQLAlchemyError("sensitive database driver detail")
 
     monkeypatch.setattr(Session, "commit", fail_commit)
-    response = _register(client, "temporary@example.com", "s3cret1")
+    response = _register(client, "temporary@example.com", "s3cret12")
     assert response.status_code == 503
     assert response.json()["detail"] == (
         "Registration is temporarily unavailable. Please try again."
@@ -104,7 +104,7 @@ def test_database_failure_during_registration_is_sanitized(client: TestClient, m
 
 
 def test_login_wrong_password(client: TestClient):
-    _register(client, "wrong@example.com", "s3cret1")
+    _register(client, "wrong@example.com", "s3cret12")
     resp = _login(client, "wrong@example.com", "nope")
     assert resp.status_code == 401
 
@@ -126,17 +126,17 @@ def test_public_register_cannot_self_assign_privileged_role(client: TestClient):
     student, so the caller cannot reach role-protected routes (R7.1)."""
     for role in ("admin", "reviewer", "issuer"):
         email = f"claim-{role}@example.com"
-        reg = _register(client, email, "s3cret1", role=role)
+        reg = _register(client, email, "s3cret12", role=role)
         assert reg.status_code == 201, reg.text
         assert reg.json()["role"] == "student", reg.text
 
-        token = _login(client, email, "s3cret1").json()["access_token"]
+        token = _login(client, email, "s3cret12").json()["access_token"]
         me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
         assert me.status_code == 200
         assert me.json()["role"] == "student"
 
     # And the downgraded "admin" claimant is actually blocked from an admin route.
-    admin_claim_token = _login(client, "claim-admin@example.com", "s3cret1").json()[
+    admin_claim_token = _login(client, "claim-admin@example.com", "s3cret12").json()[
         "access_token"
     ]
     forbidden = client.post(
@@ -168,13 +168,13 @@ def test_require_role_403_and_200(client: TestClient, make_user):
     app.dependency_overrides[get_db] = _override_get_db
 
     # Public register -> student; admin is provisioned directly (as the seed does).
-    make_user("boss@example.com", "s3cret1", "admin")
+    make_user("boss@example.com", "s3cret12", "admin")
 
     with TestClient(app) as tc:
-        _register(tc, "stud@example.com", "s3cret1")
+        _register(tc, "stud@example.com", "s3cret12")
 
-        student_token = _login(tc, "stud@example.com", "s3cret1").json()["access_token"]
-        admin_token = _login(tc, "boss@example.com", "s3cret1").json()["access_token"]
+        student_token = _login(tc, "stud@example.com", "s3cret12").json()["access_token"]
+        admin_token = _login(tc, "boss@example.com", "s3cret12").json()["access_token"]
 
         forbidden = tc.get(
             "/api/_test/admin-only",

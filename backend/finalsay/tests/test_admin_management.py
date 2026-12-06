@@ -23,9 +23,9 @@ def _auth(token: str) -> dict[str, str]:
 
 
 def test_admin_endpoints_enforce_role_and_auth(client: TestClient, make_user):
-    student_token = _login(client, make_user, "stud-rbac@example.com", "s3cret1", "student")
-    reviewer_token = _login(client, make_user, "rev-rbac@example.com", "s3cret1", "reviewer")
-    issuer_token = _login(client, make_user, "iss-rbac@example.com", "s3cret1", "issuer")
+    student_token = _login(client, make_user, "stud-rbac@example.com", "s3cret12", "student")
+    reviewer_token = _login(client, make_user, "rev-rbac@example.com", "s3cret12", "reviewer")
+    issuer_token = _login(client, make_user, "iss-rbac@example.com", "s3cret12", "issuer")
 
     admin_routes = [
         ("GET", "/api/admin/stats", None),
@@ -45,8 +45,8 @@ def test_admin_endpoints_enforce_role_and_auth(client: TestClient, make_user):
 
 def test_admin_stats_and_user_management(client: TestClient, db_session, make_user):
     admin_token = _login(client, make_user, "admin-mgr@example.com", "AdminPass12345678!", "admin")
-    student_token = _login(client, make_user, "alice-mgr@example.com", "s3cret1", "student")
-    _login(client, make_user, "bob-mgr@example.com", "s3cret1", "student")
+    student_token = _login(client, make_user, "alice-mgr@example.com", "s3cret12", "student")
+    _login(client, make_user, "bob-mgr@example.com", "s3cret12", "student")
 
     inst = Institution(name="Test Tech", slug="test-tech", scrape_type="generic_html", active=True)
     db_session.add(inst)
@@ -113,7 +113,7 @@ def test_admin_stats_and_user_management(client: TestClient, db_session, make_us
     assert (
         client.post(
             "/api/auth/login",
-            data={"username": "alice-mgr@example.com", "password": "s3cret1"},
+            data={"username": "alice-mgr@example.com", "password": "s3cret12"},
         ).status_code
         == 401
     )

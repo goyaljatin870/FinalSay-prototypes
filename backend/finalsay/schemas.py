@@ -61,10 +61,12 @@ def _validate_optional_http_url(val: str | None) -> str | None:
 def _validate_password_value(val: str) -> str:
     if not val or not val.strip():
         raise ValueError("password cannot be blank")
-    if len(val) < 6:
-        raise ValueError("password must be at least 6 characters")
+    if len(val) < 8:
+        raise ValueError("password must be at least 8 characters")
     if len(val.encode("utf-8")) > 72:
         raise ValueError("password cannot exceed 72 UTF-8 bytes")
+    if not any(ch.isalpha() for ch in val) or not any(ch.isdigit() for ch in val):
+        raise ValueError("password must include at least one letter and one digit")
     return val
 
 

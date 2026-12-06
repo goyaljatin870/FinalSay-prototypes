@@ -11,7 +11,7 @@ interface RetryableConfig extends InternalAxiosRequestConfig {
   __retryCount?: number
 }
 
-const COLD_START_MAX_RETRIES = 2
+const COLD_START_MAX_RETRIES = 4
 const COLD_START_RETRY_STATUSES = new Set([502, 503, 504])
 
 export function safeHttpUrl(url: string | null | undefined): string | null {
@@ -77,6 +77,9 @@ api.interceptors.response.use(
       return Promise.reject(err)
     }
     const config = err.config as RetryableConfig
+    if (err.code === 'ERR_CANCELED' || config.signal?.aborted) {
+      return Promise.reject(err)
+    }
     const method = (config.method ?? 'get').toLowerCase()
     const status = err.response?.status
     const isTransient = isTransientColdStartError(err)
@@ -119,6 +122,9 @@ export function errorMessage(err: unknown): string {
     }
     if (status === 503) {
       return detail || 'The server is temporarily busy. Please wait a moment and try again.'
+    }
+    if (err.code === 'ECONNABORTED') {
+      return 'The request timed out. Please try again.'
     }
     if (err.code === 'ERR_NETWORK' || !err.response) {
       return 'Cannot reach FinalSay. Check that the app is running and try again.'

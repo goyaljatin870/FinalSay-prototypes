@@ -106,6 +106,14 @@ def verify(
     if notice is None:
         raise HTTPException(status_code=404, detail=f"notice {notice_id} not found")
     ensure_notice_access(notice, current_user)
+    if tamper:
+        from finalsay.config import get_settings
+
+        if get_settings().environment == "production" and current_user.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Tamper simulation is disabled in production.",
+            )
     result = provenance.verify_notice(db, notice_id, tamper=tamper)
     if result.details.get("anchor_kind") == "polygon":
         db.commit()

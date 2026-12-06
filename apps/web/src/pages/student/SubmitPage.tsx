@@ -137,7 +137,7 @@ export default function SubmitPage() {
               ref={fileInputRef}
               className="submit-file"
               type="file"
-              accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,application/pdf,image/*"
+              accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,application/pdf,image/png,image/jpeg,image/gif,image/webp"
               onChange={(ev) => {
                 setError('')
                 setFile(ev.target.files?.[0] ?? null)

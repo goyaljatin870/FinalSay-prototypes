@@ -59,10 +59,24 @@ def normalize_unicode_text(text: str) -> str:
 # --- Redaction patterns (applied before storage, GC-5) ------------------------
 
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
-# Phone numbers: optional +country, separators, 7+ digits total (including 5+5 Indian mobile and 4+4 landline).
+_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")
+_AADHAAR_RE = re.compile(
+    r"(?i)(?:\b(?:aadhaar|aadhar|uid)\b[\s:#-]*)?\b\d{4}[\s-]\d{4}[\s-]\d{4}\b"
+    r"|\b(?:aadhaar|aadhar|uid)\b[\s:#-]*\d{12}\b"
+)
+# Phone numbers: require explicit phone context (+91 / Tel / Mob / Helpline) or
+# standard 10-digit Indian mobile / separated phone format, excluding amounts and circular refs.
+_PHONE_CONTEXT_RE = re.compile(
+    r"(?i)\b(?:ph(?:one)?|tel(?:ephone)?|mob(?:ile)?|contact|call|whatsapp|helpline|fax)"
+    r"[\s.:#-]*(\+?\d[\d\s().-]{6,16}\d)\b"
+)
 _PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?)?"
-    r"(?:\d{5}[\s.-]?\d{5}|\d{4}[\s.-]?\d{4}|\d{3}[\s.-]?\d{3,4})(?!\w)"
+    r"(?<!\w)(?:\+91[\s.-]?[6-9]\d{4}[\s.-]?\d{5}|[6-9]\d{4}[\s.-]?\d{5}|"
+    r"\+\d{1,3}[\s.-]\(?\d{2,5}\)?[\s.-]\d{3,5}[\s.-]\d{3,5})(?!\w)"
+)
+_NON_PHONE_PREFIX_RE = re.compile(
+    r"(?i)(?:rs\.?|inr|₹|ref(?:erence)?\s*(?:no|number)?|circular\s*(?:no|number)?|"
+    r"memo\s*(?:no)?|order\s*(?:no)?|fee|amount|roll\s*(?:no)?)\s*[:.#-]*\s*$"
 )
 _ACADEMIC_YEAR_RE = re.compile(
     r"\b(?:19|20)\d{2}\s*[-–/]\s*(?:\d{2}|(?:19|20)\d{2})\b"
@@ -73,15 +87,22 @@ _ROLL_RE = re.compile(r"\b\d{2,4}[A-Z]{2,4}\d{3,}\b")
 _HONORIFIC_NAME_RE = re.compile(
     r"\b(?:Mr|Mrs|Ms|Dr|Prof|Shri|Smt)\.?\s+(?:[A-Z]\.\s*)*[A-Z][A-Za-z'.-]+(?:\s+(?:[A-Z]\.\s*|[A-Z][A-Za-z'.-]+)){0,3}"
 )
-# "Name: John Doe" style labelled names.
+_INSTITUTIONAL_NAME_ALLOWLIST_RE = re.compile(
+    r"(?i)\b(?:ambedkar|hall|hostel|bhawan|bhavan|auditorium|library|block|centre|center|"
+    r"institute|university|college|campus|registrar|dean|principal|director|controller|"
+    r"vice\s+chancellor|chancellor|warden|chairperson)\b"
+)
+# "Name: John Doe" or Devanagari "नाम: ..." style labelled names.
 _LABELLED_NAME_RE = re.compile(
-    r"\bName\s*[:\-]\s*(?:[A-Z]\.\s*)*[A-Z][A-Za-z'.-]+(?:\s+(?:[A-Z]\.\s*|[A-Z][A-Za-z'.-]+)){0,3}"
+    r"(?:\bName|नाम)\s*[:\-]\s*(?:(?:[A-Z]\.\s*)*[A-Z][A-Za-z'.-]+(?:\s+(?:[A-Z]\.\s*|[A-Z][A-Za-z'.-]+)){0,3}|[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+){0,3})"
 )
 
 _EMAIL_MASK = "[REDACTED_EMAIL]"
 _PHONE_MASK = "[REDACTED_PHONE]"
 _ROLL_MASK = "[REDACTED_ID]"
 _NAME_MASK = "[REDACTED_NAME]"
+_PAN_MASK = "[REDACTED_PAN]"
+_AADHAAR_MASK = "[REDACTED_AADHAAR]"
 
 
 def looks_like_typed_claim(text: str | None, *, title: str | None = None) -> bool:
@@ -107,27 +128,47 @@ def looks_like_typed_claim(text: str | None, *, title: str | None = None) -> boo
 
 
 def redact(text: str) -> str:
-    """Mask personal data (emails, phones, roll numbers, names) in ``text``.
+    """Mask personal data (emails, PAN, Aadhaar, phones, roll numbers, names) in ``text``.
 
-    Order matters: emails and roll numbers are masked before phone numbers so
-    the broader phone pattern cannot partially consume them.
+    Order matters: emails, PAN, Aadhaar, and roll numbers are masked before phone
+    numbers so broader phone patterns cannot partially consume them.
     """
     redacted = _EMAIL_RE.sub(_EMAIL_MASK, text)
+    redacted = _PAN_RE.sub(_PAN_MASK, redacted)
+    redacted = _AADHAAR_RE.sub(_AADHAAR_MASK, redacted)
     redacted = _ROLL_RE.sub(_ROLL_MASK, redacted)
-    redacted = _HONORIFIC_NAME_RE.sub(_NAME_MASK, redacted)
+
+    def _mask_honorific_name(match: re.Match[str]) -> str:
+        val = match.group(0)
+        if _INSTITUTIONAL_NAME_ALLOWLIST_RE.search(val):
+            return val
+        return _NAME_MASK
+
+    redacted = _HONORIFIC_NAME_RE.sub(_mask_honorific_name, redacted)
     redacted = _LABELLED_NAME_RE.sub(f"Name: {_NAME_MASK}", redacted)
+
+    def _mask_context_phone(match: re.Match[str]) -> str:
+        full = match.group(0)
+        num = match.group(1)
+        digits = re.sub(r"\D", "", num)
+        if len(digits) < 7 or _ACADEMIC_YEAR_RE.fullmatch(num.strip()):
+            return full
+        return full.replace(num, _PHONE_MASK)
+
+    redacted = _PHONE_CONTEXT_RE.sub(_mask_context_phone, redacted)
+
     def _mask_phone(match: re.Match[str]) -> str:
         value = match.group(0)
         start, end = match.span()
-        # Academic years and date strings are common in circulars and must not
-        # be mistaken for phone numbers. Preserve any candidate overlapping a
-        # recognized date, even when the phone regex matches only part of it.
         if _ACADEMIC_YEAR_RE.fullmatch(value.strip()):
+            return value
+        prefix = redacted[max(0, start - 32) : start]
+        if _NON_PHONE_PREFIX_RE.search(prefix):
             return value
         if any(start < date.end() and end > date.start() for date in _DATE_RE.finditer(redacted)):
             return value
         digits = re.sub(r"\D", "", value)
-        return _PHONE_MASK if len(digits) >= 7 else value
+        return _PHONE_MASK if len(digits) >= 10 else value
 
     redacted = _PHONE_RE.sub(_mask_phone, redacted)
     return redacted

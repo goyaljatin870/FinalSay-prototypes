@@ -263,12 +263,15 @@ def test_submit_rollback_leaves_no_orphaned_notice_when_comparison_fails(
     monkeypatch.setattr(comparison, "classify_submission", _boom)
 
     before_count = db_session.query(Notice).filter(Notice.kind == "submission").count()
-    with pytest.raises(RuntimeError, match="Simulated comparison crash"):
-        client.post(
-            "/api/ingest/submit",
-            data={"institution_id": str(inst.id), "text": "Notice awaiting rollback."},
-            headers=headers,
-        )
+    res = client.post(
+        "/api/ingest/submit",
+        data={"institution_id": str(inst.id), "text": "Notice awaiting rollback."},
+        headers={**headers, "Origin": "https://finalsay.example.edu"},
+    )
+    assert res.status_code == 500
+    assert res.json()["detail"] == "Internal server error"
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert "access-control-allow-origin" in res.headers
     db_session.expire_all()
     after_count = db_session.query(Notice).filter(Notice.kind == "submission").count()
     assert after_count == before_count
@@ -292,12 +295,13 @@ def test_admin_notice_revise_rollback_preserves_original_content(client, db_sess
 
     monkeypatch.setattr(provenance, "build_daily_merkle", _merkle_boom)
 
-    with pytest.raises(RuntimeError, match="Simulated merkle failure"):
-        client.put(
-            f"/api/admin/notices/{official.id}/content",
-            json={"title": "Corrupted Title", "text": "Tampered body text"},
-            headers=headers,
-        )
+    res = client.put(
+        f"/api/admin/notices/{official.id}/content",
+        json={"title": "Corrupted Title", "text": "Tampered body text"},
+        headers=headers,
+    )
+    assert res.status_code == 500
+    assert res.json()["detail"] == "Internal server error"
 
     db_session.expire_all()
     unchanged = db_session.get(Notice, official.id)

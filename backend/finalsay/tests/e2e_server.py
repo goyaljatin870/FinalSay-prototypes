@@ -13,6 +13,7 @@ _DB_PATH = os.path.join(_TMP_DIR, "e2e.db").replace("\\", "/")
 
 os.environ["FINALSAY_DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
 os.environ["FINALSAY_ENVIRONMENT"] = "development"
+os.environ["FINALSAY_SEED_DEMO_USERS"] = "true"
 os.environ["FINALSAY_COMPARISON_MODEL"] = "mock"
 os.environ["FINALSAY_SCRAPE_INTERVAL_SECONDS"] = "0"
 os.environ["FINALSAY_RATE_LIMIT_ENABLED"] = "false"

@@ -107,11 +107,11 @@ export default function ResetPasswordPage() {
             />
           </label>
           <label>
-            New password (min 6 characters)
+            New password (min 8 characters, letters & numbers)
             <input
               type="password"
               value={newPassword}
-              minLength={6}
+              minLength={8}
               onChange={(ev) => setNewPassword(ev.target.value)}
               autoComplete="new-password"
               required

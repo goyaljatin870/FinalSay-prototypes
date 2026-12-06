@@ -23,7 +23,7 @@ def _sqlite_target_path() -> str | None:
     return "/app/finalsay.db" if os.path.exists("/app") else "finalsay.db"
 
 
-def restore_if_needed() -> None:
+def restore_if_needed(*, force: bool = False) -> None:
     target_path = _sqlite_target_path()
     if not target_path:
         return
@@ -38,27 +38,8 @@ def restore_if_needed() -> None:
     if not seed_path:
         return
 
-    should_restore = False
-    if not os.path.exists(target_path) or os.path.getsize(target_path) < 100_000:
-        should_restore = True
-    else:
-        try:
-            conn = sqlite3.connect(target_path)
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='notice'"
-            )
-            has_table = cur.fetchone()[0]
-            if not has_table:
-                should_restore = True
-            else:
-                cur.execute("SELECT count(*) FROM notice")
-                count = cur.fetchone()[0]
-                if count < 3000:
-                    should_restore = True
-            conn.close()
-        except Exception:
-            should_restore = True
+    # Never overwrite an existing non-empty live database unless explicitly forced.
+    should_restore = force or not os.path.exists(target_path) or os.path.getsize(target_path) == 0
 
     if should_restore:
         print(f"==> Restoring full notice seed corpus from {seed_path} to {target_path}...")

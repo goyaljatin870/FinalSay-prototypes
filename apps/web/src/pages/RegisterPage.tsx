@@ -74,11 +74,11 @@ export default function RegisterPage() {
             />
           </label>
           <label>
-            Password (min 6 characters)
+            Password (min 8 characters, letters & numbers)
             <input
               type="password"
               value={password}
-              minLength={6}
+              minLength={8}
               onChange={(ev) => setPassword(ev.target.value)}
               autoComplete="new-password"
               required

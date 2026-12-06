@@ -29,6 +29,8 @@ for item in glob.glob(os.path.join(_BACKEND_DIR, "finalsay-test-*")):
 _TMP_DIR = tempfile.mkdtemp(prefix="finalsay-test-", dir=_BACKEND_DIR)
 _DB_PATH = os.path.join(_TMP_DIR, "test.db")
 os.environ["FINALSAY_DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
+os.environ["FINALSAY_ENVIRONMENT"] = "development"
+os.environ["FINALSAY_SEED_DEMO_USERS"] = "true"
 os.environ["FINALSAY_JWT_SECRET"] = "test-secret"
 # Keep the unit suite deterministic and offline. The semantic model is covered
 # by local integration checks that use actual pretrained weights.

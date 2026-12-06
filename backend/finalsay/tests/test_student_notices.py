@@ -10,14 +10,14 @@ def _register(client, email: str, institution_id: int | None = None) -> str:
         "/api/auth/register",
         json={
             "email": email,
-            "password": "s3cret1",
+            "password": "s3cret12",
             "institution_id": institution_id,
         },
     )
     assert response.status_code == 201, response.text
     login = client.post(
         "/api/auth/login",
-        data={"username": email, "password": "s3cret1"},
+        data={"username": email, "password": "s3cret12"},
     )
     assert login.status_code == 200, login.text
     return login.json()["access_token"]
@@ -95,7 +95,7 @@ def test_registration_saves_selected_college_and_rejects_inactive_or_fixture(cli
         "/api/auth/register",
         json={
             "email": "campus-student@example.com",
-            "password": "s3cret1",
+            "password": "s3cret12",
             "institution_id": active.id,
         },
     )
@@ -103,7 +103,7 @@ def test_registration_saves_selected_college_and_rejects_inactive_or_fixture(cli
     assert response.json()["institution_id"] == active.id
     token = client.post(
         "/api/auth/login",
-        data={"username": "campus-student@example.com", "password": "s3cret1"},
+        data={"username": "campus-student@example.com", "password": "s3cret12"},
     ).json()["access_token"]
     me = client.get("/api/auth/me", headers=_auth(token))
     assert me.json()["institution_id"] == active.id
@@ -114,7 +114,7 @@ def test_registration_saves_selected_college_and_rejects_inactive_or_fixture(cli
     ):
         rejected = client.post(
             "/api/auth/register",
-            json={"email": email, "password": "s3cret1", "institution_id": institution_id},
+            json={"email": email, "password": "s3cret12", "institution_id": institution_id},
         )
         assert rejected.status_code == 422
 
@@ -193,10 +193,10 @@ def test_unselected_student_must_choose_college_and_privileged_user_cannot_chang
     assert selected.json()["institution_id"] == campus.id
     assert client.get("/api/notices/student/feed", headers=_auth(student_token)).status_code == 200
 
-    admin = make_user("admin-campus@example.com", "s3cret1", "admin")
+    admin = make_user("admin-campus@example.com", "s3cret12", "admin")
     login = client.post(
         "/api/auth/login",
-        data={"username": "admin-campus@example.com", "password": "s3cret1"},
+        data={"username": "admin-campus@example.com", "password": "s3cret12"},
     )
     assert login.status_code == 200
     rejected = client.patch(

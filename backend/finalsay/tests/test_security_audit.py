@@ -337,3 +337,90 @@ def test_verification_manipulation_sqli_ssrf_and_staticwebapp_csp(client, db_ses
     assert "Strict-Transport-Security" in headers_cfg
     assert "Content-Security-Policy" in headers_cfg
     assert "object-src 'none'" in headers_cfg["Content-Security-Policy"]
+
+
+def test_redaction_rate_limit_cron_and_archived_notice_hardening(
+    client, db_session, make_user, monkeypatch, tmp_path
+):
+    from finalsay.auth import auth_rate_limiter
+    from finalsay.config import get_settings
+    from finalsay.services.extraction import redact
+    from finalsay.services.restore_seed import restore_if_needed
+
+    # 1. Redaction preserves amounts, circular refs, and landmarks; masks PAN/Aadhaar/phones
+    sample = (
+        "Notice at Dr. B.R. Ambedkar Hall: Fee Rs. 1500000, Ref No. 20261207123. "
+        "PAN ABCDE1234F, Aadhaar 1234 5678 9012, Phone: +91 9876543210."
+    )
+    redacted = redact(sample)
+    assert "Dr. B.R. Ambedkar Hall" in redacted
+    assert "1500000" in redacted
+    assert "20261207123" in redacted
+    assert "[REDACTED_PAN]" in redacted
+    assert "[REDACTED_AADHAAR]" in redacted
+    assert "[REDACTED_PHONE]" in redacted
+    assert "ABCDE1234F" not in redacted
+    assert "9876543210" not in redacted
+
+    # 2. restore_if_needed never overwrites an existing non-empty SQLite DB
+    live_db = tmp_path / "live.db"
+    live_db.write_bytes(b"SQLite format 3\x00" + b"x" * 1024)
+    monkeypatch.setenv("FINALSAY_DATABASE_URL", f"sqlite:///{live_db}")
+    restore_if_needed()
+    assert live_db.read_bytes().startswith(b"SQLite format 3\x00")
+
+    # 3. Non-ASCII X-Cron-Secret returns 403, not 500
+    monkeypatch.setenv("FINALSAY_CRON_SECRET", "ascii-cron-secret")
+    get_settings.cache_clear()
+    try:
+        cron_res = client.post("/api/ingest/cron", headers=[(b"x-cron-secret", b"caf\xc3\xa9")])
+        assert cron_res.status_code == 403
+    finally:
+        get_settings.cache_clear()
+
+    # 4. Archived official notices are hidden from students
+    inst = Institution(name="Archive U", slug="archive-u", scrape_type="generic_html", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    archived = Notice(
+        kind="official",
+        institution_id=inst.id,
+        title="Archived Circular",
+        redacted_text="Old fee circular",
+        admin_status="archived",
+    )
+    db_session.add(archived)
+    db_session.commit()
+
+    stud = make_user("arch-stud@example.com", "StudentPass123", "student")
+    stud.institution_id = inst.id
+    db_session.commit()
+    tok = client.post(
+        "/api/auth/login",
+        data={"username": "arch-stud@example.com", "password": "StudentPass123"},
+    ).json()["access_token"]
+    assert client.get(f"/api/notices/{archived.id}", headers={"Authorization": f"Bearer {tok}"}).status_code == 404
+
+    # 5. X-Forwarded-For cannot bypass rate limit when trust_proxy_headers is false
+    auth_rate_limiter.clear()
+    monkeypatch.setenv("FINALSAY_RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("FINALSAY_AUTH_RATE_LIMIT_MAX", "2")
+    monkeypatch.setenv("FINALSAY_TRUST_PROXY_HEADERS", "false")
+    get_settings.cache_clear()
+    try:
+        for i in range(2):
+            r = client.post(
+                "/api/auth/login",
+                data={"username": "nobody@example.com", "password": "WrongPass123"},
+                headers={"X-Forwarded-For": f"10.0.0.{i + 1}"},
+            )
+            assert r.status_code == 401
+        blocked = client.post(
+            "/api/auth/login",
+            data={"username": "nobody@example.com", "password": "WrongPass123"},
+            headers={"X-Forwarded-For": "10.0.0.99"},
+        )
+        assert blocked.status_code == 429
+    finally:
+        auth_rate_limiter.clear()
+        get_settings.cache_clear()

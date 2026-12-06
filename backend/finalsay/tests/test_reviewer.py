@@ -83,7 +83,7 @@ def _make_unresolved_case(db):
 def test_resolve_updates_edge_and_closes_case(client: TestClient, db_session, make_user):
     case, edge = _make_unresolved_case(db_session)
 
-    reviewer = _token(client, make_user, "rev1@example.com", "s3cret1", "reviewer")
+    reviewer = _token(client, make_user, "rev1@example.com", "s3cret12", "reviewer")
     resp = client.post(
         f"/api/reviewer/cases/{case.id}/resolve",
         json={"label": "superseded"},
@@ -106,7 +106,7 @@ def test_resolve_updates_edge_and_closes_case(client: TestClient, db_session, ma
 
 def test_resolve_confirmed_when_label_unchanged(client: TestClient, db_session, make_user):
     case, edge = _make_unresolved_case(db_session)
-    reviewer = _token(client, make_user, "rev2@example.com", "s3cret1", "reviewer")
+    reviewer = _token(client, make_user, "rev2@example.com", "s3cret12", "reviewer")
     resp = client.post(
         f"/api/reviewer/cases/{case.id}/resolve",
         json={"label": "unresolved"},
@@ -118,7 +118,7 @@ def test_resolve_confirmed_when_label_unchanged(client: TestClient, db_session, 
 
 def test_queue_lists_open_cases(client: TestClient, db_session, make_user):
     _make_unresolved_case(db_session)
-    reviewer = _token(client, make_user, "rev3@example.com", "s3cret1", "reviewer")
+    reviewer = _token(client, make_user, "rev3@example.com", "s3cret12", "reviewer")
     resp = client.get("/api/reviewer/queue", headers=_auth(reviewer))
     assert resp.status_code == 200, resp.text
     items = resp.json()
@@ -128,7 +128,7 @@ def test_queue_lists_open_cases(client: TestClient, db_session, make_user):
 
 
 def test_queue_requires_reviewer_role(client: TestClient, make_user):
-    student = _token(client, make_user, "stud7@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "stud7@example.com", "s3cret12", "student")
     resp = client.get("/api/reviewer/queue", headers=_auth(student))
     assert resp.status_code == 403
 
@@ -173,9 +173,9 @@ def test_benchmark_annotate_and_kappa(client: TestClient, db_session, make_user)
         )
     db_session.commit()
 
-    reviewer_a = _token(client, make_user, "ann-a@example.com", "s3cret1", "reviewer")
-    reviewer_b = _token(client, make_user, "ann-b@example.com", "s3cret1", "reviewer")
-    admin = _token(client, make_user, "bench-admin@example.com", "s3cret1", "admin")
+    reviewer_a = _token(client, make_user, "ann-a@example.com", "s3cret12", "reviewer")
+    reviewer_b = _token(client, make_user, "ann-b@example.com", "s3cret12", "reviewer")
+    admin = _token(client, make_user, "bench-admin@example.com", "s3cret12", "admin")
 
     listing = client.get("/api/reviewer/benchmark/pairs", headers=_auth(reviewer_a))
     assert listing.status_code == 200
@@ -272,7 +272,7 @@ def test_admin_curates_only_real_student_candidate_pair_for_blind_review(
     )
     db_session.add(institution)
     db_session.commit()
-    student = make_user("benchmark-student@example.com", "s3cret1", "student")
+    student = make_user("benchmark-student@example.com", "s3cret12", "student")
     official = Notice(
         kind="official",
         institution_id=institution.id,
@@ -301,9 +301,9 @@ def test_admin_curates_only_real_student_candidate_pair_for_blind_review(
     )
     db_session.commit()
 
-    admin_token = _token(client, make_user, "benchmark-admin@example.com", "s3cret1", "admin")
-    reviewer_a = _token(client, make_user, "blind-a@example.com", "s3cret1", "reviewer")
-    reviewer_b = _token(client, make_user, "blind-b@example.com", "s3cret1", "reviewer")
+    admin_token = _token(client, make_user, "benchmark-admin@example.com", "s3cret12", "admin")
+    reviewer_a = _token(client, make_user, "blind-a@example.com", "s3cret12", "reviewer")
+    reviewer_b = _token(client, make_user, "blind-b@example.com", "s3cret12", "reviewer")
     body = {"submission_id": submission.id, "official_id": official.id}
 
     forbidden = client.post("/api/admin/benchmark/pairs", json=body, headers=_auth(reviewer_a))
@@ -345,7 +345,7 @@ def test_admin_benchmark_curation_rejects_seeded_demo_submission(
     )
     db_session.add(institution)
     db_session.commit()
-    student = make_user("demo-benchmark-student@example.com", "s3cret1", "student")
+    student = make_user("demo-benchmark-student@example.com", "s3cret12", "student")
     official = Notice(
         kind="official", institution_id=institution.id, is_current=True,
         redacted_text="A real current examination notice.",
@@ -368,7 +368,7 @@ def test_admin_benchmark_curation_rejects_seeded_demo_submission(
         )
     )
     db_session.commit()
-    admin_token = _token(client, make_user, "curation-admin@example.com", "s3cret1", "admin")
+    admin_token = _token(client, make_user, "curation-admin@example.com", "s3cret12", "admin")
 
     response = client.post(
         "/api/admin/benchmark/pairs",
@@ -428,8 +428,8 @@ def test_two_reviewers_see_and_label_the_same_real_source_revision_pair(
     db_session.add(pair)
     db_session.commit()
 
-    reviewer_a = _token(client, make_user, "revision-a@example.com", "s3cret1", "reviewer")
-    reviewer_b = _token(client, make_user, "revision-b@example.com", "s3cret1", "reviewer")
+    reviewer_a = _token(client, make_user, "revision-a@example.com", "s3cret12", "reviewer")
+    reviewer_b = _token(client, make_user, "revision-b@example.com", "s3cret12", "reviewer")
     pair_a = client.get("/api/reviewer/benchmark/pairs", headers=_auth(reviewer_a)).json()[0]
     pair_b = client.get("/api/reviewer/benchmark/pairs", headers=_auth(reviewer_b)).json()[0]
     assert pair_a["pair_kind"] == pair_b["pair_kind"] == "source_revision"
@@ -455,8 +455,8 @@ def test_two_reviewers_see_and_label_the_same_real_source_revision_pair(
         .all()
     }
     assert labels == {
-        make_user("revision-a@example.com", "s3cret1", "reviewer").id: "superseded",
-        make_user("revision-b@example.com", "s3cret1", "reviewer").id: "corrected",
+        make_user("revision-a@example.com", "s3cret12", "reviewer").id: "superseded",
+        make_user("revision-b@example.com", "s3cret12", "reviewer").id: "corrected",
     }
 def test_admin_benchmark_candidate_list_is_real_blind_and_idempotent(
     client: TestClient, db_session, make_user
@@ -479,7 +479,7 @@ def test_admin_benchmark_candidate_list_is_real_blind_and_idempotent(
     )
     db_session.add_all([institution, fixture_institution])
     db_session.commit()
-    student = make_user("curation-student@example.com", "s3cret1", "student")
+    student = make_user("curation-student@example.com", "s3cret12", "student")
     official = Notice(
         kind="official",
         institution_id=institution.id,
@@ -550,9 +550,9 @@ def test_admin_benchmark_candidate_list_is_real_blind_and_idempotent(
         ]
     )
     db_session.commit()
-    admin = _token(client, make_user, "candidate-list-admin@example.com", "s3cret1", "admin")
+    admin = _token(client, make_user, "candidate-list-admin@example.com", "s3cret12", "admin")
     reviewer = _token(
-        client, make_user, "candidate-list-reviewer@example.com", "s3cret1", "reviewer"
+        client, make_user, "candidate-list-reviewer@example.com", "s3cret12", "reviewer"
     )
 
     forbidden = client.get("/api/admin/benchmark/candidates", headers=_auth(reviewer))
@@ -628,7 +628,7 @@ def test_closed_case_resolve_returns_409_and_benchmark_complete_updates_in_place
     db_session.add_all([rc, pair])
     db_session.commit()
 
-    reviewer = _token(client, make_user, "rev-closed@example.com", "s3cret1", "reviewer")
+    reviewer = _token(client, make_user, "rev-closed@example.com", "s3cret12", "reviewer")
     conflict = client.post(
         f"/api/reviewer/cases/{rc.id}/resolve",
         json={"label": "consistent"},

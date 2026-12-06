@@ -35,7 +35,7 @@ _UPDATE_TITLE_RE = re.compile(
 def _tokens(text: str | None) -> set[str]:
     if not text:
         return set()
-    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 2}
+    return {t for t in re.findall(r"[a-z0-9\u0900-\u097f\u0a00-\u0a7f]+", text.lower()) if len(t) > 2}
 
 
 def _overlap(a: set[str], b: set[str]) -> float:

@@ -1,8 +1,53 @@
-import { lazy, Suspense } from 'react'
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import NavBar from './components/NavBar'
 import ProtectedRoute from './components/ProtectedRoute'
 import { useAuth } from './auth/AuthContext'
+
+class RouteErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true }
+  }
+
+  componentDidCatch(error: Error, _info: ErrorInfo): void {
+    const msg = error?.message ?? ''
+    const isChunkError =
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('Loading chunk')
+    if (isChunkError && typeof window !== 'undefined') {
+      const key = 'finalsay_chunk_reload'
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1')
+        window.location.reload()
+      }
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="narrow">
+          <div className="card">
+            <h1>Unable to load this page</h1>
+            <p className="muted">
+              A newer version of FinalSay may have been deployed, or a network interruption occurred.
+            </p>
+            <button type="button" onClick={() => window.location.reload()}>
+              Reload page
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
 
 const LoginPage = lazy(() => import('./pages/LoginPage'))
 const RegisterPage = lazy(() => import('./pages/RegisterPage'))
@@ -46,8 +91,9 @@ export default function App() {
     <div className="app">
       <NavBar />
       <main className="content">
-        <Suspense fallback={<p className="muted" role="status">Loading page…</p>}>
-          <Routes>
+        <RouteErrorBoundary>
+          <Suspense fallback={<p className="muted" role="status">Loading page…</p>}>
+            <Routes>
             <Route path="/" element={<Home />} />
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
@@ -192,7 +238,8 @@ export default function App() {
 
           <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </Suspense>
+          </Suspense>
+        </RouteErrorBoundary>
       </main>
     </div>
   )

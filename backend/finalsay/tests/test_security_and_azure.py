@@ -178,8 +178,8 @@ def test_spoofed_image_upload_and_history_isolation(client: TestClient, db_sessi
     )
     db_session.commit()
 
-    alice = _register_and_login(client, "alice-hist@example.com", "s3cret1", inst.id)
-    bob = _register_and_login(client, "bob-hist@example.com", "s3cret1", inst.id)
+    alice = _register_and_login(client, "alice-hist@example.com", "s3cret12", inst.id)
+    bob = _register_and_login(client, "bob-hist@example.com", "s3cret12", inst.id)
 
     # Spoofed PNG containing HTML/script payload must be rejected cleanly (422)
     spoofed = client.post(

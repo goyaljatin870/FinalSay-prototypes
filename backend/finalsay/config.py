@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     )
 
     environment: Literal["development", "production"] = "development"
+    debug: bool = False
+    seed_demo_users: bool = False
+    trust_proxy_headers: bool = False
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=10)
 
     # Database (SQLite default; Postgres opt-in via FINALSAY_DATABASE_URL).
     database_url: str = "sqlite:///./finalsay.db"
@@ -105,6 +109,13 @@ class Settings(BaseSettings):
     auth_rate_limit_max: int = Field(default=30, ge=1)
     auth_rate_limit_window_seconds: int = Field(default=60, ge=1)
     password_reset_ttl_minutes: int = Field(default=15, ge=1, le=1440)
+    public_app_url: str = "http://localhost:5173"
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str | None = None
+    smtp_password: str | None = Field(default=None, repr=False)
+    smtp_from: str | None = None
+    smtp_use_tls: bool = True
 
     # OCR: path to the tesseract binary, if present ("auto" -> autodetect).
     tesseract_cmd: str = "auto"

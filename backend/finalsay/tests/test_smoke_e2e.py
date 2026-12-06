@@ -112,9 +112,9 @@ _AMBIGUOUS_TEXT = "Kindly refer to the relevant circular regarding the matter he
 
 def test_end_to_end_demo_journey(client: TestClient, make_user):
     # 1) Provision + log in the actors through the real auth flow.
-    admin = _token(client, make_user, "smoke-admin@example.com", "s3cret1", "admin")
-    issuer = _token(client, make_user, "smoke-issuer@example.com", "s3cret1", "issuer")
-    student = _token(client, make_user, "smoke-student@example.com", "s3cret1", "student")
+    admin = _token(client, make_user, "smoke-admin@example.com", "s3cret12", "admin")
+    issuer = _token(client, make_user, "smoke-issuer@example.com", "s3cret12", "issuer")
+    student = _token(client, make_user, "smoke-student@example.com", "s3cret12", "student")
 
     # Sanity: the token really identifies the actor (real /me round-trip).
     me = client.get("/api/auth/me", headers=_auth(student))
@@ -302,7 +302,7 @@ def test_persisted_submission_has_no_unredacted_pii(client: TestClient, make_use
         )
     )
     db_session.commit()
-    student = _token(client, make_user, "smoke-pii@example.com", "s3cret1", "student")
+    student = _token(client, make_user, "smoke-pii@example.com", "s3cret12", "student")
     selected = client.patch(
         "/api/auth/me/institution",
         json={"institution_id": institution.id},

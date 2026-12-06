@@ -48,10 +48,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const res = await api.get<UserOut>('/auth/me')
       setUser(res.data)
-    } catch {
-      setToken(null)
-      clearResultCache()
-      setUser(null)
+    } catch (err) {
+      // Only clear the session on explicit auth rejection; keep the token across
+      // transient cold-start 502/503/504 or network blips.
+      const status = err instanceof AxiosError ? err.response?.status : undefined
+      if (status === 401 || status === 403) {
+        setToken(null)
+        clearResultCache()
+        setUser(null)
+      }
     } finally {
       setLoading(false)
     }

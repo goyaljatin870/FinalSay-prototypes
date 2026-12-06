@@ -245,6 +245,43 @@ def _hash_reset_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _send_reset_email(recipient: str, raw_token: str) -> bool:
+    """Send password reset instructions via SMTP when configured."""
+    settings = get_settings()
+    if not settings.smtp_host:
+        logger.warning(
+            "Password reset requested for %s, but FINALSAY_SMTP_HOST is not configured; no email sent.",
+            recipient,
+        )
+        return False
+
+    import smtplib
+    from email.message import EmailMessage
+
+    base_url = settings.public_app_url.rstrip("/")
+    reset_link = f"{base_url}/reset-password?token={raw_token}"
+    msg = EmailMessage()
+    msg["Subject"] = "FinalSay Password Reset"
+    msg["From"] = settings.smtp_from or settings.smtp_user or "noreply@finalsay.local"
+    msg["To"] = recipient
+    msg.set_content(
+        f"Use the token or link below to reset your FinalSay password "
+        f"(expires in {settings.password_reset_ttl_minutes} minutes):\n\n"
+        f"{reset_link}\n\nToken: {raw_token}\n"
+    )
+    try:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
+            if settings.smtp_use_tls:
+                client.starttls()
+            if settings.smtp_user and settings.smtp_password:
+                client.login(settings.smtp_user, settings.smtp_password)
+            client.send_message(msg)
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed to send password reset email")
+        return False
+
+
 @router.post(
     "/forgot-password",
     dependencies=[Depends(enforce_auth_rate_limit)],
@@ -269,6 +306,7 @@ def forgot_password(
         )
         db.add(reset_row)
         db.commit()
+        _send_reset_email(user.email, raw_token)
         logger.info("Password reset token generated for user_id=%s", user.id)
     return {
         "message": (

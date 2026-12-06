@@ -37,8 +37,8 @@ def test_student_cannot_read_or_recompare_another_students_submission(client: Te
     )
     db_session.commit()
 
-    alice = _token(client, "alice@example.com", "s3cret1", institution.id)
-    bob = _token(client, "bob@example.com", "s3cret1", institution.id)
+    alice = _token(client, "alice@example.com", "s3cret12", institution.id)
+    bob = _token(client, "bob@example.com", "s3cret12", institution.id)
     alice_submit = client.post(
         "/api/ingest/submit",
         data={"text": "A notice about an upcoming examination."},
@@ -73,7 +73,7 @@ def test_student_cannot_read_or_recompare_another_students_submission(client: Te
 def test_notice_detail_returns_document_extractions_separately(client, db_session):
     from finalsay.models import Institution, Notice, NoticeDocumentExtraction
 
-    token = _token(client, "reader@example.com", "s3cret1")
+    token = _token(client, "reader@example.com", "s3cret12")
     institution = Institution(name="Example University", slug="example-university", active=True)
     db_session.add(institution)
     db_session.flush()

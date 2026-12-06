@@ -20,7 +20,7 @@ jobs:
           echo ""
           if [ -n "$CRON_SECRET" ]; then
             echo "Triggering synchronous /api/ingest/cron..."
-            curl -fsS --max-time 180 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$BACKEND_URL/api/ingest/cron"
+            curl -fsS --max-time 300 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$BACKEND_URL/api/ingest/cron"
             echo ""
           else
             echo "FINALSAY_CRON_SECRET not set; container woken for in-process scheduler."

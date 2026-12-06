@@ -38,6 +38,7 @@ router = APIRouter(prefix="/api/notices", tags=["notices"])
 def list_notices(
     institution_id: int | None = Query(default=None),
     kind: str = Query(default="official"),
+    limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> list[Notice]:
@@ -65,10 +66,7 @@ def list_notices(
         query = query.where(Notice.submitted_by == current_user.id)
     if institution_id is not None:
         query = query.where(Notice.institution_id == institution_id)
-    if kind == "official" and current_user.role == "student":
-        # The paginated student feed is canonical. Keep this compatibility
-        # endpoint bounded so old clients cannot pull the entire archive.
-        query = query.limit(50)
+    query = query.limit(limit)
     return list(db.scalars(query).all())
 
 

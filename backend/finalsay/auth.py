@@ -63,18 +63,18 @@ def enforce_auth_rate_limit(request: Request) -> None:
     settings = get_settings()
     if not settings.rate_limit_enabled:
         return
-    # Use the proxy-appended rightmost X-Forwarded-For entry when present so
-    # callers cannot bypass rate limits by prepending spoofed addresses.
-    forwarded_chain = [
-        part.strip()
-        for part in request.headers.get("x-forwarded-for", "").split(",")
-        if part.strip()
-    ]
-    client_host = (
-        forwarded_chain[-1]
-        if forwarded_chain
-        else (request.client.host if request.client else "local")
-    )
+    # Only trust X-Forwarded-For when explicitly configured behind a reverse proxy.
+    # Picking the Nth-from-right hop ignores attacker-prepended spoofed headers.
+    client_host = request.client.host if request.client else "local"
+    if settings.trust_proxy_headers:
+        forwarded_chain = [
+            part.strip()
+            for part in request.headers.get("x-forwarded-for", "").split(",")
+            if part.strip()
+        ]
+        if forwarded_chain:
+            idx = max(0, len(forwarded_chain) - settings.trusted_proxy_hops)
+            client_host = forwarded_chain[idx]
     key = f"{client_host}:{request.url.path}"
     allowed, retry_after = auth_rate_limiter.check(
         key,
@@ -190,7 +190,9 @@ def ensure_notice_access(notice: Notice, user: User) -> None:
         if notice.submitted_by != user.id:
             raise HTTPException(status_code=404, detail="notice not found")
     elif notice.kind == "official" and user.role != "admin":
-        if notice.admin_status in {"rejected", "flagged"}:
+        if notice.admin_status in {"rejected", "flagged", "archived"}:
+            raise HTTPException(status_code=404, detail="notice not found")
+        if user.role == "student" and user.institution_id is not None and notice.institution_id != user.institution_id:
             raise HTTPException(status_code=404, detail="notice not found")
     elif notice.kind not in {"official", "submission"} and user.role != "admin":
         raise HTTPException(status_code=404, detail="notice not found")
