@@ -90,7 +90,7 @@ jobs:
   deploy-azure:
     name: Build Container & Deploy to Azure
     needs: [test-backend, test-frontend-and-e2e]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
