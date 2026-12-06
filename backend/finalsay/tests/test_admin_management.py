@@ -179,3 +179,56 @@ def test_admin_notices_sort_bulk_export_and_safe_delete(client: TestClient, db_s
     assert client.delete(f"/api/admin/notices/{n1_id}", headers=_auth(admin_token)).status_code == 409
     assert client.delete(f"/api/admin/notices/{standalone_id}", headers=_auth(admin_token)).status_code == 200
     assert client.delete("/api/admin/notices/999999", headers=_auth(admin_token)).status_code == 404
+
+
+def test_offline_corpus_import_is_idempotent_and_admin_only(
+    client: TestClient, db_session, make_user, tmp_path
+):
+    import gzip
+    import json
+    from finalsay.services.restore_seed import seed_official_corpus_if_empty
+
+    inst = Institution(
+        name="Thapar Institute",
+        slug="thapar-institute",
+        scrape_type="thapar_html",
+        scrape_enabled=True,
+        active=True,
+    )
+    db_session.add(inst)
+    db_session.commit()
+
+    corpus_file = tmp_path / "corpus.json.gz"
+    sample = {
+        "version": 1,
+        "notices": [
+            {
+                "orig_id": 10,
+                "institution_slug": "thapar-institute",
+                "title": "Sample Exam Schedule",
+                "redacted_text": "Exams begin 10 Dec 2026.",
+                "sha256": "abc12345" * 8,
+                "source_key": "thapar-1",
+                "is_current": True,
+                "version_no": 1,
+                "fields": [{"field_name": "action", "value": "exam", "confidence": 0.9}],
+                "extractions": [],
+            }
+        ],
+        "scrape_progress": [{"institution_slug": "thapar-institute", "backfill_complete": True}],
+    }
+    with gzip.open(corpus_file, "wb") as fh:
+        fh.write(json.dumps(sample).encode("utf-8"))
+
+    first = seed_official_corpus_if_empty(db_session, corpus_path=corpus_file)
+    assert first == {"inserted": 1, "skipped": 0}
+    # Second call sees official notice exists -> does nothing
+    second = seed_official_corpus_if_empty(db_session, corpus_path=corpus_file)
+    assert second == {"inserted": 0, "skipped": 0}
+
+    student_token = _login(client, make_user, "corp-stud@example.com", "s3cret12", "student")
+    admin_token = _login(client, make_user, "corp-admin@example.com", "AdminPass12345678!", "admin")
+    assert client.post("/api/admin/notices/import-corpus", headers=_auth(student_token)).status_code == 403
+    res = client.post("/api/admin/notices/import-corpus", headers=_auth(admin_token))
+    assert res.status_code == 200
+    assert res.json()["inserted"] >= 1

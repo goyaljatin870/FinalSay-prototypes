@@ -30,6 +30,12 @@ with SessionLocal() as db:
     )
 if live_count == 0:
     onboard(apply=True)
+
+from finalsay.services.restore_seed import seed_official_corpus_if_empty
+with SessionLocal() as db:
+    summary = seed_official_corpus_if_empty(db)
+    if summary["inserted"]:
+        print(f"==> Seeded {summary['inserted']} offline official notices into database.")
 PY
 
 PORT="${PORT:-8000}"
