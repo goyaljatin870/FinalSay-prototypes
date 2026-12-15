@@ -227,6 +227,7 @@ export interface InstitutionOut {
   last_successful_created: number
   last_successful_modified: number
   last_successful_unchanged: number
+  latest_notice_created_at?: string | null
   current_notice_count: number
   extracted_count: number
   listing_only_count: number

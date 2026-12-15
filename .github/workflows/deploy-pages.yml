@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     name: Build React PWA
     runs-on: ubuntu-latest
     steps:
@@ -34,13 +35,16 @@ jobs:
         working-directory: apps/web
         run: npm ci --no-fund --no-audit
 
+      - uses: actions/configure-pages@v5
+        id: pages
+
       - name: Build frontend
         working-directory: apps/web
         env:
-          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
-          VITE_BASE_URL: /FinalSay-prototypes/
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          VITE_BASE_URL: ${{ steps.pages.outputs.base_path }}/
         run: |
-          npm run build
+          npm run build:hosted
           for route in login register forgot-password reset-password profile onboarding/college submit history notices alerts reviewer/queue reviewer/benchmark admin/dashboard admin/users admin/sources admin/notices admin/provenance issuer/publish; do
             mkdir -p "dist/$route"
             cp dist/index.html "dist/$route/index.html"
@@ -62,6 +66,3 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
-
-      - name: Report deployment status
-        run: echo "Deployed GitHub Pages frontend to ${{ steps.deployment.outputs.page_url }} using VITE_BASE_URL=/FinalSay-prototypes/ and API ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}" >> "$GITHUB_STEP_SUMMARY"

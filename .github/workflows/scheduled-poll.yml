@@ -12,15 +12,18 @@ jobs:
     steps:
       - name: Wake Azure Container App and trigger due scheduled poll
         env:
-          BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io' }}
+          BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL }}
+          API_URL: ${{ vars.VITE_API_URL }}
           CRON_SECRET: ${{ secrets.FINALSAY_CRON_SECRET }}
         run: |
+          if [ -n "$BACKEND_URL" ]; then API_URL="${BACKEND_URL%/}/api"; fi
+          [[ "$API_URL" == https://*/api ]] || { echo "Configure an HTTPS backend API URL ending in /api"; exit 1; }
           echo "Waking Azure Container App..."
-          curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$BACKEND_URL/api/health/ready"
+          curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$API_URL/health/ready"
           echo ""
           if [ -n "$CRON_SECRET" ]; then
             echo "Triggering synchronous /api/ingest/cron..."
-            curl -fsS --max-time 300 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$BACKEND_URL/api/ingest/cron"
+            curl -fsS --max-time 300 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron"
             echo ""
           else
             echo "FINALSAY_CRON_SECRET not set; container woken for in-process scheduler."

@@ -180,6 +180,7 @@ test.describe('FinalSay Student and Admin Portal E2E', () => {
     await page.getByRole('link', { name: 'Sources' }).click()
     await expect(page).toHaveURL(/\/admin\/sources/)
     await expect(page.getByRole('heading', { name: 'Institution sources' })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Poll configured sources' })).toBeEnabled()
 
     await page.getByRole('link', { name: 'Integrity' }).click()
     await expect(page).toHaveURL(/\/admin\/provenance/)

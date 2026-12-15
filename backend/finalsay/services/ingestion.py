@@ -611,6 +611,7 @@ def fetch_all(
         summary["removed"] += removed
         summary["errors"] += int(error is not None)
         institution_result = {
+            "institution_id": institution.id,
             "slug": adapter.slug,
             "name": adapter.name,
             "found": found,

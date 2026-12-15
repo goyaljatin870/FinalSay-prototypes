@@ -6,11 +6,7 @@
     <script type="text/javascript">
       (function () {
         var loc = window.location;
-        var base =
-          loc.pathname.indexOf('/FinalSay-prototypes/') === 0 ||
-          loc.pathname === '/FinalSay-prototypes'
-            ? '/FinalSay-prototypes/'
-            : '/';
+        var base = '%BASE_URL%';
         try {
           sessionStorage.setItem(
             'finalsay_spa_redirect',

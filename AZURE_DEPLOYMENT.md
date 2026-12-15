@@ -1,6 +1,17 @@
 # FinalSay — Microsoft Azure Deployment Guide
 
-FinalSay runs exclusively on **Microsoft Azure** (Azure Static Web Apps for the React PWA frontend, Azure Container Apps for the FastAPI backend, optional Azure Database for PostgreSQL Flexible Server with SSL, and optional Azure Blob Storage for archived uploads).
+Azure Static Web Apps and GitHub Pages publish separate builds of the React PWA. Both call the same FastAPI service on Azure Container Apps. Production uses PostgreSQL over TLS. Blob Storage is optional.
+
+## GitHub push and deployment
+
+1. In **Settings → Pages**, select **GitHub Actions** as the publishing source. The Pages workflow reads the configured base path, including for a custom domain.
+2. Configure the Actions variables and secrets below. Set `VITE_API_URL` to the public HTTPS base ending in `/api` with no trailing slash. Both frontend builds embed this value.
+3. Configure the existing Container App for production using the backend settings below. Include both frontend origins in `FINALSAY_CORS_ORIGINS`, with no trailing slash or repository path. Set `FINALSAY_PUBLIC_APP_URL` to the canonical frontend base for emailed password-reset links. For Pages, include the repository path.
+4. Give the workflow permission to publish the GHCR package and the Container App permission to pull it. For private GHCR packages, configure registry pull credentials on the Container App. The Azure service principal needs access to update the target Container App.
+5. A push to `main` deploys both frontends. The Azure workflow tests the code, starts the release image with a temporary PostgreSQL database, loads both cached models, publishes the commit-tagged image, updates the Container App, checks backend readiness, then uploads the prebuilt Static Web Apps bundle. The Pages workflow publishes its own project-path build.
+6. On each frontend, open a nested route directly and sign in. Check that both origins can call the API. A successful readiness check establishes database connectivity. Submit a test notice to verify comparison.
+
+For scheduled polling, set the same `FINALSAY_CRON_SECRET` in GitHub Actions secrets and on the Container App. The hourly workflow uses `VITE_API_URL` by default. An existing `FINALSAY_BACKEND_URL` override takes the backend origin without `/api`.
 
 ---
 
@@ -9,13 +20,13 @@ FinalSay runs exclusively on **Microsoft Azure** (Azure Static Web Apps for the 
 ### Backend (Azure Container Apps)
 | Variable | Required | Example / Value | Purpose |
 |---|---|---|---|
-| `PORT` | Yes (auto-set by ACA ingress) | `8000` | Port uvicorn binds to on `0.0.0.0` |
+| `PORT` | Optional (defaults to 8000) | `8000` | Port uvicorn binds to on `0.0.0.0` |
 | `FINALSAY_ENVIRONMENT` | Prod | `production` | Enables strict PostgreSQL, HTTPS CORS, HSTS, and JWT checks |
 | `FINALSAY_DATABASE_URL` | Prod | `postgresql+psycopg2://finalsay_admin:<PASS>@<SERVER>.postgres.database.azure.com:5432/finalsay?sslmode=require` | Azure PostgreSQL Flexible Server URL with SSL (`sqlite:///./finalsay.db` for seeded demo mode) |
 | `FINALSAY_DATABASE_SSL_REQUIRE` | Optional | `true` | Automatically enforced for `*.postgres.database.azure.com` |
 | `FINALSAY_JWT_SECRET` | Prod | 32+ random characters | HS256 JWT signing secret |
-| `FINALSAY_CORS_ORIGINS` | Prod | `https://lemon-grass-09a9c0e00.4.azurestaticapps.net` | Explicit comma-separated HTTPS frontend origins |
-| `FINALSAY_COMPARISON_MODEL` | Yes | `mock` (512MB–1GB) or `semantic` (2GB+ RAM) | Notice verification comparison engine |
+| `FINALSAY_CORS_ORIGINS` | Prod | `https://lemon-grass-09a9c0e00.4.azurestaticapps.net,https://goyaljatin870.github.io` | Explicit comma-separated HTTPS frontend origins |
+| `FINALSAY_COMPARISON_MODEL` | Yes | `semantic` for production | Notice verification comparison engine |
 | `FINALSAY_SCRAPE_INTERVAL_SECONDS` | Prod | `3600` | Background official notice polling interval (seconds) |
 | `FINALSAY_INITIAL_ADMIN_EMAIL` | Optional | `admin@university.edu` | Bootstraps initial admin account on empty DB |
 | `FINALSAY_INITIAL_ADMIN_PASSWORD` | Optional | 16+ characters | Initial admin password |
@@ -27,7 +38,7 @@ FinalSay runs exclusively on **Microsoft Azure** (Azure Static Web Apps for the 
 | Variable / Secret | Where | Example / Value |
 |---|---|---|
 | `vars.VITE_API_URL` | GitHub Actions Variables | `https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api` |
-| `secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00` | GitHub Actions Secrets | Static Web Apps deployment token |
+| `secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00` | GitHub Actions Secrets | Static Web Apps deployment token. New repositories can use `AZURE_STATIC_WEB_APPS_API_TOKEN`. |
 | `secrets.AZURE_CREDENTIALS` | GitHub Actions Secrets | Service principal JSON (`az ad sp create-for-rbac --sdk-auth`) |
 | `vars.AZURE_CONTAINER_APP_NAME` | GitHub Actions Variables | `finalsay-backend` |
 | `vars.AZURE_RESOURCE_GROUP` | GitHub Actions Variables | `rg-finalsay-prod` |
@@ -70,22 +81,22 @@ az containerapp create \
   --name "$ACA_APP" --resource-group "$RG" --environment "$ACA_ENV" \
   --image ghcr.io/<github-owner>/finalsay-prototypes:latest \
   --ingress external --target-port 8000 --min-replicas 1 --max-replicas 3 \
-  --cpu 0.5 --memory 1.0Gi \
+  --cpu 2 --memory 4Gi \
   --secrets jwt-secret="<32_PLUS_CHAR_SECRET>" \
             db-url="postgresql+psycopg2://finalsay_admin:<STRONG_DB_PASSWORD>@${PG_SERVER}.postgres.database.azure.com:5432/finalsay?sslmode=require" \
             blob-conn="$BLOB_CONN" \
   --env-vars PORT=8000 \
              FINALSAY_ENVIRONMENT=production \
-             FINALSAY_COMPARISON_MODEL=mock \
+             FINALSAY_COMPARISON_MODEL=semantic \
              FINALSAY_SCRAPE_INTERVAL_SECONDS=3600 \
-             FINALSAY_CORS_ORIGINS="https://<your-swa-host>.azurestaticapps.net" \
+             FINALSAY_CORS_ORIGINS="https://<your-swa-host>.azurestaticapps.net,https://<github-owner>.github.io" \
              FINALSAY_JWT_SECRET=secretref:jwt-secret \
              FINALSAY_DATABASE_URL=secretref:db-url \
              FINALSAY_AZURE_BLOB_CONNECTION_STRING=secretref:blob-conn \
              FINALSAY_AZURE_BLOB_CONTAINER=finalsay-uploads
 
 # 5. Azure Static Web Apps (Frontend)
-az staticwebapp create --name "$SWA_NAME" --resource-group "$RG" --location "$LOC"
+az staticwebapp create --name "$SWA_NAME" --resource-group "$RG" --location eastasia
 ```
 
 ---

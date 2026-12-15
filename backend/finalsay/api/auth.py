@@ -248,9 +248,9 @@ def _hash_reset_token(raw_token: str) -> str:
 def _send_reset_email(recipient: str, raw_token: str) -> bool:
     """Send password reset instructions via SMTP when configured."""
     settings = get_settings()
-    if not settings.smtp_host:
+    if settings.offline or not settings.smtp_host:
         logger.warning(
-            "Password reset requested for %s, but FINALSAY_SMTP_HOST is not configured; no email sent.",
+            "Password reset requested for %s, but email delivery is disabled.",
             recipient,
         )
         return False

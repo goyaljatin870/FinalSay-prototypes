@@ -9,7 +9,6 @@ test session (no persistent server is involved).
 from __future__ import annotations
 
 import atexit
-import glob
 import os
 import shutil
 import tempfile
@@ -17,16 +16,8 @@ from collections.abc import Iterator
 
 import pytest
 
-# Configure an isolated temp SQLite DB before any finalsay import. We keep the
-# DB under the backend tree (not /tmp, which is wiped between tool invocations).
-_BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-
-# Clean up any stale test dirs from previous aborted runs
-for item in glob.glob(os.path.join(_BACKEND_DIR, "finalsay-test-*")):
-    if os.path.isdir(item):
-        shutil.rmtree(item, ignore_errors=True)
-
-_TMP_DIR = tempfile.mkdtemp(prefix="finalsay-test-", dir=_BACKEND_DIR)
+# Each run owns its temporary database, including when suites run concurrently.
+_TMP_DIR = tempfile.mkdtemp(prefix="finalsay-test-")
 _DB_PATH = os.path.join(_TMP_DIR, "test.db")
 os.environ["FINALSAY_DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
 os.environ["FINALSAY_ENVIRONMENT"] = "development"

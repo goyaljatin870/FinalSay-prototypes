@@ -155,6 +155,30 @@ def _has_transient_source_errors(summary: dict, extraction_summary: dict) -> boo
     )
 
 
+def _failed_institution_ids_for_extraction_skip(summary: dict) -> set[int]:
+    """Return institution IDs whose fetch_all run failed with a transport outage."""
+    failed: set[int] = set()
+    for item in summary.get("institutions", []):
+        if item.get("status") != "error":
+            continue
+        inst_id = item.get("institution_id")
+        if not isinstance(inst_id, int):
+            continue
+        err = str(item.get("error") or "").casefold()
+        if any(marker in err for marker in _TRANSIENT_SOURCE_ERROR_MARKERS):
+            failed.add(inst_id)
+    return failed
+
+
+def _run_document_extraction_refresh(db: Session, summary: dict) -> dict:
+    failed_ids = _failed_institution_ids_for_extraction_skip(summary)
+    if failed_ids:
+        return refresh_unknown_document_extractions(
+            db, per_institution=2, skip_institution_ids=failed_ids
+        )
+    return refresh_unknown_document_extractions(db, per_institution=2)
+
+
 def _persist_document_extraction_errors(
     db: Session, extraction_summary: dict, logger: logging.Logger
 ) -> None:
@@ -379,9 +403,7 @@ def start_background_scrape(interval_seconds: int, logger: logging.Logger) -> bo
             record_schedule_running(db)
             db.commit()
             summary = fetch_all(db, include_fixtures=False, commit_each_source=True)
-            extraction_refresh = refresh_unknown_document_extractions(
-                db, per_institution=2
-            )
+            extraction_refresh = _run_document_extraction_refresh(db, summary)
             _persist_document_extraction_errors(db, extraction_refresh, logger)
             configured = _configured_interval_seconds(interval_seconds)
             record_schedule_result(db, summary, extraction_refresh, configured, logger)
@@ -473,7 +495,7 @@ def run_scheduled_poll_cycle(
         db.commit()
 
         summary = fetch_all(db, include_fixtures=False, commit_each_source=True)
-        extraction_refresh = refresh_unknown_document_extractions(db, per_institution=2)
+        extraction_refresh = _run_document_extraction_refresh(db, summary)
         _persist_document_extraction_errors(db, extraction_refresh, logger)
         interval_seconds = _configured_interval_seconds(interval_seconds)
         if _has_transient_source_errors(summary, extraction_refresh):

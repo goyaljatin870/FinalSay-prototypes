@@ -328,52 +328,58 @@ export default function SourcesPage() {
     <div className="stack">
       <div className="card">
         <h1>Institution sources</h1>
-        <p className="muted">
-          Active, enabled sources poll on backend startup and at the configured
-          interval. You can also poll now. Live adapters use HTTPS, allow-listed
-          hosts, robots rules, bounded downloads, retries and per-host spacing.
-        </p>
-        <form className="row" onSubmit={savePollInterval}>
-          <label>
-            Automatic polling interval
-            <select
-              value={pollInterval}
-              onChange={(ev) => setPollInterval(Number(ev.target.value))}
-              disabled={busy}
-            >
-              <option value={1800}>Every 30 minutes</option>
-              <option value={3600}>Every hour</option>
-              <option value={7200}>Every 2 hours</option>
-              <option value={21600}>Every 6 hours</option>
-            </select>
-          </label>
-          <button type="submit" disabled={busy}>Save interval</button>
-        </form>
-        {schedule && (
-          <p className="muted">
-            {schedule.interval_seconds <= 0 ? (
-              'Automatic polling is paused. Choose an interval and click Save interval to enable scheduled polling.'
-            ) : schedule.status === 'running' ? (
-              `Automatic poll started ${schedule.last_attempted_at ? new Date(schedule.last_attempted_at).toLocaleString() : 'recently'}.`
-            ) : schedule.next_scheduled_at ? (
-              `Next automatic poll: ${new Date(schedule.next_scheduled_at).toLocaleString()}.`
-            ) : (
-              'Automatic poll schedule is waiting for the next cycle.'
+        {schedule?.status === 'offline' ? (
+          <p className="muted">Offline mode uses saved notices. Live source polling is disabled.</p>
+        ) : (
+          <>
+            <p className="muted">
+              Active, enabled sources poll on backend startup and at the configured
+              interval. You can also poll now. Live adapters use HTTPS, allow-listed
+              hosts, robots rules, bounded downloads, retries and per-host spacing.
+            </p>
+            <form className="row" onSubmit={savePollInterval}>
+              <label>
+                Automatic polling interval
+                <select
+                  value={pollInterval}
+                  onChange={(ev) => setPollInterval(Number(ev.target.value))}
+                  disabled={busy}
+                >
+                  <option value={1800}>Every 30 minutes</option>
+                  <option value={3600}>Every hour</option>
+                  <option value={7200}>Every 2 hours</option>
+                  <option value={21600}>Every 6 hours</option>
+                </select>
+              </label>
+              <button type="submit" disabled={busy}>Save interval</button>
+            </form>
+            {schedule && (
+              <p className="muted">
+                {schedule.interval_seconds <= 0 ? (
+                  'Automatic polling is paused. Choose an interval and click Save interval to enable scheduled polling.'
+                ) : schedule.status === 'running' ? (
+                  `Automatic poll started ${schedule.last_attempted_at ? new Date(schedule.last_attempted_at).toLocaleString() : 'recently'}.`
+                ) : schedule.next_scheduled_at ? (
+                  `Next automatic poll: ${new Date(schedule.next_scheduled_at).toLocaleString()}.`
+                ) : (
+                  'Automatic poll schedule is waiting for the next cycle.'
+                )}
+                {schedule.last_completed_at && ` Last completed: ${new Date(schedule.last_completed_at).toLocaleString()}.`}
+              </p>
             )}
-            {schedule.last_completed_at && ` Last completed: ${new Date(schedule.last_completed_at).toLocaleString()}.`}
-          </p>
+            {schedule?.last_error && (
+              <details className="error-details">
+                <summary>Latest poll warnings and errors</summary>
+                <p className="error">{schedule.last_error}</p>
+              </details>
+            )}
+            <div className="row">
+              <button onClick={triggerFetch} disabled={busy || pollingActive || schedule?.status === 'running'}>
+                {busy || pollingActive || schedule?.status === 'running' ? 'Polling sources…' : 'Poll configured sources'}
+              </button>
+            </div>
+          </>
         )}
-        {schedule?.last_error && (
-          <details className="error-details">
-            <summary>Latest poll warnings and errors</summary>
-            <p className="error">{schedule.last_error}</p>
-          </details>
-        )}
-        <div className="row">
-          <button onClick={triggerFetch} disabled={busy || pollingActive || schedule?.status === 'running'}>
-            {busy || pollingActive || schedule?.status === 'running' ? 'Polling sources…' : 'Poll configured sources'}
-          </button>
-        </div>
         {message && <p className="banner banner-ok">{message}</p>}
         {error && <p className="error">{error}</p>}
         {fetchResult && (
@@ -417,7 +423,9 @@ export default function SourcesPage() {
                     <td>
                       {source.last_successful_fetch
                         ? `${new Date(source.last_successful_fetch).toLocaleString()} · ${source.last_successful_created} new, ${source.last_successful_modified} revised, ${source.last_successful_unchanged} unchanged`
-                        : 'No successful poll yet'}
+                        : source.latest_notice_created_at
+                          ? `${latestRun?.status === 'error' ? 'Live poll failed' : 'No live poll in this runtime'} · Corpus synced up to ${new Date(source.latest_notice_created_at).toLocaleDateString()}`
+                          : 'No successful poll yet'}
                     </td>
                     <td>
                       {latestRun ? (

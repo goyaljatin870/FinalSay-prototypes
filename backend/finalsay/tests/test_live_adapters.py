@@ -372,7 +372,7 @@ def test_delhi_drive_pdf_uses_readonly_api_response(monkeypatch):
 
     monkeypatch.setattr(
         config, "get_settings",
-        lambda: types.SimpleNamespace(google_drive_service_account_file="/tmp/reader.json"),
+        lambda: types.SimpleNamespace(live_polling_allowed=True, google_drive_service_account_file="/tmp/reader.json"),
     )
     adapter = DuExaminationAdapter(
         "university-of-delhi", "University of Delhi Examination",
@@ -1185,7 +1185,7 @@ def test_delhi_public_drive_pdf_extracts_and_caches_etag(monkeypatch):
     monkeypatch.setattr(
         config,
         "get_settings",
-        lambda: type("S", (), {"google_drive_service_account_file": None})(),
+        lambda: type("S", (), {"live_polling_allowed": True, "google_drive_service_account_file": None})(),
     )
     adapter = DuExaminationAdapter(
         "university-of-delhi",
@@ -1294,3 +1294,128 @@ def test_generic_scraper_extracts_list_notices_outside_nav(monkeypatch):
     assert notices[0].source_url == "https://custom.edu/circulars/hostel-2026"
     assert "Hostel Allotment Circular 2026" in notices[0].text
     assert adapter.errors == []
+
+
+def test_offline_source_check_stops_before_dns(monkeypatch):
+    from finalsay.config import get_settings
+    import socket
+
+    monkeypatch.setattr(get_settings(), "offline", True)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("Unexpected DNS lookup"))
+    with pytest.raises(SourceFetchError, match="offline mode"):
+        validate_source_url("https://www.thapar.edu/notices", {"www.thapar.edu"})
+
+
+def test_mumbai_datatables_ajax_fetches_recent_and_advances_backfill_offset(monkeypatch):
+    import json
+    from urllib.parse import parse_qs
+    import finalsay.adapters.live as live
+
+    url = "https://mu.ac.in/circular.php"
+    shell_html = (
+        '<html><table id="dataTable"><thead><tr><th>Sr</th></tr></thead><tbody></tbody></table>'
+        "<script>$('#dataTable').DataTable({ serverSide: true, ajax: 'circular_data.php' });</script>"
+        "</html>"
+    ).encode()
+
+    ajax_rows_by_start = {
+        "0": [
+            [
+                1,
+                '<span class="mu-circular-dept">Human Resource</span>',
+                '<div class="mu-circular-title">Recent Circular One</div>',
+                '<span class="mu-circular-code">111111</span>',
+                "15/12/2026",
+                '<a href="admin/upload/circular/recent-1.pdf">View</a>',
+            ]
+        ],
+        "1": [
+            [
+                2,
+                '<span class="mu-circular-dept">Science</span>',
+                '<div class="mu-circular-title">Older Circular Two</div>',
+                '<span class="mu-circular-code">222222</span>',
+                "14/12/2026",
+                '<a href="admin/upload/circular/older-2.pdf">View</a>',
+            ]
+        ],
+    }
+
+    class AjaxClient:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, target, _limit, **_kwargs):
+            self.calls.append(target)
+            if target == url:
+                return target, {"Content-Type": "text/html"}, shell_html
+            if "circular_data.php" in target:
+                start = parse_qs(urlsplit(target).query).get("start", ["0"])[0]
+                return target, {"Content-Type": "application/json"}, json.dumps({
+                    "draw": 1,
+                    "recordsTotal": 50,
+                    "recordsFiltered": 50,
+                    "data": ajax_rows_by_start.get(start, []),
+                }).encode()
+            return target, {"Content-Type": "application/pdf"}, b"%PDF-1.4 fake"
+
+    adapter = MumbaiCircularAdapter("university-of-mumbai", "Mumbai University", url, {"mu.ac.in"})
+    adapter.notice_limit = 1
+    client = AjaxClient()
+    adapter.client = client
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Official Mumbai circular text.")
+
+    notices = adapter.fetch()
+
+    assert {n.external_id for n in notices} == {"mumbai:111111", "mumbai:222222"}
+    assert adapter.backfill_next_cursor == "mumbai-offset:2"
+    assert adapter.backfill_complete is False
+    assert adapter.source_snapshot_complete is False
+    assert adapter.errors == []
+
+
+def test_public_client_caches_robots_failure_and_bounds_timeout_retries(monkeypatch):
+    import finalsay.adapters.live as live
+
+    monkeypatch.setattr(live, "MIN_REQUEST_INTERVAL", 0)
+    monkeypatch.setattr(live.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(live, "_host_is_public", lambda _host: True)
+
+    calls = []
+
+    def timeout_get(url, _max_bytes, *_args):
+        calls.append(url)
+        raise SourceFetchError("request failed: <urlopen error timed out>")
+
+    client = PublicSiteClient({"exam.du.ac.in"})
+    client._single_get = timeout_get
+
+    with pytest.raises(SourceFetchError, match="timed out"):
+        client._get_with_retries("https://exam.du.ac.in/robots.txt", 256_000, "exam.du.ac.in")
+    assert len(calls) == 2
+
+    calls.clear()
+    with pytest.raises(SourceFetchError, match="timed out"):
+        client.get("https://exam.du.ac.in/exam/index.php/notifications", 1000)
+    first_robots_attempts = len(calls)
+    assert first_robots_attempts == 2
+
+    # Second request to the same unreachable host fails immediately from cache.
+    with pytest.raises(SourceFetchError, match="timed out"):
+        client.get("https://exam.du.ac.in/exam/uploads/notice.pdf", 1000)
+    assert len(calls) == first_robots_attempts
+
+
+def test_drive_confirm_form_parser_handles_reordered_input_attributes():
+    from finalsay.adapters.live import _DriveConfirmFormParser
+
+    parser = _DriveConfirmFormParser()
+    parser.feed(
+        '<form id="download-form" action="https://drive.usercontent.google.com/download">'
+        '<input value="file_1" name="id" type="hidden">'
+        '<input name="confirm" type="hidden" value="t">'
+        '<input value="abc-uuid" type="hidden" name="uuid">'
+        "</form>"
+    )
+    assert parser.action == "https://drive.usercontent.google.com/download"
+    assert parser.params == {"id": "file_1", "confirm": "t", "uuid": "abc-uuid"}

@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     )
 
     environment: Literal["development", "production"] = "development"
+    offline: bool = False
+    allow_offline_source_polling: bool = False
+
+    @property
+    def live_polling_allowed(self) -> bool:
+        return not self.offline or self.allow_offline_source_polling
+
     debug: bool = False
     seed_demo_users: bool = False
     trust_proxy_headers: bool = False

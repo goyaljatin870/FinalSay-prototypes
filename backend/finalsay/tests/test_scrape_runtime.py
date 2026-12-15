@@ -390,3 +390,43 @@ def test_postgres_advisory_lock_connection_error_releases_local_mutex(monkeypatc
 
     assert scrape_runtime._SCRAPE_LOCK.acquire(blocking=False) is True
     scrape_runtime._SCRAPE_LOCK.release()
+
+
+def test_scrape_cycle_skips_unreachable_institutions_during_extraction_backfill(monkeypatch):
+    seen_skips = []
+    session = _FakeSession()
+    stop = Event()
+    monkeypatch.setattr(scrape_runtime, "SessionLocal", lambda: session)
+    monkeypatch.setattr(
+        scrape_runtime,
+        "fetch_all",
+        lambda _db, **_kwargs: (
+            stop.set()
+            or {
+                "created": 1,
+                "modified": 0,
+                "skipped": 5,
+                "errors": 1,
+                "institutions": [
+                    {"institution_id": 1, "slug": "vtu", "status": "ok", "error": None},
+                    {
+                        "institution_id": 2,
+                        "slug": "university-of-delhi",
+                        "status": "error",
+                        "error": "SourceFetchError: request failed: <urlopen error timed out>",
+                    },
+                ],
+            }
+        ),
+    )
+
+    def fake_refresh(_db, *, per_institution, skip_institution_ids=None):
+        seen_skips.append((per_institution, skip_institution_ids))
+        return {"stored": 0, "errors": []}
+
+    monkeypatch.setattr(
+        scrape_runtime, "refresh_unknown_document_extractions", fake_refresh
+    )
+    scrape_runtime.scheduled_scrape_loop(stop, 3_600, logging.getLogger("test-skip"))
+
+    assert seen_skips == [(2, {2})]

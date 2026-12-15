@@ -25,6 +25,7 @@ def refresh_unknown_document_extractions(
     *,
     per_institution: int = 2,
     dry_run: bool = False,
+    skip_institution_ids: set[int] | None = None,
 ) -> dict:
     """Re-fetch a bounded number of current unknown documents per live source.
 
@@ -55,6 +56,8 @@ def refresh_unknown_document_extractions(
     ).all()
 
     for institution in institutions:
+        if skip_institution_ids and institution.id in skip_institution_ids:
+            continue
         try:
             adapter = create_live_adapter(institution)
         except Exception as exc:  # noqa: BLE001 - report and continue other sources

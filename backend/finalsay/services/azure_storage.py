@@ -41,7 +41,7 @@ def upload_submission_artifact(
     """
     settings = get_settings()
     conn_str = (settings.azure_blob_connection_string or "").strip()
-    if not conn_str:
+    if settings.offline or not conn_str:
         return None
 
     ext = {

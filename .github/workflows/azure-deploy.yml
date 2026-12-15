@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: azure-deploy-${{ github.ref }}
@@ -84,14 +83,31 @@ jobs:
         working-directory: apps/web
         env:
           VITE_BASE_URL: "/"
-          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
-        run: npm run build
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        run: |
+          npm run build:hosted
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: azure-web
+          path: apps/web/dist
+          if-no-files-found: error
 
   deploy-azure:
     name: Build Container & Deploy to Azure
     needs: [test-backend, test-frontend-and-e2e]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: finalsay
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -109,62 +125,62 @@ jobs:
           echo "name=ghcr.io/${REPO_LOWER}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
           echo "latest=ghcr.io/${REPO_LOWER}:latest" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push Azure Container image
+      - name: Build Azure Container image
         uses: docker/build-push-action@v5
         with:
           context: .
           file: ./Dockerfile
-          push: true
+          load: true
           build-args: |
-            INSTALL_ML=false
+            INSTALL_ML=true
+            DEFAULT_COMPARISON_MODEL=semantic
           tags: |
             ${{ steps.img.outputs.name }}
             ${{ steps.img.outputs.latest }}
 
-      - name: Check Azure credentials
-        id: azure_check
+      - name: Verify production startup against PostgreSQL
         env:
-          SWA_TOKEN: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00 }}
-          CREDS: ${{ secrets.AZURE_CREDENTIALS }}
-          APP: ${{ vars.AZURE_CONTAINER_APP_NAME }}
-          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
-        run: |
-          if [ -z "$SWA_TOKEN" ]; then
-            echo "swa_ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "swa_ready=true" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -z "$CREDS" ] || [ -z "$APP" ] || [ -z "$RG" ]; then
-            echo "aca_ready=false" >> "$GITHUB_OUTPUT"
-            echo "Azure Container Apps rollout skipped: set AZURE_CREDENTIALS, AZURE_CONTAINER_APP_NAME, AZURE_RESOURCE_GROUP." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "aca_ready=true" >> "$GITHUB_OUTPUT"
-          fi
+          IMAGE: ${{ steps.img.outputs.name }}
+          TEST_NETWORK: ${{ job.services.postgres.network }}
+        run: bash scripts/check-production-image.sh
 
-      - name: Deploy Frontend to Azure Static Web Apps
-        if: steps.azure_check.outputs.swa_ready == 'true'
-        uses: Azure/static-web-apps-deploy@v1
-        with:
-          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00 }}
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          action: upload
-          app_location: apps/web
-          output_location: dist
+      - name: Publish verified image
         env:
-          VITE_BASE_URL: "/"
-          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api' }}
+          IMAGE: ${{ steps.img.outputs.name }}
+          LATEST: ${{ steps.img.outputs.latest }}
+        run: |
+          docker push "$IMAGE"
+          docker push "$LATEST"
 
       - name: Log in to Azure
-        if: steps.azure_check.outputs.aca_ready == 'true'
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
       - name: Deploy Backend to Azure Container Apps
-        if: steps.azure_check.outputs.aca_ready == 'true'
         uses: azure/container-apps-deploy-action@v2
         with:
           imageToDeploy: ${{ steps.img.outputs.name }}
           containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME }}
           resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP }}
           targetPort: 8000
+
+      - name: Check backend readiness
+        env:
+          API_URL: ${{ vars.VITE_API_URL }}
+        run: curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 30 "$API_URL/health/ready"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: azure-web
+          path: apps/web/dist
+
+      - name: Deploy tested frontend to Azure Static Web Apps
+        uses: Azure/static-web-apps-deploy@v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN || secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_LEMON_GRASS_09A9C0E00 }}
+          action: upload
+          app_location: apps/web/dist
+          output_location: ''
+          skip_app_build: true
+          skip_api_build: true

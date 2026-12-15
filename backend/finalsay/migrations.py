@@ -84,6 +84,20 @@ def run_migrations(engine: Engine) -> None:
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
     with engine.begin() as connection:
+        # PostgreSQL enforces VARCHAR widths. Preserve complete imported links
+        # and deadline text when upgrading earlier databases.
+        if engine.dialect.name == "postgresql":
+            for table, names in (
+                ("notice", {"deadline", "source_url"}),
+                ("notice_document_extraction", {"source_url"}),
+            ):
+                if table in existing_tables:
+                    for column in inspect(connection).get_columns(table):
+                        name = column["name"]
+                        if name in names and getattr(column["type"], "length", None):
+                            connection.exec_driver_sql(
+                                f'ALTER TABLE "{table}" ALTER COLUMN "{name}" TYPE TEXT'
+                            )
         for table, columns in _COLUMNS.items():
             if table not in existing_tables:
                 continue

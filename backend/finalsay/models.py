@@ -165,11 +165,11 @@ class Notice(Base):
     published_on: Mapped[date | None] = mapped_column(Date)
     issuer: Mapped[str | None] = mapped_column(String(300))
     notice_date: Mapped[str | None] = mapped_column(String(64))
-    deadline: Mapped[str | None] = mapped_column(String(64))
+    deadline: Mapped[str | None] = mapped_column(Text)
     audience: Mapped[str | None] = mapped_column(String(300))
     action: Mapped[str | None] = mapped_column(Text)
     redacted_text: Mapped[str | None] = mapped_column(Text)
-    source_url: Mapped[str | None] = mapped_column(String(500))
+    source_url: Mapped[str | None] = mapped_column(Text)
     source_key: Mapped[str | None] = mapped_column(String(500), index=True)
     source_document_url: Mapped[str | None] = mapped_column(String(1_000))
     source_etag: Mapped[str | None] = mapped_column(String(500))
@@ -308,7 +308,7 @@ class NoticeDocumentExtraction(Base):
     notice_id: Mapped[int] = mapped_column(
         ForeignKey("notice.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    source_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
     extracted_text: Mapped[str] = mapped_column(Text, nullable=False)
     extracted_text_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     extraction_quality: Mapped[str] = mapped_column(String(24), nullable=False)

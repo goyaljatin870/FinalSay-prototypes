@@ -340,6 +340,11 @@ def get_submission_result(
     )
 
 
+def _require_live_polling() -> None:
+    if not get_settings().live_polling_allowed:
+        raise HTTPException(status_code=503, detail="Live polling is disabled in offline mode")
+
+
 @router.post(
     "/fetch",
     response_model=FetchResponse,
@@ -347,6 +352,7 @@ def get_submission_result(
 )
 def fetch(db: Session = Depends(get_db)) -> FetchResponse:
     """Run all adapters and upsert official notices by content hash (idempotent)."""
+    _require_live_polling()
     from finalsay.services.scrape_runtime import (
         _configured_interval_seconds,
         acquire_scrape_slot,
@@ -393,6 +399,7 @@ def fetch(db: Session = Depends(get_db)) -> FetchResponse:
 )
 def fetch_start() -> dict[str, object]:
     """Start polling all configured sources in the background and return immediately."""
+    _require_live_polling()
     from finalsay.services.scrape_runtime import (
         _configured_interval_seconds,
         start_background_scrape,
@@ -418,6 +425,8 @@ def get_scrape_schedule(db: Session = Depends(get_db)) -> ScrapeScheduleOut:
     """Return the persistent interval and the durable scheduler state."""
     from finalsay.services.scrape_runtime import is_scrape_running
 
+    if not get_settings().live_polling_allowed:
+        return ScrapeScheduleOut(interval_seconds=0, status="offline")
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
     interval = get_settings().scrape_interval_seconds
     if setting is not None:
@@ -450,6 +459,7 @@ def set_scrape_schedule(
     db: Session = Depends(get_db),
 ) -> ScrapeScheduleOut:
     """Persist an interval and reschedule the durable poll job."""
+    _require_live_polling()
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
     previous_interval = get_settings().scrape_interval_seconds
     if setting is None:
@@ -528,6 +538,7 @@ def trigger_scheduled_cron_poll(
                 detail="Admin authorization required.",
             )
 
+    _require_live_polling()
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
     interval = settings.scrape_interval_seconds
     if setting is not None:
@@ -550,13 +561,14 @@ def _institution_out(
     source: Institution,
     *,
     quality_counts: dict[str, int] | None = None,
+    latest_notice_created_at: object | None = None,
     progress: ScrapeProgress | None = None,
     latest_success: ScrapeRun | None = None,
     prefetched: bool = False,
 ) -> dict:
     if quality_counts is None:
         rows = db.execute(
-            select(Notice.extraction_quality, func.count())
+            select(Notice.extraction_quality, func.count(), func.max(Notice.created_at))
             .where(
                 Notice.kind == "official",
                 Notice.is_current.is_(True),
@@ -564,7 +576,11 @@ def _institution_out(
             )
             .group_by(Notice.extraction_quality)
         ).all()
-        source_quality = {(quality or "unknown"): int(count) for quality, count in rows}
+        source_quality = {(quality or "unknown"): int(count) for quality, count, _max_dt in rows}
+        latest_notice_created_at = max(
+            (max_dt for _q, _c, max_dt in rows if max_dt is not None),
+            default=None,
+        )
     else:
         source_quality = quality_counts
     if not prefetched:
@@ -593,6 +609,7 @@ def _institution_out(
         "last_successful_created": latest_success.created if latest_success else 0,
         "last_successful_modified": latest_success.modified if latest_success else 0,
         "last_successful_unchanged": latest_success.unchanged if latest_success else 0,
+        "latest_notice_created_at": latest_notice_created_at,
         "current_notice_count": sum(source_quality.values()),
         "extracted_count": source_quality.get("extracted", 0),
         "listing_only_count": source_quality.get("listing_only", 0),
@@ -616,7 +633,12 @@ def list_sources(
         query = query.where(Institution.active.is_(True))
     sources = list(db.scalars(query).all())
     quality_rows = db.execute(
-        select(Notice.institution_id, Notice.extraction_quality, func.count())
+        select(
+            Notice.institution_id,
+            Notice.extraction_quality,
+            func.count(),
+            func.max(Notice.created_at),
+        )
         .where(
             Notice.kind == "official",
             Notice.is_current.is_(True),
@@ -625,9 +647,14 @@ def list_sources(
         .group_by(Notice.institution_id, Notice.extraction_quality)
     ).all()
     quality_counts: dict[int, dict[str, int]] = {}
-    for institution_id, quality, count in quality_rows:
+    latest_notice_dates: dict[int, object] = {}
+    for institution_id, quality, count, max_created_at in quality_rows:
         counts = quality_counts.setdefault(institution_id, {})
         counts[quality or "unknown"] = int(count)
+        if max_created_at is not None:
+            previous = latest_notice_dates.get(institution_id)
+            if previous is None or max_created_at > previous:
+                latest_notice_dates[institution_id] = max_created_at
 
     source_ids = [source.id for source in sources]
     progress_map: dict[int, ScrapeProgress] = {}
@@ -654,6 +681,7 @@ def list_sources(
             db,
             source,
             quality_counts=quality_counts.get(source.id, {}),
+            latest_notice_created_at=latest_notice_dates.get(source.id),
             progress=progress_map.get(source.id),
             latest_success=latest_success_map.get(source.id),
             prefetched=True,

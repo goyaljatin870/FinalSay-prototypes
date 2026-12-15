@@ -15,6 +15,7 @@ pillow
 pytesseract
 PyMuPDF>=1.24,<2
 google-auth[requests]>=2.35,<3
+azure-storage-blob>=12,<13
 python-dateutil
 scikit-learn
 numpy

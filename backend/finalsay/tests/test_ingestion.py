@@ -1905,3 +1905,38 @@ def test_upsert_official_does_not_reversion_when_extracted_fields_hit_clip_limit
     assert outcome2 == "unchanged"
     assert first.id == second.id
     assert first.version_no == 1
+
+
+def test_source_listing_exposes_latest_notice_date_without_live_scrape_run(
+    client: TestClient, make_user, db_session
+):
+    admin = _token(client, make_user, "corpus-source-admin@example.com", "s3cret12", "admin")
+    inst = Institution(
+        name="Seeded Official University",
+        slug="seeded-official-uni",
+        source_url="https://vtu.ac.in/category/examination/",
+        scrape_type="vtu_examination",
+        active=True,
+        scrape_enabled=True,
+    )
+    db_session.add(inst)
+    db_session.flush()
+    db_session.add(
+        Notice(
+            institution_id=inst.id,
+            kind="official",
+            title="Seeded Circular",
+            redacted_text="Seeded circular body dated 02 December 2026.",
+            extraction_quality="extracted",
+            is_current=True,
+            created_at=datetime(2026, 12, 2, 6, 0, 0),
+        )
+    )
+    db_session.commit()
+
+    listed = client.get("/api/ingest/sources", headers=_auth(admin))
+    assert listed.status_code == 200
+    row = next(item for item in listed.json() if item["slug"] == "seeded-official-uni")
+    assert row["last_successful_fetch"] is None
+    assert row["latest_notice_created_at"].startswith("2026-12-02T06:00:00")
+    assert row["current_notice_count"] == 1

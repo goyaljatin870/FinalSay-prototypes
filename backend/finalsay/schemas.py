@@ -504,6 +504,7 @@ class InstitutionOut(BaseModel):
     last_successful_created: int = 0
     last_successful_modified: int = 0
     last_successful_unchanged: int = 0
+    latest_notice_created_at: UtcDatetime | None = None
     current_notice_count: int = 0
     extracted_count: int = 0
     listing_only_count: int = 0

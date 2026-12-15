@@ -50,8 +50,9 @@ def create_app() -> FastAPI:
         from finalsay.models import ApplicationSetting
         from finalsay.services.scrape_runtime import ensure_scheduler_started
 
-        interval = settings.scrape_interval_seconds
-        if settings.enable_background_scheduler:
+        interval = 0
+        if settings.enable_background_scheduler and settings.live_polling_allowed:
+            interval = settings.scrape_interval_seconds
             with SessionLocal() as db:
                 setting = db.get(ApplicationSetting, "scrape_interval_seconds")
                 if setting is not None:

@@ -25,6 +25,17 @@ flowchart LR
 
 ## Try the local demo
 
+### Run offline on Windows
+
+With the backend virtual environment and web dependencies installed, run
+`start-local.bat` from the project folder. It opens the app at
+<http://127.0.0.1:5173/> after the local API and SQLite database are ready.
+The launcher uses the existing notice database, the rule-based comparison model
+and local provenance records. The local scheduler checks university sites hourly by default, honors the
+saved admin interval, and retries transient connection failures. Saved notices
+remain available during disconnections. External delivery stays disabled.
+Press Ctrl+C in the launcher window to stop both services.
+
 ### Requirements
 
 - Python 3.11
@@ -268,9 +279,10 @@ ignored local `.env` file. Never commit database credentials.
 
 ## Microsoft Azure Deployment
 
-FinalSay is configured exclusively for **Microsoft Azure** production hosting:
+Azure Static Web Apps and GitHub Pages serve the frontend. Both use the same Azure Container Apps API.
 
 - **Frontend PWA**: Azure Static Web Apps (`apps/web/dist` with CSP/HSTS headers in `apps/web/public/staticwebapp.config.json`)
+- **GitHub Pages** serves the PWA under the base path reported by GitHub Pages.
 - **Backend API**: Azure Container Apps (`Dockerfile` running uvicorn on `0.0.0.0:$PORT`, GZip compression, `/health` and `/api/health/ready`)
 - **Database**: Azure Database for PostgreSQL Flexible Server with automatic `sslmode=require` (SQLite is for local/CI demos only)
 - **File Uploads**: Optional persistent upload archival in Azure Blob Storage (`FINALSAY_AZURE_BLOB_CONNECTION_STRING`)

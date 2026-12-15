@@ -19,18 +19,12 @@ RUN if [ "$INSTALL_ML" = "true" ]; then \
       && pip install --no-cache-dir -r requirements-ml.txt; \
     fi
 
-COPY backend/ ./
-COPY scripts/docker-entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
-
-# Runtime image contains live application code only; synthetic benchmark data,
-# fixture-backed fictional adapters, and test modules are excluded by
-# .dockerignore.
 ENV HF_HOME=/opt/finalsay/hf-cache
 RUN useradd --create-home --uid 1000 finalsay \
     && mkdir -p "$HF_HOME" \
-    && chown -R finalsay:finalsay /app "$HF_HOME"
+    && chown finalsay:finalsay /app "$HF_HOME"
 USER finalsay
+COPY --chown=finalsay:finalsay backend/finalsay/config.py ./finalsay/config.py
 
 # Bake the configured embedding and NLI artifacts when INSTALL_ML=true so
 # offline inference requires no runtime Hugging Face downloads.
@@ -38,8 +32,13 @@ RUN if [ "$INSTALL_ML" = "true" ]; then \
       HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 python -c "from finalsay.config import get_settings; from sentence_transformers import CrossEncoder, SentenceTransformer; s = get_settings(); SentenceTransformer(s.semantic_embedding_model, device='cpu'); CrossEncoder(s.semantic_nli_model, device='cpu', max_length=512)"; \
     fi
 
+# Keep the model cache layer reusable across application-only releases.
+COPY --chown=finalsay:finalsay backend/ ./
+COPY --chmod=755 scripts/docker-entrypoint.sh /entrypoint.sh
+
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-ENV FINALSAY_COMPARISON_MODEL=mock
+ARG DEFAULT_COMPARISON_MODEL=mock
+ENV FINALSAY_COMPARISON_MODEL=${DEFAULT_COMPARISON_MODEL}
 ENV FINALSAY_SCRAPE_INTERVAL_SECONDS=3600
 
 EXPOSE 8000

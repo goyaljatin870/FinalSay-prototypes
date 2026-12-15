@@ -50,6 +50,7 @@ export default defineConfig({
   ],
   build: {
     sourcemap: false,
+    rollupOptions: { input: ['index.html', '404.html'] },
   },
   server: {
     port: 5173,

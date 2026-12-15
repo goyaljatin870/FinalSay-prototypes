@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunspl
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 from finalsay.adapters.base import InstitutionAdapter, RawNotice
+from finalsay import config
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -38,6 +39,7 @@ MAX_REQUEST_ATTEMPTS = 3
 MIN_REQUEST_INTERVAL = 0.5
 MAX_RESPONSE_SECONDS = 45
 MAX_PDF_RESPONSE_SECONDS = 90
+MAX_CONNECT_RESPONSE_SECONDS = 18
 RESPONSE_CHUNK_BYTES = 64 * 1024
 DEFAULT_REQUEST_TIMEOUT = 45
 DNS_LOOKUP_TIMEOUT_SECONDS = 5
@@ -129,6 +131,8 @@ def _read_bounded_response(
 
 
 def _host_is_public(host: str) -> bool:
+    if not config.get_settings().live_polling_allowed:
+        raise SourceFetchError("Live sources are unavailable in offline mode")
     if not host or host.lower() in {"localhost", "localhost.localdomain"}:
         return False
     try:
@@ -142,7 +146,7 @@ def _host_is_public(host: str) -> bool:
         resolved = Event()
         result: list[object] = []
 
-        def resolve(host_name: str = host) -> None:
+        def resolve(host_name: str = host, result=result, resolved=resolved) -> None:
             try:
                 result.append(socket.getaddrinfo(host_name, 443, type=socket.SOCK_STREAM))
             except OSError as exc:
@@ -204,6 +208,7 @@ class PublicSiteClient:
         self.allowed_hosts = allowed_hosts
         self.user_agent = user_agent
         self._robots: dict[str, tuple[bool, object | None]] = {}
+        self._robots_errors: dict[str, str] = {}
         self._last_request: dict[str, float] = {}
         self._validated_hosts: dict[str, float] = {}
         self._opener = build_opener(
@@ -246,7 +251,12 @@ class PublicSiteClient:
             method="GET",
         )
         try:
-            response = self._opener.open(request, timeout=MAX_RESPONSE_SECONDS)
+            open_timeout = (
+                MAX_CONNECT_RESPONSE_SECONDS
+                if max_bytes < 5_000_000
+                else MAX_RESPONSE_SECONDS
+            )
+            response = self._opener.open(request, timeout=open_timeout)
         except HTTPError as exc:
             with exc:
                 return exc.code, exc.headers, exc.read(4096)
@@ -289,8 +299,10 @@ class PublicSiteClient:
                     )
             except SourceFetchError as exc:
                 # Size-limit and validation errors are deterministic and must
-                # not trigger another download.
-                if not str(exc).startswith("request failed") or attempt + 1 == MAX_REQUEST_ATTEMPTS:
+                # not trigger another download. Timeout failures use one fast
+                # retry so unreachable hosts do not stall an entire poll cycle.
+                max_attempts = 2 if "timed out" in str(exc).lower() else MAX_REQUEST_ATTEMPTS
+                if not str(exc).startswith("request failed") or attempt + 1 >= max_attempts:
                     raise
                 delay = min(2.0, 0.5 * (2**attempt))
                 time.sleep(delay)
@@ -306,11 +318,18 @@ class PublicSiteClient:
         raise AssertionError("retry loop exited unexpectedly")
 
     def _robots_allows(self, url: str, host: str) -> bool:
+        cached_error = self._robots_errors.get(host)
+        if cached_error is not None:
+            raise SourceFetchError(cached_error)
         cached = self._robots.get(host)
         if cached is None:
             robots_url = f"https://{host}/robots.txt"
             current = robots_url
-            status, headers, body = self._get_with_retries(current, 256_000, host)
+            try:
+                status, headers, body = self._get_with_retries(current, 256_000, host)
+            except SourceFetchError as exc:
+                self._robots_errors[host] = str(exc)
+                raise
             for _ in range(3):
                 if status not in (301, 302, 303, 307, 308):
                     break
@@ -615,6 +634,61 @@ class _VtuAttachments(HTMLParser):
             self._inside = False
 
 
+class _DriveConfirmFormParser(HTMLParser):
+    """Extract download confirmation form action and hidden inputs cleanly."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.action: str | None = None
+        self.params: dict[str, str] = {}
+        self._in_form = False
+
+    def handle_starttag(self, tag: str, attrs):  # noqa: ANN001
+        attrs_map = dict(attrs)
+        lower = tag.lower()
+        if lower == "form":
+            action = (attrs_map.get("action") or "").strip()
+            if action:
+                self.action = action
+                self.params = {}
+                self._in_form = True
+        elif self._in_form and lower == "input":
+            if (attrs_map.get("type") or "").strip().lower() == "hidden":
+                name = (attrs_map.get("name") or "").strip()
+                if name:
+                    self.params[name] = attrs_map.get("value") or ""
+
+    def handle_endtag(self, tag: str):
+        if tag.lower() == "form" and self._in_form:
+            self._in_form = False
+
+
+class _MumbaiHtmlFragmentParser(HTMLParser):
+    """Extract clean text and anchor hrefs from a Mumbai DataTables HTML cell."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text_parts: list[str] = []
+        self.links: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs):  # noqa: ANN001
+        if tag.lower() == "a":
+            href = (dict(attrs).get("href") or "").strip()
+            if href:
+                self.links.append(href)
+
+    def handle_data(self, data: str):
+        clean = " ".join(data.split())
+        if clean:
+            self.text_parts.append(clean)
+
+
+def _strip_html_fragment(fragment: object) -> tuple[str, list[str]]:
+    parser = _MumbaiHtmlFragmentParser()
+    parser.feed(str(fragment or ""))
+    return " ".join(parser.text_parts).strip(), parser.links
+
+
 class _MumbaiCircularRows(HTMLParser):
     """Extract structured circular-table fields from Mumbai's public register."""
 
@@ -861,31 +935,22 @@ class _LiveAdapter(InstitutionAdapter):
         file_id = self._drive_file_id(url)
         if self.slug != "university-of-delhi" or not file_id:
             return None
-        from finalsay.config import get_settings
+        if not config.get_settings().live_polling_allowed:
+            raise SourceFetchError("Live sources are unavailable in offline mode")
 
         validators = self.document_validators.get(url, {})
-        credential_file = get_settings().google_drive_service_account_file
+        credential_file = config.get_settings().google_drive_service_account_file
         if not credential_file:
             try:
                 public_target = f"https://drive.google.com/uc?export=download&id={file_id}"
                 headers, data = self._public_drive_get(public_target, validators)
                 if not data.startswith(b"%PDF-") and b"%PDF-" not in data[:1024]:
                     body_text = data.decode("utf-8", "replace")
-                    action_match = re.search(
-                        r'<form[^>]+action="([^"]+)"', body_text, re.IGNORECASE
-                    )
-                    if action_match:
-                        action_url = html.unescape(action_match.group(1))
-                        params = dict(
-                            re.findall(
-                                r'<input[^>]+type="hidden"[^>]+name="([^"]+)"[^>]+value="([^"]*)"',
-                                body_text,
-                                re.IGNORECASE,
-                            )
-                        )
-                        if action_url and params:
-                            confirm_url = f"{action_url}?{urlencode(params)}"
-                            headers, data = self._public_drive_get(confirm_url, {})
+                    form_parser = _DriveConfirmFormParser()
+                    form_parser.feed(body_text)
+                    if form_parser.action and form_parser.params:
+                        confirm_url = f"{form_parser.action}?{urlencode(form_parser.params)}"
+                        headers, data = self._public_drive_get(confirm_url, {})
                 if not data or (not data.startswith(b"%PDF-") and b"%PDF-" not in data[:1024]):
                     raise SourceFetchError("Google Drive response was not a readable PDF")
                 return self._build_drive_raw_notice(
@@ -1844,48 +1909,163 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
 
     notice_limit = 10
 
+    @staticmethod
+    def _parse_ajax_rows(data_rows: object) -> list[tuple[str, str, str, str, str]]:
+        parsed_rows: list[tuple[str, str, str, str, str]] = []
+        if not isinstance(data_rows, list):
+            return parsed_rows
+        for row in data_rows:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            department, _ = _strip_html_fragment(row[1])
+            title, _ = _strip_html_fragment(row[2])
+            circular_code, _ = _strip_html_fragment(row[3])
+            date_text, _ = _strip_html_fragment(row[4])
+            _link_text, links = _strip_html_fragment(row[5])
+            if not circular_code or not title or not links:
+                continue
+            if circular_code.lower() in {"unique code", "code"}:
+                continue
+            chosen_link = next(
+                (link for link in reversed(links) if ".pdf" in link.lower()),
+                links[-1],
+            )
+            parsed_rows.append((chosen_link, title, circular_code, date_text, department))
+        return parsed_rows
+
+    def _fetch_ajax_slice(
+        self,
+        ajax_url: str,
+        *,
+        start: int = 0,
+        length: int = 10,
+        search_value: str = "",
+    ) -> tuple[int, list[tuple[str, str, str, str, str]]]:
+        params: dict[str, object] = {
+            "draw": 1,
+            "start": max(0, start),
+            "length": max(1, length),
+            "order[0][column]": 0,
+            "order[0][dir]": "desc",
+        }
+        if search_value:
+            params["search[value]"] = search_value
+        separator = "&" if "?" in ajax_url else "?"
+        target = f"{ajax_url}{separator}{urlencode(params)}"
+        _url, _headers, json_bytes = self.client.get(
+            target,
+            MAX_JSON_BYTES,
+            request_headers={"X-Requested-With": "XMLHttpRequest"},
+        )
+        payload = json.loads(json_bytes.decode("utf-8", "replace"))
+        if not isinstance(payload, dict):
+            return 0, []
+        total = int(payload.get("recordsTotal") or 0)
+        return total, self._parse_ajax_rows(payload.get("data"))
+
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
+        self.not_modified_count = 0
+        self.source_listing_count = 0
         final_url, _headers, body = self.client.get(self.source_url, MAX_HTML_BYTES)
+        html_text = body.decode("utf-8", "replace")
         parser = _MumbaiCircularRows()
-        parser.feed(body.decode("utf-8", "replace"))
-        self.source_snapshot_keys = {f"mumbai:{item[2]}" for item in parser.items}
-        # This endpoint returns the complete circular register in one table.
-        # An empty parse is treated as an unknown page shape, never as proof
-        # that every previously collected circular was removed.
-        self.source_snapshot_complete = bool(parser.items)
-        notices: list[RawNotice] = []
-        recent_items = parser.items[:self.notice_limit]
-        cursor = self.backfill_cursor
-        backfill_start = self.notice_limit
-        cursor_error = False
-        if cursor and cursor.startswith("mumbai-code:"):
-            code = cursor.removeprefix("mumbai-code:")
-            cursor_index = next(
-                (index for index, item in enumerate(parser.items) if item[2] == code),
-                None,
-            )
-            if cursor_index is None:
-                # The portal periodically removes old circular rows. A missing
-                # checkpoint must not pin backfill forever: restart from the
-                # first historical row still present after the latest window.
-                # Stable external IDs make replay idempotent in the database.
-                backfill_start = self.notice_limit
-            else:
-                backfill_start = cursor_index + 1
-        elif cursor and cursor.isdigit():
-            # Migrate previously persisted row-offset cursors once by replacing
-            # them with the final code selected by this batch below.
-            backfill_start = int(cursor)
-        elif cursor:
-            self.errors.append(f"unsupported Mumbai backfill cursor: {cursor[:80]}")
-            backfill_start = len(parser.items)
-            cursor_error = True
-        historical_items = (
-            parser.items[backfill_start : backfill_start + self.notice_limit]
-            if not self.backfill_complete and not cursor_error
-            else []
+        parser.feed(html_text)
+        records_total = 0
+        ajax_match = re.search(
+            r"""ajax\s*:\s*['"]([^'"]+)['"]""", html_text, re.IGNORECASE
         )
+        ajax_mode = False
+        parsed_items = list(parser.items)
+        recent_items: list[tuple[str, str, str, str, str]] = []
+        historical_items: list[tuple[str, str, str, str, str]] = []
+        cursor = self.backfill_cursor
+        cursor_error = False
+        backfill_start = self.notice_limit
+
+        if not parsed_items and ajax_match:
+            ajax_url = urljoin(final_url, html.unescape(ajax_match.group(1).strip()))
+            if urlsplit(ajax_url).hostname not in MUMBAI_HOSTS:
+                raise SourceFetchError("Mumbai circular AJAX endpoint is outside the allowed host list")
+            ajax_mode = True
+            records_total, recent_items = self._fetch_ajax_slice(
+                ajax_url, start=0, length=self.notice_limit
+            )
+            parsed_items = list(recent_items)
+            if not self.backfill_complete:
+                if cursor and cursor.startswith("mumbai-offset:"):
+                    raw_offset = cursor.removeprefix("mumbai-offset:")
+                    if raw_offset.isdigit():
+                        backfill_start = max(self.notice_limit, int(raw_offset))
+                    else:
+                        self.errors.append(f"unsupported Mumbai backfill cursor: {cursor[:80]}")
+                        cursor_error = True
+                elif cursor and cursor.startswith("mumbai-code:"):
+                    code = cursor.removeprefix("mumbai-code:")
+                    _filtered_total, matches = self._fetch_ajax_slice(
+                        ajax_url, start=0, length=1, search_value=code
+                    )
+                    # Circulars disappear or filter cleanly; also check row index when present.
+                    if matches:
+                        # Scan one page around recent items first; otherwise look up row order or continue from notice_limit.
+                        idx = next(
+                            (i for i, item in enumerate(recent_items) if item[2] == code),
+                            None,
+                        )
+                        backfill_start = idx + 1 if idx is not None else self.notice_limit
+                    else:
+                        backfill_start = self.notice_limit
+                elif cursor and cursor.isdigit():
+                    backfill_start = max(self.notice_limit, int(cursor))
+                elif cursor:
+                    self.errors.append(f"unsupported Mumbai backfill cursor: {cursor[:80]}")
+                    cursor_error = True
+                if not cursor_error and (records_total == 0 or backfill_start < records_total):
+                    total_hist, historical_items = self._fetch_ajax_slice(
+                        ajax_url, start=backfill_start, length=self.notice_limit
+                    )
+                    records_total = max(records_total, total_hist)
+            self.source_snapshot_keys = {f"mumbai:{item[2]}" for item in (recent_items + historical_items)}
+            # Bounded AJAX slices do not represent the entire register (6000+ rows).
+            self.source_snapshot_complete = bool(
+                records_total and len(self.source_snapshot_keys) >= records_total
+            )
+        else:
+            self.source_snapshot_keys = {f"mumbai:{item[2]}" for item in parsed_items}
+            # This endpoint returns the complete circular register in one table.
+            # An empty parse is treated as an unknown page shape, never as proof
+            # that every previously collected circular was removed.
+            self.source_snapshot_complete = bool(parsed_items)
+            recent_items = parsed_items[:self.notice_limit]
+            if cursor and cursor.startswith("mumbai-code:"):
+                code = cursor.removeprefix("mumbai-code:")
+                cursor_index = next(
+                    (index for index, item in enumerate(parsed_items) if item[2] == code),
+                    None,
+                )
+                if cursor_index is None:
+                    # The portal periodically removes old circular rows. A missing
+                    # checkpoint must not pin backfill forever: restart from the
+                    # first historical row still present after the latest window.
+                    # Stable external IDs make replay idempotent in the database.
+                    backfill_start = self.notice_limit
+                else:
+                    backfill_start = cursor_index + 1
+            elif cursor and cursor.isdigit():
+                # Migrate previously persisted row-offset cursors once by replacing
+                # them with the final code selected by this batch below.
+                backfill_start = int(cursor)
+            elif cursor:
+                self.errors.append(f"unsupported Mumbai backfill cursor: {cursor[:80]}")
+                backfill_start = len(parsed_items)
+                cursor_error = True
+            historical_items = (
+                parsed_items[backfill_start : backfill_start + self.notice_limit]
+                if not self.backfill_complete and not cursor_error
+                else []
+            )
+
+        notices: list[RawNotice] = []
         selected_items = recent_items + historical_items
         deduped_items: list[tuple[str, str, str, str, str]] = []
         seen_codes: set[str] = set()
@@ -1896,10 +2076,20 @@ class MumbaiCircularAdapter(_PaginatedCatalogAdapter):
             deduped_items.append(item)
         if cursor_error:
             self.backfill_next_cursor = cursor
+        elif ajax_mode:
+            if not self.backfill_complete and historical_items:
+                next_offset = backfill_start + len(historical_items)
+                self.backfill_complete = bool(records_total and next_offset >= records_total)
+                self.backfill_next_cursor = None if self.backfill_complete else f"mumbai-offset:{next_offset}"
+            elif not self.backfill_complete:
+                self.backfill_next_cursor = None
+                self.backfill_complete = True
+            else:
+                self.backfill_next_cursor = None
         elif not self.backfill_complete and historical_items:
             last_index = backfill_start + len(historical_items) - 1
             self.backfill_next_cursor = f"mumbai-code:{historical_items[-1][2]}"
-            self.backfill_complete = last_index + 1 >= len(parser.items)
+            self.backfill_complete = last_index + 1 >= len(parsed_items)
             if self.backfill_complete:
                 self.backfill_next_cursor = None
         elif not self.backfill_complete:
