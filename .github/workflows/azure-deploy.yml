@@ -103,7 +103,7 @@ jobs:
       packages: write
     services:
       postgres:
-        image: postgres:16-alpine
+        image: mirror.gcr.io/library/postgres:16-alpine
         env:
           POSTGRES_DB: finalsay
           POSTGRES_HOST_AUTH_METHOD: trust

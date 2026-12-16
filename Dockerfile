@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM mirror.gcr.io/library/python:3.11-slim
 
 # Tesseract backs image OCR; without it image submissions return HTTP 422.
 RUN apt-get update \
