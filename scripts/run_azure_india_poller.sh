@@ -166,13 +166,29 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.write(full, rel)
 ' "$POLLER_STAGE" /tmp/india-poller.zip
 
-  az webapp deploy \
-    --name "$WEBAPP_NAME" \
-    --resource-group "$RG_NAME" \
-    --src-path /tmp/india-poller.zip \
-    --type zip \
-    --timeout 300 \
-    --output none
+  DEPLOYED_ZIP="false"
+  for attempt in 1 2 3; do
+    if [ "$attempt" -eq 1 ]; then
+      sleep 12
+    else
+      echo "Retrying Kudu zip deploy (attempt ${attempt}/3)..."
+      sleep 20
+    fi
+    if az webapp deploy \
+         --name "$WEBAPP_NAME" \
+         --resource-group "$RG_NAME" \
+         --src-path /tmp/india-poller.zip \
+         --type zip \
+         --timeout 300 \
+         --output none; then
+      DEPLOYED_ZIP="true"
+      break
+    fi
+  done
+  if [ "$DEPLOYED_ZIP" != "true" ]; then
+    echo "ERROR: az webapp deploy failed after 3 attempts"
+    exit 1
+  fi
 
   echo "Waiting for India poller Web App /health..."
   curl -fsS --retry 15 --retry-delay 8 --retry-all-errors --max-time 30 "https://${POLLER_HOST}/health"
