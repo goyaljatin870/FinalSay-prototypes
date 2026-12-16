@@ -5,7 +5,8 @@ set -euo pipefail
 : "${CRON_SECRET:?Set CRON_SECRET}"
 : "${RG_NAME:?Set RG_NAME}"
 
-SLUGS="${INDIA_POLLER_SLUGS:-university-of-delhi,university-of-mumbai}"
+SLUGS="${INDIA_POLLER_SLUGS:-university-of-mumbai}"
+BEST_EFFORT_SLUGS="${INDIA_POLLER_BEST_EFFORT_SLUGS:-university-of-delhi}"
 REGIONS="${INDIA_POLLER_REGIONS:-centralindia southindia westindia}"
 CONTAINER_NAME="${INDIA_POLLER_CONTAINER_NAME:-finalsay-in-poller}"
 PLAN_NAME="${INDIA_POLLER_PLAN_NAME:-finalsay-in-poller-plan}"
@@ -187,4 +188,16 @@ echo ""
 if [ "$HTTP_CODE" != "200" ]; then
   echo "ERROR: India poller sync returned HTTP $HTTP_CODE"
   exit 1
+fi
+
+if [ -n "$BEST_EFFORT_SLUGS" ]; then
+  echo "Attempting best-effort India poller sync for ${BEST_EFFORT_SLUGS}..."
+  BE_CODE=$(curl -sS --max-time 220 -o /tmp/india-poller-best-effort.json -w "%{http_code}" \
+    -X POST -H "X-Cron-Secret: $CRON_SECRET" \
+    "https://${POLLER_HOST}/sync?slugs=${BEST_EFFORT_SLUGS}" || echo "000")
+  cat /tmp/india-poller-best-effort.json 2>/dev/null || true
+  echo ""
+  if [ "$BE_CODE" != "200" ]; then
+    echo "WARNING: best-effort sync for ${BEST_EFFORT_SLUGS} returned HTTP $BE_CODE (portal may block Azure AS8075 egress)."
+  fi
 fi

@@ -112,9 +112,13 @@ curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontaine
 
 ## 3B. Geo-Restricted Indian Portals (DU & Mumbai)
 
-`exam.du.ac.in` and `mu.ac.in` drop outbound requests from non-Indian cloud regions (observed on both Azure `australiaeast` and GitHub Actions `westus3`, while responding in `<0.5s` from India). To keep DU and Mumbai synced continuously on Azure when the API backend sits outside India:
+`mu.ac.in` and `exam.du.ac.in` drop requests from non-Indian cloud regions (observed on Azure `australiaeast` and GitHub Actions `westus3`). Live probing from Azure `centralindia` (`finalsay-in-poller-9753a995.azurewebsites.net`, Free `F1` Linux Python 3.11) confirmed:
+- **`university-of-mumbai` (`mu.ac.in`)**: succeeds cleanly from Azure `centralindia` via [scripts/run_azure_india_poller.sh](scripts/run_azure_india_poller.sh) and [india_poller_wsgi.py](backend/finalsay/services/india_poller_wsgi.py).
+- **`university-of-delhi` (`exam.du.ac.in`)**: `34.100.165.93` currently times out at TCP connect from Microsoft Azure egress ranges (including `centralindia`), while answering in `<0.6s` from Indian non-Azure IPs.
 
-1. **Scheduled Azure Container App Job in `centralindia`** (zero idle cost between runs):
+1. **Automated Mumbai sync (and best-effort DU check) on Azure `centralindia`**:
+   `.github/workflows/azure-deploy.yml` and `.github/workflows/scheduled-poll.yml` run `scripts/run_azure_india_poller.sh`, which provisions/uses the Free `F1` Linux Web App in `centralindia` (or ACI when `Microsoft.ContainerInstance` is registered), and `FINALSAY_REMOTE_SYNC_ONLY_SLUGS=university-of-delhi,university-of-mumbai` delegates both slugs away from `australiaeast`.
+   *(On Azure subscriptions allowing >1 Container App Environment, you can alternatively deploy the cron Container App Job below:)*
 ```bash
 az deployment group create \
   --resource-group "$RG" \
@@ -123,11 +127,11 @@ az deployment group create \
                apiUrl="https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api" \
                cronSecret="<FINALSAY_CRON_SECRET>"
 ```
-2. **One-off manual sync from an Indian workstation**:
+2. **Manual/workstation sync for DU (`exam.du.ac.in`) from an Indian non-Azure network**:
 ```bash
 PYTHONPATH=backend FINALSAY_CRON_SECRET="<FINALSAY_CRON_SECRET>" python -m finalsay.services.remote_sync \
   --api-url https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api \
-  --slugs university-of-delhi,university-of-mumbai \
+  --slugs university-of-delhi \
   --fail-on-error
 ```
 
