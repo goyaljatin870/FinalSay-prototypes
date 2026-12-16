@@ -9,6 +9,7 @@ reference numbers, departments, negations, or status flips.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 import re
 
 UNICODE_TOKEN_RE = re.compile(r"[a-z0-9\u0900-\u097f\u0a00-\u0a7f\u0c80-\u0cff]+")
@@ -126,6 +127,51 @@ _CONTACT_URL_EMAIL_RE = re.compile(
     r"(?:https?://[^\s<>\"']+|(?<!\[)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
     re.IGNORECASE,
 )
+_TEMPORAL_BEFORE_RE = re.compile(r"\b(?:before|by|until|till|up\s+to|prior\s+to)\b", re.IGNORECASE)
+_TEMPORAL_AFTER_RE = re.compile(r"\b(?:after|from|onwards|beyond)\b", re.IGNORECASE)
+_SCOPE_UNIVERSAL_RE = re.compile(r"\b(?:all\s+students|every\s+student|all\s+candidates|everyone)\b", re.IGNORECASE)
+_SCOPE_RESTRICTED_RE = re.compile(
+    r"\b(?:only\s+[a-z0-9-]+|(?:first|second|third|fourth|final)[-\s]?year(?:\s+students)?\s+only|"
+    r"exclusively\s+for|except\s+for|excluding)\b",
+    re.IGNORECASE,
+)
+_GRAMMAR_FILLERS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+    "that", "this", "these", "those", "it", "its", "of", "to", "in", "for",
+    "on", "with", "as", "at",
+}
+_MATERIAL_QUALIFIER_RE = re.compile(
+    r"\b(?:digital|electronic|soft\s*copy|printed|hard\s*copy|physical|handwritten|"
+    r"signed|unsigned|stamped|original|photocopy|xerox|instead|alternative|substitute|"
+    r"id|card|slip|letter|certificate|receipt|pass|form|document|proof|medical|"
+    r"permission|campus|north|south|east|west|central|main|annexe|wing|hostel|"
+    r"only|exclusively|except|excluding|first|second|third|fourth|final)\b",
+    re.IGNORECASE,
+)
+_OBLIGATION_CLAUSE_RE = re.compile(
+    r"\b(?:must|shall|should|required|mandatory|compulsory|bring|carry|submit|present|produce|hold|held)\b",
+    re.IGNORECASE,
+)
+
+
+def _clause_meaningful_tokens(sentence: str) -> list[str]:
+    tokens = UNICODE_TOKEN_RE.findall(sentence.casefold())
+    return [tok for tok in tokens if len(tok) >= 2 and tok not in _GRAMMAR_FILLERS]
+
+
+def _unmatched_meaningful_tokens(source_tokens: list[str], target_tokens: list[str]) -> list[str]:
+    target_set = set(target_tokens)
+    unmatched: list[str] = []
+    for tok in source_tokens:
+        if tok in target_set:
+            continue
+        if len(tok) >= 5 and any(
+            len(cand) >= 5 and SequenceMatcher(None, tok, cand).ratio() >= 0.84
+            for cand in target_set
+        ):
+            continue
+        unmatched.append(tok)
+    return unmatched
 
 _VENUE_NON_CODES = {"is", "are", "was", "will", "the", "for", "and", "of", "in", "on", "at", "no", "to"}
 
@@ -706,6 +752,64 @@ def compare_structured_facts(
                 )
             )
             break
+
+        # Temporal direction flip in aligned clause (e.g. "by 09:00 AM" vs "after 09:00 AM")
+        p_t_before, p_t_after = bool(_TEMPORAL_BEFORE_RE.search(best_s_p)), bool(_TEMPORAL_AFTER_RE.search(best_s_p))
+        h_t_before, h_t_after = bool(_TEMPORAL_BEFORE_RE.search(s_h)), bool(_TEMPORAL_AFTER_RE.search(s_h))
+        if (p_t_before and h_t_after and not h_t_before) or (p_t_after and h_t_before and not h_t_after):
+            diffs.append(
+                FactualDifference(
+                    category="temporal_direction",
+                    label="Timing / Deadline Rule",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Altered timing direction in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+
+        # Audience / eligibility scope flip (e.g. "all students" vs "first-year students only")
+        p_univ, p_restr = bool(_SCOPE_UNIVERSAL_RE.search(best_s_p)), bool(_SCOPE_RESTRICTED_RE.search(best_s_p))
+        h_univ, h_restr = bool(_SCOPE_UNIVERSAL_RE.search(s_h)), bool(_SCOPE_RESTRICTED_RE.search(s_h))
+        if (p_univ and h_restr) or (p_restr and h_univ):
+            diffs.append(
+                FactualDifference(
+                    category="scope",
+                    label="Eligibility / Audience Scope",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Altered audience or scope in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+
+        # General material qualifier / obligation / document / campus change in aligned clause
+        p_norm_clause = " ".join(_clause_meaningful_tokens(best_s_p))
+        h_norm_clause = " ".join(_clause_meaningful_tokens(s_h))
+        if h_norm_clause and h_norm_clause != p_norm_clause and h_norm_clause not in p_norm_clause:
+            p_m_toks = _clause_meaningful_tokens(best_s_p)
+            h_m_toks = _clause_meaningful_tokens(s_h)
+            added_toks = _unmatched_meaningful_tokens(h_m_toks, p_m_toks)
+            removed_toks = _unmatched_meaningful_tokens(p_m_toks, h_m_toks)
+            changed_text = " ".join(added_toks + removed_toks)
+            has_material_shift = bool(_MATERIAL_QUALIFIER_RE.search(changed_text)) or (
+                bool(_OBLIGATION_CLAUSE_RE.search(best_s_p) or _OBLIGATION_CLAUSE_RE.search(s_h))
+                and len(added_toks) >= 2
+            )
+            if has_material_shift:
+                diffs.append(
+                    FactualDifference(
+                        category="clause_diff",
+                        label="Altered Clause / Requirement",
+                        official_value=best_s_p[:140],
+                        submitted_value=s_h[:140],
+                        summary=(
+                            f"Material wording change in matching clause: official '{best_s_p[:85]}' "
+                            f"vs submitted '{s_h[:85]}'."
+                        ),
+                    )
+                )
+                break
 
     # 11. Added/altered contact email or URL absent from official notice
     p_contacts = {m.group(0).casefold().rstrip(".,;)") for m in _CONTACT_URL_EMAIL_RE.finditer(p_body)}

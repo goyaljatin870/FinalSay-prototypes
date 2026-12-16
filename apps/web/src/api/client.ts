@@ -32,6 +32,7 @@ export function warmBackend(): Promise<void> {
 interface RetryableConfig extends InternalAxiosRequestConfig {
   __retryCount?: number
   __retryDeadline?: number
+  __baseTimeout?: number
 }
 
 const COLD_START_MAX_RETRIES = 3
@@ -90,14 +91,26 @@ export function setToken(token: string | null): void {
   }
 }
 
-// Attach the bearer token to every request when present.
+// Attach the bearer token and initialize the overall GET retry budget before first dispatch.
 api.interceptors.request.use((config) => {
+  const retryConfig = config as RetryableConfig
   const token = getToken()
   if (token) {
-    config.headers = config.headers ?? {}
-    config.headers.Authorization = `Bearer ${token}`
+    retryConfig.headers = retryConfig.headers ?? {}
+    retryConfig.headers.Authorization = `Bearer ${token}`
   }
-  return config
+  const method = (retryConfig.method ?? 'get').toLowerCase()
+  if (method === 'get' || method === 'head') {
+    const now = Date.now()
+    if (retryConfig.__retryDeadline === undefined) {
+      retryConfig.__retryDeadline = now + RETRY_OVERALL_BUDGET_MS
+    }
+    const callerTimeout = retryConfig.__baseTimeout ?? retryConfig.timeout ?? 20_000
+    retryConfig.__baseTimeout = callerTimeout
+    const remaining = Math.max(1, retryConfig.__retryDeadline - now)
+    retryConfig.timeout = Math.min(callerTimeout, remaining)
+  }
+  return retryConfig
 })
 
 export function isTransientColdStartError(err: unknown): boolean {
@@ -134,14 +147,19 @@ api.interceptors.response.use(
       (method === 'get' || method === 'head') &&
       isTransient &&
       retryCount < COLD_START_MAX_RETRIES &&
-      Date.now() + delayMs <= deadline
+      Date.now() + delayMs < deadline
     ) {
       config.__retryCount = retryCount + 1
       await sleepAbortable(delayMs, config.signal as AbortSignal | undefined)
       if (config.signal?.aborted) {
         return Promise.reject(err)
       }
-      config.timeout = Math.max(2000, deadline - Date.now())
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        return Promise.reject(err)
+      }
+      const baseTimeout = config.__baseTimeout ?? config.timeout ?? 20_000
+      config.timeout = Math.min(baseTimeout, remaining)
       return api.request(config)
     }
     const urlPath = config.url ?? ''

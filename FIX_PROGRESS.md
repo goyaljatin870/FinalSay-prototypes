@@ -1,6 +1,27 @@
-# FinalSay Fix Progress (`fix/audit-dec-2026`)
+# FinalSay Fix Progress (`fix/audit-dec-2026` -> `fix/finalsay-continuous-verification`)
 
-Branch created from `main` @ `6cf0901521de671f0df4e2c671dc1accc55a03bf` (matches `origin/main`).
+Branch `fix/finalsay-continuous-verification` created from `main` @ `24ec1dc8bee6dd1a9d9518d2c831a65aa7a57087`.
+Note: Continuous remediation mode superseded the stop-after-phase instruction in `AUDIT_PLAN.md`.
+
+## Independent Acceptance Tests (Before vs After on `fix/finalsay-continuous-verification`)
+- `backend/finalsay/tests/test_finalsay_recheck.py` (14 cases):
+  - **Before (`24ec1dc`)**: `5 passed, 9 failed` (false `CONFIRMED` on `attendance_scope`, `digital_card`, `id_substitution`, `permission_slip`, `campus`, `arrival_rule`, `audience`, `extra_document`; `last_success_at=None` on `test_scheduled_success_records_freshness`).
+  - **After (`fact_diff.py` + `scrape_runtime.py`)**: **`14 passed, 0 failed`** (`4.78s`).
+- `apps/web/src/api/retryDeadline.test.ts` (1 case):
+  - **Before (`24ec1dc`)**: `1 failed` (`[20000,24000]: expected 45000 <= 25000`).
+  - **After (`apps/web/src/api/client.ts`)**: **`1 passed, 0 failed`** (`<= 25,000 ms`).
+
+## Final Verification Totals (on `fix/finalsay-continuous-verification`)
+- Backend `pytest finalsay/tests -q -o addopts= --durations=15`: **`395 passed, 0 failed`** (`425.14s`, `266` warnings).
+- Backend `compileall -q finalsay` & `pip check`: **PASS** (exit `0`).
+- `corpus_regression` (`mock`, seed 42, 200 notices / 1,600 altered / 40 unrelated): **`200/200` top-1, `200/200` verbatim confirmed, `0` contradicted, `0/1600` altered confirmed, `0/40` unrelated confirmed** (`482.77s`).
+- `corpus_regression` (`mock`, seed 99 held-out, 200 notices / 1,600 altered / 40 unrelated): **`200/200` top-1, `200/200` verbatim confirmed, `0` contradicted, `0/1600` altered confirmed, `0/40` unrelated confirmed** (`518.41s`).
+- Frontend `vitest run`: **`18 passed, 0 failed`** (`5` files, `5.42s`).
+- Frontend `playwright test`: **`5 passed, 0 failed`**.
+- Hosted builds (`/` for Azure SWA and `/FinalSay-prototypes/` for GitHub Pages): **PASS** (`3.07s` / `2.60s`).
+- Dependency audits: `pip-audit` **`0` vulnerabilities**, `npm audit --omit=dev` **`0` vulnerabilities**.
+- Blocked / CI-only locally: `forge test` (`forge` not installed locally), live `SemanticComparisonModel` weights (`torch`/`sentence_transformers` not in local `.venv`), and Docker + PostgreSQL `pg_smoke` (not run locally).
+- Live hosted state (`24ec1dc`): `scripts/smoke-test-deployments.py` passed (`200` on both UIs, CORS, `/health*`, `/auth/capabilities`), while `scripts/verify-deploy-gate.py --require-semantic` failed because Azure Container App `finalsay-backend` currently has `FINALSAY_COMPARISON_MODEL=mock` in Azure env vars.
 
 ## Baseline (Pre-Phase 1)
 - `pytest finalsay/tests -q -o addopts=''`: `364 passed, 1 warning in 383.93s`

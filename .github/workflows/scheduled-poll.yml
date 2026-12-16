@@ -22,9 +22,19 @@ jobs:
           curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$API_URL/health/ready"
           echo ""
           if [ -n "$CRON_SECRET" ]; then
-            echo "Triggering background /api/ingest/cron..."
-            curl -fsS --max-time 60 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=false"
-            echo ""
+            echo "Triggering bounded /api/ingest/cron?wait=true..."
+            RESP=$(curl -fsS --max-time 240 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true")
+            echo "$RESP"
+            python3 - <<'PY' "$RESP"
+import json, sys
+data = json.loads(sys.argv[1])
+status = data.get("status")
+if status not in {"ok", "not_due", "busy", "partial"}:
+    raise SystemExit(f"Unexpected cron poll status: {data}")
+if status == "error":
+    raise SystemExit(f"Cron poll failed: {data}")
+PY
           else
-            echo "FINALSAY_CRON_SECRET not set; container woken for in-process scheduler."
+            echo "FINALSAY_CRON_SECRET is required to verify scheduled poll completion."
+            exit 1
           fi

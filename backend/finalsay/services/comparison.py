@@ -1105,6 +1105,13 @@ def classify_submission(
         evidence.append(
             "Candidate retrieval: lexical/title fallback; semantic model ranking was unavailable."
         )
+    if best is not None:
+        digest = (best.sha256 or "")[:12]
+        evidence.append(
+            f"Candidate snapshot: Notice #{best.id} v{best.version_no}"
+            + (f" (sha256={digest})" if digest else "")
+            + "."
+        )
 
     if best is None:
         # No sufficiently relevant official notice -> route to reviewer.

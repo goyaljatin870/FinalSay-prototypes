@@ -530,9 +530,12 @@ def run_scheduled_poll_cycle(
             if summary.get("errors") or extraction_refresh.get("errors")
             else "ok"
         )
-        state.last_completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        state.last_completed_at = completed_at
+        if state.status == "ok" and summary.get("institutions"):
+            state.last_success_at = completed_at
         state.failure_streak = failure_streak
-        state.next_scheduled_at = state.last_completed_at + timedelta(seconds=next_delay)
+        state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
         errors = [
             f"{item.get('name') or item.get('slug')}: {item['error']}"
             for item in summary.get("institutions", [])
