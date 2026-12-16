@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections import OrderedDict
 import re
 import hashlib
+import os
+import tempfile
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -160,6 +162,50 @@ class SemanticComparisonModel(ComparisonModel):
         self.nli_model = nli_model or settings.semantic_nli_model
         self._pair_score_cache: OrderedDict[tuple[str, str], dict[str, float]] = OrderedDict()
         self._official_embedding_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._disk_cache_loaded = False
+
+    def _disk_cache_path(self) -> Path | None:
+        cache_dir = os.environ.get("FINALSAY_EMBEDDING_CACHE_DIR", "").strip()
+        if not cache_dir:
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                return None
+            cache_dir = str(Path(tempfile.gettempdir()) / "finalsay_embedding_cache")
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", self.embedding_model)
+        return Path(cache_dir) / f"{slug}.npz"
+
+    def _load_disk_embeddings(self) -> None:
+        if self._disk_cache_loaded:
+            return
+        self._disk_cache_loaded = True
+        path = self._disk_cache_path()
+        if path is None or not path.exists():
+            return
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if "keys" in data and "vectors" in data:
+                    keys_arr = data["keys"]
+                    vecs_arr = data["vectors"]
+                    for k, vec in zip(keys_arr, vecs_arr):
+                        self._official_embedding_cache[str(k)] = np.asarray(vec, dtype=np.float32)
+                        if len(self._official_embedding_cache) >= _MAX_EMBEDDING_CACHE:
+                            break
+        except Exception:  # noqa: BLE001 - corrupt cache must never break inference
+            pass
+
+    def _save_disk_embeddings(self) -> None:
+        path = self._disk_cache_path()
+        if path is None or not self._official_embedding_cache:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            keys_arr = np.asarray(list(self._official_embedding_cache.keys()), dtype=str)
+            vecs_arr = np.stack(list(self._official_embedding_cache.values())).astype(np.float32)
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".emb_", suffix=".npz", dir=str(path.parent))
+            os.close(tmp_fd)
+            np.savez(tmp_name, keys=keys_arr, vectors=vecs_arr)
+            os.replace(tmp_name, path)
+        except Exception:  # noqa: BLE001 - disk cache persistence is best-effort
+            pass
 
     def _models(self):
         with _MODEL_LOCK:
@@ -245,8 +291,9 @@ class SemanticComparisonModel(ComparisonModel):
         return ranked
 
     def _official_vectors(self, officials: list["Notice"], texts: list[str]) -> np.ndarray:
-        keys = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
+        keys = [hashlib.sha256(f"{self.embedding_model}:{text}".encode("utf-8")).hexdigest() for text in texts]
         with _EMBEDDING_CACHE_LOCK:
+            self._load_disk_embeddings()
             for key in keys:
                 if key in self._official_embedding_cache:
                     self._official_embedding_cache.move_to_end(key)
@@ -259,6 +306,7 @@ class SemanticComparisonModel(ComparisonModel):
                     self._official_embedding_cache.move_to_end(cache_key)
                 while len(self._official_embedding_cache) > _MAX_EMBEDDING_CACHE:
                     self._official_embedding_cache.popitem(last=False)
+                self._save_disk_embeddings()
             return np.stack([self._official_embedding_cache[key] for key in keys])
 
     def _pair_probabilities(self, premise: str, hypothesis: str) -> dict[str, float]:

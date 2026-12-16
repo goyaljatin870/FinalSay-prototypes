@@ -15,9 +15,22 @@ export default function ResetPasswordPage() {
   const [resetMsg, setResetMsg] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'request' | 'reset' | null>(null)
+  const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null)
 
   useEffect(() => {
     warmBackend()
+    let active = true
+    api
+      .get<{ email_delivery_configured: boolean }>('/auth/capabilities')
+      .then((res) => {
+        if (active) setEmailConfigured(Boolean(res.data?.email_delivery_configured))
+      })
+      .catch(() => {
+        if (active) setEmailConfigured(true)
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
   const requestReset = async (ev: FormEvent) => {
@@ -94,10 +107,15 @@ export default function ResetPasswordPage() {
                 required
               />
             </label>
-            <button type="submit" disabled={busy !== null}>
+            <button type="submit" disabled={busy !== null || emailConfigured === false}>
               {busy === 'request' ? 'Requesting…' : 'Request reset'}
             </button>
           </form>
+          {emailConfigured === false && (
+            <p className="banner banner-warn" role="status">
+              Password reset email delivery is not configured on this server. Contact an administrator to reset your password.
+            </p>
+          )}
           {requestMsg && <p className="banner banner-ok" role="status">{requestMsg}</p>}
           {error && <p className="error" role="alert">{error}</p>}
           <p className="muted">

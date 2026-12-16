@@ -28,6 +28,8 @@ export interface InstitutionChoice {
   id: number
   name: string
   current_notice_count: number
+  last_successful_sync_at?: string | null
+  is_stale?: boolean
 }
 
 export interface Token {

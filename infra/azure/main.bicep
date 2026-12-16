@@ -22,6 +22,28 @@ param postgresAdminPassword string
 @description('Shared secret for /api/ingest/cron.')
 param cronSecret string = ''
 
+@description('Minimum backend replicas (0 saves cost; set to 1 to eliminate cold starts and keep in-process hourly polling active).')
+param minReplicas int = 0
+
+@description('Optional SMTP server hostname for password-reset emails.')
+param smtpHost string = ''
+
+@description('Optional SMTP server port.')
+param smtpPort string = '587'
+
+@description('Optional SMTP username.')
+param smtpUser string = ''
+
+@secure()
+@description('Optional SMTP password.')
+param smtpPassword string = ''
+
+@description('Optional SMTP sender email address.')
+param smtpFrom string = ''
+
+@description('Use STARTTLS for SMTP.')
+param smtpUseTls string = 'true'
+
 var uniqueSuffix = uniqueString(resourceGroup().id)
 var storageName = toLower('${take(replace(appName, '-', ''), 10)}st${take(uniqueSuffix, 8)}')
 var pgServerName = '${appName}-pg-${take(uniqueSuffix, 6)}'
@@ -149,6 +171,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'cron-secret'
           value: cronSecret
         }
+        {
+          name: 'smtp-password'
+          value: smtpPassword
+        }
       ]
     }
     template: {
@@ -167,10 +193,16 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'FINALSAY_PUBLIC_APP_URL', value: frontendOrigin }
             { name: 'FINALSAY_JWT_SECRET', secretRef: 'jwt-secret' }
             { name: 'FINALSAY_DATABASE_URL', secretRef: 'database-url' }
-            { name: 'FINALSAY_AZURE_STORAGE_CONNECTION_STRING', secretRef: 'blob-conn' }
-            { name: 'FINALSAY_AZURE_STORAGE_CONTAINER', value: 'finalsay-redacted' }
+            { name: 'FINALSAY_AZURE_BLOB_CONNECTION_STRING', secretRef: 'blob-conn' }
+            { name: 'FINALSAY_AZURE_BLOB_CONTAINER', value: 'finalsay-redacted' }
             { name: 'FINALSAY_CRON_SECRET', secretRef: 'cron-secret' }
             { name: 'FINALSAY_SCRAPE_INTERVAL_SECONDS', value: '3600' }
+            { name: 'FINALSAY_SMTP_HOST', value: smtpHost }
+            { name: 'FINALSAY_SMTP_PORT', value: smtpPort }
+            { name: 'FINALSAY_SMTP_USER', value: smtpUser }
+            { name: 'FINALSAY_SMTP_PASSWORD', secretRef: 'smtp-password' }
+            { name: 'FINALSAY_SMTP_FROM', value: smtpFrom }
+            { name: 'FINALSAY_SMTP_USE_TLS', value: smtpUseTls }
           ]
           probes: [
             {
@@ -195,7 +227,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       scale: {
-        minReplicas: 0
+        minReplicas: minReplicas
         maxReplicas: 2
       }
     }

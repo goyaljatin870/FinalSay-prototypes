@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate, Link, Navigate } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
-import { errorMessage, warmBackend } from '../api/client'
+import { api, errorMessage, warmBackend } from '../api/client'
 
 export default function LoginPage() {
   const { user, loading, sessionNotice, clearSessionNotice, login } = useAuth()
@@ -11,9 +11,22 @@ export default function LoginPage() {
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [resetEnabled, setResetEnabled] = useState(true)
 
   useEffect(() => {
     warmBackend()
+    let active = true
+    api
+      .get<{ email_delivery_configured: boolean }>('/auth/capabilities')
+      .then((res) => {
+        if (active) setResetEnabled(Boolean(res.data?.email_delivery_configured))
+      })
+      .catch(() => {
+        // Keep default if capabilities probe fails during cold start.
+      })
+    return () => {
+      active = false
+    }
   }, [])
 
   const rawFrom = (location.state as { from?: string } | null)?.from || '/'
@@ -76,8 +89,12 @@ export default function LoginPage() {
           </button>
         </form>
         <p className="muted">
-          No account? <Link to="/register">Register</Link> ·{' '}
-          <Link to="/forgot-password">Forgot password?</Link>
+          No account? <Link to="/register">Register</Link>
+          {resetEnabled && (
+            <>
+              {' '}· <Link to="/forgot-password">Forgot password?</Link>
+            </>
+          )}
         </p>
         {(import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true') && (
           <div style={{ marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid #e5e0d8', fontSize: '0.875rem' }}>
