@@ -71,6 +71,11 @@ def build_comparison_response(
         candidate_score = outcome.candidate_score
         gated = outcome.gated
         review_case_id = outcome.review_case.id if outcome.review_case else None
+        evidence_status = "current"
+        evidence_changed_reason = None
+        historical_candidate_sha256 = getattr(resolved_edge, "candidate_sha256", None)
+        historical_extraction_sha256 = getattr(resolved_edge, "extraction_sha256", None)
+        historical_official_text = getattr(resolved_edge, "candidate_text_snapshot", None)
     else:
         rationale = resolved_edge.rationale or "Persisted comparison result."
         evidence: list[str] = []
@@ -135,6 +140,9 @@ def build_comparison_response(
         )
         stored_cand_sha = getattr(resolved_edge, "candidate_sha256", None)
         stored_ext_sha = getattr(resolved_edge, "extraction_sha256", None)
+        historical_candidate_sha256 = stored_cand_sha
+        historical_extraction_sha256 = stored_ext_sha
+        historical_official_text = getattr(resolved_edge, "candidate_text_snapshot", None)
         source_drifted = bool(
             resolved_candidate is not None
             and (
@@ -142,6 +150,29 @@ def build_comparison_response(
                 or (stored_ext_sha is not None and current_ext_sha is not None and stored_ext_sha != current_ext_sha)
             )
         )
+        candidate_unavailable = bool(
+            resolved_candidate is None
+            or resolved_candidate.source_state == "removed"
+            or resolved_candidate.admin_status != "active"
+        )
+        if candidate_unavailable and getattr(resolved_edge, "dst_notice_id", None) != submission.id:
+            evidence_status = "unavailable"
+            evidence_changed_reason = (
+                "The official notice linked to this historical check was removed or moderated after verification."
+            )
+        elif source_drifted:
+            evidence_status = "changed"
+            evidence_changed_reason = (
+                "The matched official notice or its linked PDF/attachment extraction changed after this verification snapshot was recorded."
+            )
+        elif stored_cand_sha is None and stored_ext_sha is None and resolved_candidate is not None:
+            evidence_status = "unknown"
+            evidence_changed_reason = (
+                "This legacy verification record does not have immutable source content hashes; re-verify against current records."
+            )
+        else:
+            evidence_status = "current"
+            evidence_changed_reason = None
 
         if not used_persisted_diffs and resolved_candidate is not None and not comparison._has_listing_only_evidence(resolved_candidate):
             import re as _re
@@ -254,6 +285,11 @@ def build_comparison_response(
         duplicate_submission_id=duplicate_submission_id,
         detected_differences=detected_differences,
         model_version=model_version,
+        evidence_status=evidence_status,
+        evidence_changed_reason=evidence_changed_reason,
+        historical_candidate_sha256=historical_candidate_sha256,
+        historical_extraction_sha256=historical_extraction_sha256,
+        historical_official_text=historical_official_text,
         submitted_at=getattr(submission, "created_at", None),
         verified_at=getattr(resolved_edge, "created_at", None),
         limitations=limitations,

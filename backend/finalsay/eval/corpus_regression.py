@@ -7,11 +7,12 @@ across all four institutions using real extracted notices.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
-from dataclasses import asdict, dataclass
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
 import gzip
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -53,6 +54,18 @@ class RegressionSummary:
     unrelated_total: int
     unrelated_confirmed: int
     elapsed_seconds: float
+    model_requested: str = "mock"
+    engines_used: dict[str, int] = field(default_factory=dict)
+    semantic_preflight_ok: bool = False
+    semantic_preflight_error: str | None = None
+    semantic_ranking_successes: int = 0
+    semantic_ranking_failures: int = 0
+    semantic_classification_successes: int = 0
+    semantic_classification_failures: int = 0
+    exact_match_shortcuts: int = 0
+    corpus_sha256: str = ""
+    manifest_checksum: str = ""
+    sample_ids: list[str] = field(default_factory=list)
 
 
 def _make_altered_variants(text: str, title: str | None) -> list[tuple[str, str]]:
@@ -92,12 +105,18 @@ def _make_altered_variants(text: str, title: str | None) -> list[tuple[str, str]
     return variants
 
 
-def _notice_family_key(slug: str, notice: Notice) -> str:
-    """Group near-duplicates/revisions/same-source notices together for disjoint splitting."""
+def _notice_identities(slug: str, notice: Notice) -> list[str]:
+    """Return all leakage-relevant identity keys for a notice (content, source key, title family)."""
+    keys: list[str] = []
+    if notice.sha256:
+        keys.append(f"sha:{notice.sha256}")
+    norm_body = re.sub(r"\s+", " ", (notice.redacted_text or "").casefold()).strip()
+    if norm_body:
+        keys.append(f"body:{hashlib.sha256(norm_body.encode('utf-8')).hexdigest()[:16]}")
     if notice.source_key:
         norm_sk = re.sub(r"\s+", " ", notice.source_key.casefold()).strip()
         if norm_sk:
-            return f"{slug}:sk:{norm_sk}"
+            keys.append(f"{slug}:sk:{norm_sk}")
     title_norm = re.sub(
         r"\b(?:revised|revision|corrigendum|correction|amended|updated|notice)\b|\W+",
         " ",
@@ -105,9 +124,10 @@ def _notice_family_key(slug: str, notice: Notice) -> str:
     )
     title_norm = re.sub(r"\s+", " ", title_norm).strip()
     if len(title_norm) >= 12:
-        return f"{slug}:t:{title_norm[:80]}"
-    body_sig = re.sub(r"\s+", " ", (notice.redacted_text or "").casefold()).strip()[:120]
-    return f"{slug}:b:{hashlib.sha256(body_sig.encode('utf-8')).hexdigest()[:16]}"
+        keys.append(f"{slug}:t:{title_norm[:80]}")
+    if not keys:
+        keys.append(f"{slug}:id:{notice.id or 0}")
+    return keys
 
 
 def _partition_disjoint_groups(
@@ -116,40 +136,94 @@ def _partition_disjoint_groups(
     seed: int,
     split: str,
 ) -> tuple[dict[str, list[Notice]], int, int]:
-    """Return filtered corpus_by_slug, group_count for split, and cross-split overlap count."""
+    """Partition notices via union-find across content hashes, source keys, and title families."""
+    flat: list[tuple[str, Notice]] = []
+    for slug in sorted(corpus_by_slug):
+        members = sorted(
+            corpus_by_slug[slug],
+            key=lambda item: (item.source_key or "", item.sha256 or "", item.title or "", item.id or 0),
+        )
+        for item in members:
+            flat.append((slug, item))
+
+    parent = list(range(len(flat)))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    first_owner: dict[str, int] = {}
+    for idx, (slug, notice) in enumerate(flat):
+        for key in _notice_identities(slug, notice):
+            prev = first_owner.get(key)
+            if prev is None:
+                first_owner[key] = idx
+            else:
+                _union(prev, idx)
+
+    components: dict[int, list[tuple[str, Notice]]] = defaultdict(list)
+    for idx, pair in enumerate(flat):
+        components[_find(idx)].append(pair)
+
     if split == "all":
-        all_groups = {
-            _notice_family_key(slug, n)
-            for slug, items in corpus_by_slug.items()
-            for n in items
-        }
-        return corpus_by_slug, len(all_groups), 0
+        return corpus_by_slug, len(components), 0
+
+    by_primary_slug: dict[str, list[int]] = defaultdict(list)
+    for comp_id in sorted(components):
+        primary_slug = min(s for s, _ in components[comp_id])
+        by_primary_slug[primary_slug].append(comp_id)
 
     rng = random.Random(seed)
-    grouped: dict[str, dict[str, list[Notice]]] = {}
-    for slug, items in sorted(corpus_by_slug.items()):
-        buckets: dict[str, list[Notice]] = defaultdict(list)
-        for n in items:
-            buckets[_notice_family_key(slug, n)].append(n)
-        grouped[slug] = buckets
-
-    dev_groups: set[str] = set()
-    holdout_groups: set[str] = set()
+    dev_comps: set[int] = set()
+    holdout_comps: set[int] = set()
+    dev_content_sigs: set[str] = set()
+    holdout_content_sigs: set[str] = set()
+    dev_sks: set[str] = set()
+    holdout_sks: set[str] = set()
     filtered: dict[str, list[Notice]] = defaultdict(list)
-    for slug, buckets in sorted(grouped.items()):
-        keys = sorted(buckets)
-        rng.shuffle(keys)
-        cut = max(1, len(keys) // 2) if len(keys) > 1 else len(keys)
-        dev_keys = set(keys[:cut])
-        holdout_keys = set(keys[cut:]) if len(keys) > 1 else set()
-        dev_groups |= dev_keys
-        holdout_groups |= holdout_keys
-        chosen_keys = dev_keys if split == "dev" else holdout_keys
-        for k in chosen_keys:
-            filtered[slug].extend(buckets[k])
 
-    overlap = len(dev_groups & holdout_groups)
-    chosen_count = len(dev_groups) if split == "dev" else len(holdout_groups)
+    for p_slug in sorted(by_primary_slug):
+        comp_ids = sorted(by_primary_slug[p_slug])
+        rng.shuffle(comp_ids)
+        cut = max(1, len(comp_ids) // 2) if len(comp_ids) > 1 else len(comp_ids)
+        dev_slice = comp_ids[:cut]
+        holdout_slice = comp_ids[cut:] if len(comp_ids) > 1 else []
+        for cid in dev_slice:
+            dev_comps.add(cid)
+            for sl, n in components[cid]:
+                if n.sha256:
+                    dev_content_sigs.add(n.sha256)
+                if n.source_key:
+                    dev_sks.add(f"{sl}:{n.source_key}")
+        for cid in holdout_slice:
+            holdout_comps.add(cid)
+            for sl, n in components[cid]:
+                if n.sha256:
+                    holdout_content_sigs.add(n.sha256)
+                if n.source_key:
+                    holdout_sks.add(f"{sl}:{n.source_key}")
+
+        chosen = sorted(dev_slice if split == "dev" else holdout_slice)
+        for cid in chosen:
+            for sl, n in components[cid]:
+                filtered[sl].append(n)
+
+    overlap = (
+        len(dev_comps & holdout_comps)
+        + len(dev_content_sigs & holdout_content_sigs)
+        + len(dev_sks & holdout_sks)
+    )
+    chosen_count = len(dev_comps) if split == "dev" else len(holdout_comps)
     return dict(filtered), chosen_count, overlap
 
 
@@ -161,9 +235,19 @@ def run_corpus_regression(
     split: str = "all",
 ) -> RegressionSummary:
     t0 = time.monotonic()
-    with gzip.open(CORPUS_PATH, "rt", encoding="utf-8") as fh:
-        payload = json.load(fh)
-    raw_notices = payload.get("notices", [])
+    raw_bytes = CORPUS_PATH.read_bytes()
+    corpus_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    payload = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
+    raw_notices = sorted(
+        payload.get("notices", []),
+        key=lambda item: (
+            item.get("institution_slug") or "unknown",
+            item.get("source_key") or "",
+            item.get("sha256") or "",
+            item.get("title") or "",
+            len((item.get("redacted_text") or "").strip()),
+        ),
+    )
 
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
     Base.metadata.create_all(bind=engine)
@@ -199,6 +283,7 @@ def run_corpus_regression(
             redacted_text=text,
             sha256=raw.get("sha256") or hashlib.sha256(text.encode("utf-8")).hexdigest(),
             source_url=raw.get("source_url"),
+            source_key=raw.get("source_key"),
             extraction_quality=raw.get("extraction_quality") or "extracted",
             admin_status=raw.get("admin_status") or "active",
             source_state=raw.get("source_state") or "active",
@@ -256,10 +341,26 @@ def run_corpus_regression(
             sampled.append((slug, item))
             per_inst_counts[slug] = per_inst_counts.get(slug, 0) + 1
 
+    semantic_preflight_ok = model_mode != "semantic"
+    semantic_preflight_error: str | None = None
     if model_mode == "semantic":
-        from finalsay.models_iface.semantic_model import SemanticComparisonModel
+        from finalsay.models_iface.semantic_model import SemanticComparisonModel, SemanticModelUnavailable
 
         model = SemanticComparisonModel()
+        try:
+            vec = model.embed(["The examination starts on 10 March 2026."])
+            if vec.shape[0] != 1 or not all(math.isfinite(float(x)) for x in vec[0]):
+                raise SemanticModelUnavailable("Embedding preflight returned non-finite vector")
+            p_lbl, p_conf, _p_rat, _p_ev = model.classify_with_evidence(
+                "The examination starts on 10 March 2026.",
+                "The examination starts on 24 March 2026.",
+            )
+            if not math.isfinite(p_conf) or p_lbl == "consistent":
+                raise SemanticModelUnavailable(f"NLI preflight returned invalid outcome {(p_lbl, p_conf)!r}")
+            semantic_preflight_ok = True
+        except Exception as exc:  # noqa: BLE001
+            semantic_preflight_ok = False
+            semantic_preflight_error = f"{type(exc).__name__}: {exc}"
     else:
         model = MockComparisonModel()
 
@@ -273,9 +374,41 @@ def run_corpus_regression(
     unrelated_confirmed = 0
     empty_mutation_count = 0
     model_fallback_count = 0
+    engines_used: Counter[str] = Counter()
+    semantic_ranking_successes = 0
+    semantic_ranking_failures = 0
+    semantic_classification_successes = 0
+    semantic_classification_failures = 0
+    exact_match_shortcuts = 0
+    sample_ids: list[str] = []
+
+    def _record_outcome(out: comparison.ComparisonOutcome) -> None:
+        nonlocal model_fallback_count, semantic_ranking_successes, semantic_ranking_failures
+        nonlocal semantic_classification_successes, semantic_classification_failures, exact_match_shortcuts
+        engines_used[out.model_used or out.model_version or "unknown"] += 1
+        if out.used_exact_match_shortcut:
+            exact_match_shortcuts += 1
+        if model_mode == "semantic":
+            if out.semantic_ranking_succeeded is True:
+                semantic_ranking_successes += 1
+            elif out.semantic_ranking_succeeded is False:
+                semantic_ranking_failures += 1
+            if out.semantic_classification_succeeded is True:
+                semantic_classification_successes += 1
+            elif out.semantic_classification_succeeded is False:
+                semantic_classification_failures += 1
+            if out.model_fallback_used or (
+                not out.used_exact_match_shortcut
+                and (out.model_used or out.model_version) != "semantic"
+            ):
+                model_fallback_count += 1
 
     all_slugs = sorted(corpus_by_slug)
     for idx, (slug, official) in enumerate(sampled):
+        opaque_id = hashlib.sha256(
+            f"{slug}:{official.source_key or ''}:{official.sha256 or ''}".encode("utf-8")
+        ).hexdigest()[:16]
+        sample_ids.append(opaque_id)
         # Verbatim submission
         v_sub = Notice(
             kind="submission",
@@ -288,8 +421,7 @@ def run_corpus_regression(
         db.add(v_sub)
         db.flush()
         v_out = comparison.classify_submission(db, v_sub, model=model, threshold=0.20)
-        if model_mode == "semantic" and (v_out.model_version or "") == "mock":
-            model_fallback_count += 1
+        _record_outcome(v_out)
         if v_out.candidate and v_out.candidate.id == official.id:
             verbatim_top1 += 1
         if v_out.student_verdict == "CONFIRMED":
@@ -297,7 +429,7 @@ def run_corpus_regression(
         elif v_out.student_verdict == "CONTRADICTED":
             verbatim_contradicted += 1
 
-        # Altered variants (sampled deterministically so 200 notices -> 1,000 altered checks)
+        # Altered variants
         orig_norm = re.sub(r"\s+", " ", official.redacted_text or "").strip()
         for v_type, v_text in _make_altered_variants(official.redacted_text or "", official.title):
             if re.sub(r"\s+", " ", v_text).strip() == orig_norm:
@@ -315,8 +447,7 @@ def run_corpus_regression(
             db.add(a_sub)
             db.flush()
             a_out = comparison.classify_submission(db, a_sub, model=model, threshold=0.20)
-            if model_mode == "semantic" and (a_out.model_version or "") == "mock":
-                model_fallback_count += 1
+            _record_outcome(a_out)
             if a_out.student_verdict == "CONFIRMED":
                 altered_confirmed += 1
                 altered_by_type[v_type]["confirmed"] += 1
@@ -339,9 +470,13 @@ def run_corpus_regression(
                 db.add(u_sub)
                 db.flush()
                 u_out = comparison.classify_submission(db, u_sub, model=model, threshold=0.20)
+                _record_outcome(u_out)
                 if u_out.student_verdict == "CONFIRMED":
                     unrelated_confirmed += 1
 
+    manifest_checksum = hashlib.sha256(
+        json.dumps({"corpus": corpus_sha256, "split": split, "seed": seed, "samples": sample_ids}).encode("utf-8")
+    ).hexdigest()
     db.close()
     n_ver = len(sampled)
     return RegressionSummary(
@@ -366,6 +501,18 @@ def run_corpus_regression(
         unrelated_total=unrelated_total,
         unrelated_confirmed=unrelated_confirmed,
         elapsed_seconds=round(time.monotonic() - t0, 2),
+        model_requested=model_mode,
+        engines_used=dict(engines_used),
+        semantic_preflight_ok=semantic_preflight_ok,
+        semantic_preflight_error=semantic_preflight_error,
+        semantic_ranking_successes=semantic_ranking_successes,
+        semantic_ranking_failures=semantic_ranking_failures,
+        semantic_classification_successes=semantic_classification_successes,
+        semantic_classification_failures=semantic_classification_failures,
+        exact_match_shortcuts=exact_match_shortcuts,
+        corpus_sha256=corpus_sha256,
+        manifest_checksum=manifest_checksum,
+        sample_ids=sample_ids,
     )
 
 
@@ -379,8 +526,19 @@ def evaluate_gates(summary: RegressionSummary) -> list[str]:
         failures.append(f"Split groups overlap across partitions: {summary.group_overlap_count}")
     if summary.empty_mutation_count != 0:
         failures.append(f"Empty/no-op mutations detected: {summary.empty_mutation_count}")
-    if summary.model_mode == "semantic" and summary.model_fallback_count != 0:
-        failures.append(f"Semantic run fell back to mock {summary.model_fallback_count} time(s)")
+    if summary.model_mode == "semantic":
+        if not summary.semantic_preflight_ok:
+            failures.append(
+                f"Semantic preflight failed: {summary.semantic_preflight_error or 'models unavailable'}"
+            )
+        if summary.model_fallback_count != 0:
+            failures.append(f"Semantic run fell back or failed {summary.model_fallback_count} time(s)")
+        if summary.semantic_ranking_failures != 0:
+            failures.append(f"Semantic ranking failed {summary.semantic_ranking_failures} time(s)")
+        if summary.semantic_classification_failures != 0:
+            failures.append(f"Semantic NLI classification failed {summary.semantic_classification_failures} time(s)")
+        if summary.semantic_classification_successes <= 0:
+            failures.append("Semantic evaluation recorded zero genuine NLI classifications")
     if summary.altered_confirmed != 0:
         failures.append(f"Altered notices confirmed: {summary.altered_confirmed}")
     if summary.unrelated_confirmed != 0:

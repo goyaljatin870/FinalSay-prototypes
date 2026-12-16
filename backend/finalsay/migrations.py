@@ -122,6 +122,7 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "candidate_sha256": "VARCHAR(64)",
         "extraction_sha256": "VARCHAR(64)",
         "detected_differences_json": "TEXT",
+        "candidate_text_snapshot": "TEXT",
     },
 }
 

@@ -47,11 +47,13 @@ _AMOUNT_PERCENT_RE = re.compile(
     re.IGNORECASE,
 )
 _TIME_RE = re.compile(
-    r"\b(?:(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)|(\d{1,2}):(\d{2})\s*(?:hrs?|hours?))\b",
+    r"\b(?:(noon|midnight)|(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)|(\d{1,2}):(\d{2})(?:\s*(hrs?|hours?))?)\b",
     re.IGNORECASE,
 )
 _VENUE_RE = re.compile(
-    r"\b(room(?:\s+no\.?)?|hall|auditorium|block|lt|lecture\s+theatre|lab(?:oratory)?|wing|floor|building)\s*[:#\-]?\s*([a-z0-9]{1,6}(?:-[a-z0-9]{1,4})?)\b",
+    r"\b(room(?:\s+no\.?)?|hall|gate|bay|stand|stop|platform|terminal|dock|counter|window|entrance|exit|"
+    r"auditorium|block|lt|lecture\s+theatre|lab(?:oratory)?|wing|floor|building|sector|zone)\s*[:#\-]?\s*"
+    r"([a-z0-9]{1,6}(?:-[a-z0-9]{1,4})?)\b",
     re.IGNORECASE,
 )
 _COURSE_CODE_RE = re.compile(
@@ -82,7 +84,16 @@ _MODALITY_POS_RE = re.compile(
     re.IGNORECASE,
 )
 _MODALITY_NEG_RE = re.compile(
-    r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|ineligible|no\s+refund|not\s+permitted)\b",
+    r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|banned|disallowed|proscribed|"
+    r"ineligible|no\s+refund|not\s+permitted|not\s+allowed)\b",
+    re.IGNORECASE,
+)
+_FEE_FREE_RE = re.compile(
+    r"\b(?:free\s+of\s+(?:charge|cost)|free\s+for\s+(?:all|every)|is\s+free|gratis|no\s+fee|fee\s+(?:is\s+)?waived|without\s+(?:any\s+)?fee)\b",
+    re.IGNORECASE,
+)
+_FEE_PAID_RE = re.compile(
+    r"\b(?:is\s+paid|paid\s+(?:service|journey|shuttle|travel|entry|ticket)|payable|chargeable|fee\s+(?:is\s+)?(?:applicable|required|payable)|must\s+pay|charges\s+apply)\b",
     re.IGNORECASE,
 )
 _STATUS_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
@@ -120,8 +131,9 @@ _STATUS_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
 
 _ADDED_POLICY_CUE_RE = re.compile(
     r"\b(?:fee|pay|payable|upi|suspend(?:ed)?|cancel(?:led|ed)?|postpon(?:ed)?|eligib(?:le|ility)|"
-    r"mandat(?:ory)?|compuls(?:ory)?|optional|exempt(?:ed)?|prohibited|forbidden|deadline|clos(?:es?|ing)|"
-    r"registration|tomorrow|today|tonight|fine|penalt(?:y|ies)|hostel|portal|submit|barred)\b",
+    r"mandat(?:ory)?|compuls(?:ory)?|optional|exempt(?:ed)?|prohibited|forbidden|banned|deadline|clos(?:es?|ing)|"
+    r"registration|tomorrow|today|tonight|fine|penalt(?:y|ies)|hostel|portal|submit|barred|"
+    r"reserv(?:e|ed|ation)|advance|book(?:ed|ing)?|seats?|tickets?|pass(?:es)?|allowed|permitted)\b",
     re.I,
 )
 _CONTACT_URL_EMAIL_RE = re.compile(
@@ -152,6 +164,7 @@ _SCOPE_RESTRICTED_RE = re.compile(
 )
 _ROLE_NOUN_RE = re.compile(
     r"\b(students?|candidates?|applicants?|examinees?|invigilators?|supervisors?|proctors?|"
+    r"passengers?|drivers?|commuters?|riders?|visitors?|guests?|residents?|hostellers?|"
     r"examiners?|faculty|staff|teachers?|instructors?|wardens?|guards?|parents?|guardians?|coordinators?|hod|dean|registrar)\b",
     re.IGNORECASE,
 )
@@ -169,25 +182,59 @@ _MATERIAL_QUALIFIER_RE = re.compile(
     r"\b(?:digital|electronic|soft\s*copy|printed|hard\s*copy|physical|handwritten|"
     r"signed|unsigned|stamped|original|photocopy|xerox|instead|alternative|substitute|"
     r"id|card|slip|letter|certificate|receipt|pass|form|document|proof|medical|"
-    r"permission|passport|campus|north|south|east|west|central|main|building|annexe|wing|hostel|"
-    r"only|exclusively|except|excluding|first|second|third|fourth|final|"
-    r"postgraduate|undergraduate|international|invigilators?|supervisors?|proctors?)\b",
+    r"permission|passport|ticket|seat|reserved|reservation|advance|"
+    r"campus|north|south|east|west|central|main|building|annexe|wing|hostel|gate|"
+    r"only|exclusively|except|excluding|commuters?|first|second|third|fourth|final|"
+    r"postgraduate|undergraduate|international|invigilators?|supervisors?|proctors?|passengers?|drivers?)\b",
     re.IGNORECASE,
 )
 _OBLIGATION_CLAUSE_RE = re.compile(
-    r"\b(?:must|shall|should|required|mandatory|compulsory|bring|carry|submit|present|produce|hold|held|arrive)\b",
+    r"\b(?:must|shall|should|required|mandatory|compulsory|bring|carry|submit|present|produce|show|wear|reserve|book|hold|held|arrive)\b",
     re.IGNORECASE,
 )
 
 
+def _canonicalize_time_match(m: re.Match[str]) -> str | None:
+    if m.group(1):
+        word = m.group(1).casefold()
+        return "TIME_12_00" if word == "noon" else "TIME_00_00"
+    if m.group(2):
+        hr = int(m.group(2))
+        mn = int(m.group(3) or 0)
+        ampm = m.group(4).replace(".", "").lower()
+        if 1 <= hr <= 12 and 0 <= mn < 60:
+            if ampm == "pm" and hr != 12:
+                hr += 12
+            elif ampm == "am" and hr == 12:
+                hr = 0
+            return f"TIME_{hr:02d}_{mn:02d}"
+        return None
+    if m.group(5):
+        hr = int(m.group(5))
+        mn = int(m.group(6))
+        if not (0 <= hr <= 23 and 0 <= mn < 60):
+            return None
+        has_hrs = bool(m.group(7))
+        if has_hrs or hr == 0 or hr >= 13:
+            return f"TIME_{hr:02d}_{mn:02d}"
+        return f"TIME_AMBIG_{hr:02d}_{mn:02d}"
+    return None
+
+
+def _strip_canonical_times(text: str) -> str:
+    return _TIME_RE.sub(lambda m: _canonicalize_time_match(m) or m.group(0), text)
+
+
 def _canonicalize_clause(sentence: str) -> str:
-    text = sentence.casefold()
+    text = _strip_canonical_times(sentence).casefold()
     text = re.sub(r"\b(?:no\s+later\s+than|latest\s+by|on\s+or\s+before|prior\s+to)\b", " beforebound ", text)
     text = re.sub(r"\b(?:before|until|till|up\s+to)\b", " beforebound ", text)
-    text = re.sub(r"\bby(?=\s+\d)", " beforebound ", text)
+    text = re.sub(r"\bby(?=\s+(?:time_|\d))", " beforebound ", text)
     text = re.sub(r"\b(?:starting\s+(?:at|from)|beginning\s+(?:at|from)|at\s+or\s+after|onwards|beyond)\b", " afterbound ", text)
     text = re.sub(r"\b(?:hard\s+copy(?:\s+of)?|printed\s+copy(?:\s+of)?|printed)\b", " physicalcopy ", text)
-    text = re.sub(r"\b(?:need\s+to|have\s+to|ought\s+to)\b", " must ", text)
+    text = re.sub(r"\b(?:need\s+to|have\s+to|ought\s+to|are\s+required\s+to|is\s+required\s+to)\b", " must ", text)
+    text = re.sub(r"\bfree\s+of\s+(?:charge|cost)\b", " free ", text)
+    text = re.sub(r"\b(?:permitted|allowed)\b", " allowed ", text)
     return text
 
 
@@ -312,33 +359,29 @@ def _normalize_amount_token(raw: str) -> str:
 def extract_times(text: str) -> set[str]:
     times: set[str] = set()
     for m in _TIME_RE.finditer(text):
-        if m.group(1):
-            hr = int(m.group(1))
-            mn = int(m.group(2) or 0)
-            ampm = m.group(3).replace(".", "").lower()
-            if 1 <= hr <= 12 and 0 <= mn < 60:
-                if ampm == "pm" and hr != 12:
-                    hr += 12
-                elif ampm == "am" and hr == 12:
-                    hr = 0
-                times.add(f"{hr:02d}:{mn:02d}")
-        elif m.group(4):
-            hr = int(m.group(4))
-            mn = int(m.group(5))
-            if 0 <= hr <= 23 and 0 <= mn < 60:
-                times.add(f"{hr:02d}:{mn:02d}")
+        tok = _canonicalize_time_match(m)
+        if tok is None:
+            continue
+        if tok.startswith("TIME_AMBIG_"):
+            times.add("ambig:" + tok.removeprefix("TIME_AMBIG_").replace("_", ":"))
+        else:
+            times.add(tok.removeprefix("TIME_").replace("_", ":"))
     return times
 
 
-def extract_venues(text: str) -> set[str]:
-    venues: set[str] = set()
+def extract_venue_sequence(text: str) -> list[str]:
+    venues: list[str] = []
     for m in _VENUE_RE.finditer(text):
         kind = re.sub(r"\s+", " ", m.group(1).lower()).replace("room no.", "room").replace("room no", "room").strip()
         code = m.group(2).upper()
         if code.lower() in _VENUE_NON_CODES:
             continue
-        venues.add(f"{kind} {code}")
+        venues.append(f"{kind} {code}")
     return venues
+
+
+def extract_venues(text: str) -> set[str]:
+    return set(extract_venue_sequence(text))
 
 
 def extract_course_codes(text: str) -> set[str]:
@@ -611,9 +654,11 @@ def compare_structured_facts(
             )
         )
 
-    # 4. Rooms / halls / venues (detect changes AND newly added venues absent from official notice)
-    p_venues = extract_venues(p_body)
-    h_venues = extract_venues(h_body)
+    # 4. Rooms / halls / venues (detect set changes, additions, and swapped route/order direction)
+    p_venue_seq = extract_venue_sequence(p_body)
+    h_venue_seq = extract_venue_sequence(h_body)
+    p_venues = set(p_venue_seq)
+    h_venues = set(h_venue_seq)
     if (p_venues and h_venues and p_venues != h_venues) or (not p_venues and h_venues):
         diffs.append(
             FactualDifference(
@@ -622,6 +667,16 @@ def compare_structured_facts(
                 official_value=", ".join(sorted(p_venues)) if p_venues else "Not specified",
                 submitted_value=", ".join(sorted(h_venues)),
                 summary=f"Venue/room mismatch: official {', '.join(sorted(p_venues)) if p_venues else 'none'} vs submitted {', '.join(sorted(h_venues))}.",
+            )
+        )
+    elif len(p_venue_seq) >= 2 and p_venue_seq != h_venue_seq:
+        diffs.append(
+            FactualDifference(
+                category="venue_direction",
+                label="Route / Venue Sequence",
+                official_value=" -> ".join(p_venue_seq),
+                submitted_value=" -> ".join(h_venue_seq),
+                summary=f"Route or venue order mismatch: official '{' -> '.join(p_venue_seq)}' vs submitted '{' -> '.join(h_venue_seq)}'.",
             )
         )
 
@@ -709,6 +764,20 @@ def compare_structured_facts(
                 )
             )
 
+    # 9b. Free vs paid / fee-required polarity
+    p_free, p_paid = bool(_FEE_FREE_RE.search(p_body)), bool(_FEE_PAID_RE.search(p_body))
+    h_free, h_paid = bool(_FEE_FREE_RE.search(h_body)), bool(_FEE_PAID_RE.search(h_body))
+    if (p_free and h_paid and not p_paid) or (p_paid and h_free and not p_free):
+        diffs.append(
+            FactualDifference(
+                category="fee_requirement",
+                label="Fee Requirement (Free vs Paid)",
+                official_value="Free / waived" if p_free else "Paid / fee applicable",
+                submitted_value="Paid / fee applicable" if h_paid else "Free / waived",
+                summary="Conflicting fee obligation: official vs submitted copy disagrees on whether service is free or paid.",
+            )
+        )
+
     # 10. Per-clause negation, modality, and numeric edits on aligned sentences
     p_sents = _sentence_split(p_body)
     h_sents = _sentence_split(h_body)
@@ -770,12 +839,28 @@ def compare_structured_facts(
                 )
             )
             break
+        p_c_times = extract_times(best_s_p)
+        h_c_times = extract_times(s_h)
+        if p_c_times and h_c_times and p_c_times != h_c_times:
+            diffs.append(
+                FactualDifference(
+                    category="times",
+                    label="Event / Schedule Time Binding",
+                    official_value=", ".join(sorted(p_c_times)),
+                    submitted_value=", ".join(sorted(h_c_times)),
+                    summary=(
+                        f"Conflicting time bound to event in matching clause: "
+                        f"official '{best_s_p[:85]}' vs submitted '{s_h[:85]}'."
+                    ),
+                )
+            )
+            break
         p_nums = {
-            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", best_s_p)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", _strip_canonical_times(best_s_p))
             if not re.fullmatch(r"20\d{2}", tok)
         }
         h_nums = {
-            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", s_h)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", _strip_canonical_times(s_h))
             if not re.fullmatch(r"20\d{2}", tok)
         }
         if p_nums and h_nums and p_nums != h_nums:
@@ -892,6 +977,10 @@ def compare_structured_facts(
         for s_p in p_sents:
             if not (
                 _OBLIGATION_CLAUSE_RE.search(s_p)
+                or _MODALITY_POS_RE.search(s_p)
+                or _MODALITY_NEG_RE.search(s_p)
+                or _FEE_FREE_RE.search(s_p)
+                or _FEE_PAID_RE.search(s_p)
                 or _TIME_RE.search(s_p)
                 or _AMOUNT_PERCENT_RE.search(s_p)
                 or _SCOPE_UNIVERSAL_RE.search(s_p)

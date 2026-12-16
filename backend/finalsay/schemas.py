@@ -241,6 +241,11 @@ class ComparisonResponse(BaseModel):
     duplicate_submission_id: int | None = None
     detected_differences: list[dict[str, str]] = []
     model_version: str | None = None
+    evidence_status: Literal["current", "changed", "unavailable", "unknown"] = "current"
+    evidence_changed_reason: str | None = None
+    historical_candidate_sha256: str | None = None
+    historical_extraction_sha256: str | None = None
+    historical_official_text: str | None = None
     submitted_at: UtcDatetime | None = None
     verified_at: UtcDatetime | None = None
     limitations: list[str] = []

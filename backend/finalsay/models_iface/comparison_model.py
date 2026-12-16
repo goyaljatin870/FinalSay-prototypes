@@ -21,6 +21,7 @@ from finalsay.config import get_settings
 from finalsay.models import RELATIONSHIP_LABELS
 from finalsay.services.fact_diff import (
     _NEGATION_RE,
+    _strip_canonical_times,
     compare_structured_facts,
     dates_conflict as _dates_conflict,
     extract_full_dates as _extract_full_dates,
@@ -41,7 +42,8 @@ _MODALITY_POSITIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _MODALITY_NEGATIVE_RE = re.compile(
-    r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|ineligible|no\s+refund|not\s+permitted)\b",
+    r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|banned|disallowed|proscribed|"
+    r"ineligible|no\s+refund|not\s+permitted|not\s+allowed)\b",
     re.IGNORECASE,
 )
 
@@ -110,11 +112,11 @@ def _find_physical_body_mismatch(p_body: str, h_body: str) -> str | None:
                 f"official '{best_s_p[:110]}' vs submitted '{s_h[:110]}'."
             )
         p_nums = {
-            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", best_s_p)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", _strip_canonical_times(best_s_p))
             if not re.fullmatch(r"20\d{2}", tok)
         }
         h_nums = {
-            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", s_h)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", _strip_canonical_times(s_h))
             if not re.fullmatch(r"20\d{2}", tok)
         }
         if p_nums and h_nums and p_nums != h_nums:

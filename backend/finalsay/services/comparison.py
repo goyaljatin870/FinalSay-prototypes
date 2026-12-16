@@ -697,6 +697,7 @@ class Candidate:
     semantic_similarity: float | None = None
     title_similarity: float = 0.0
     exact_match: bool = False
+    lexical_fallback: bool = False
 
 
 def retrieve_candidates(
@@ -768,6 +769,7 @@ def retrieve_candidates(
 
     model = model or get_comparison_model()
     semantic_ranker = getattr(model, "rank_candidates", None)
+    semantic_rank_fallback = False
     if semantic_ranker is not None:
         try:
             ranked = semantic_ranker(submission, officials)
@@ -777,6 +779,7 @@ def retrieve_candidates(
             if not isinstance(exc, SemanticModelUnavailable):
                 raise
             ranked = None
+            semantic_rank_fallback = True
         if ranked is not None:
             minimum = get_settings().semantic_candidate_threshold
             non_conflicting = [
@@ -851,6 +854,7 @@ def retrieve_candidates(
                 score=score,
                 title_similarity=title_similarity,
                 exact_match=(official.id == exact_id),
+                lexical_fallback=semantic_rank_fallback,
             )
         )
 
@@ -925,6 +929,13 @@ class ComparisonOutcome:
     duplicate_submission_id: int | None = None
     detected_differences: list[dict[str, str]] = field(default_factory=list)
     model_version: str | None = None
+    model_requested: str | None = None
+    model_used: str | None = None
+    retrieval_mode: str | None = None
+    semantic_ranking_succeeded: bool | None = None
+    semantic_classification_succeeded: bool | None = None
+    used_exact_match_shortcut: bool = False
+    model_fallback_used: bool = False
     limitations: list[str] = field(default_factory=list)
 
 
@@ -1108,7 +1119,12 @@ def classify_submission(
     evidence: list[str] = []
     student_summary: str | None = None
     student_verdict = "NEEDS_MANUAL_VERIFICATION"
+    model_requested = model.name
     outcome_model_name = model.name
+    semantic_ranking_succeeded: bool | None = True if model_requested == "semantic" else None
+    semantic_classification_succeeded: bool | None = None
+    used_exact_match_shortcut = False
+    model_fallback_used = False
     try:
         candidates = retrieve_candidates(db, submission, model=model)
     except Exception as exc:  # model unavailable: preserve API flow as unresolved
@@ -1117,9 +1133,21 @@ def classify_submission(
         if not isinstance(exc, SemanticModelUnavailable):
             raise
         candidates = []
+        semantic_ranking_succeeded = False
+        model_fallback_used = True
         evidence.append(str(exc))
     best = candidates[0].notice if candidates else None
     best_score = candidates[0].score if candidates else None
+    if candidates and candidates[0].lexical_fallback:
+        semantic_ranking_succeeded = False
+        model_fallback_used = True
+    retrieval_mode = (
+        "none" if not candidates
+        else "exact" if candidates[0].exact_match
+        else "semantic+tfidf" if candidates[0].semantic_similarity is not None
+        else "tfidf_fallback" if candidates[0].lexical_fallback
+        else "tfidf"
+    )
     if candidates and candidates[0].semantic_similarity is not None:
         evidence.append(
             "Candidate retrieval: combined embedding/lexical rank "
@@ -1228,6 +1256,7 @@ def classify_submission(
             )
 
             if is_verbatim_match:
+                used_exact_match_shortcut = True
                 label, confidence, rationale = (
                     "consistent",
                     0.99,
@@ -1247,6 +1276,8 @@ def classify_submission(
                     if detailed is not None:
                         label, confidence, rationale, model_evidence = detailed(premise, hypothesis)
                         evidence.extend(model_evidence)
+                        if model_requested == "semantic":
+                            semantic_classification_succeeded = True
                     else:
                         label, confidence, rationale = model.classify(premise, hypothesis)
                         evidence.append(rationale)
@@ -1255,6 +1286,9 @@ def classify_submission(
 
                     if not isinstance(exc, SemanticModelUnavailable):
                         raise
+                    outcome_model_name = "semantic-unavailable"
+                    semantic_classification_succeeded = False
+                    model_fallback_used = True
                     label, confidence, rationale = (
                         "unresolved",
                         0.0,
@@ -1478,6 +1512,14 @@ def classify_submission(
         if dup_note not in evidence:
             evidence.append(dup_note)
 
+    snapshot_text = ""
+    if best is not None:
+        from finalsay.services.fact_diff import strip_scraper_wrappers
+
+        cand_redacted = (best.redacted_text or "").strip()
+        supp_redacted = (getattr(best, "supplemental_extracted_text", "") or "").strip()
+        snapshot_text = supp_redacted if (supp_redacted and len(strip_scraper_wrappers(cand_redacted)) < len(supp_redacted)) else cand_redacted
+
     edge.evidence_json = json.dumps(evidence)
     edge.candidate_score = best_score
     edge.student_verdict = student_verdict
@@ -1485,6 +1527,7 @@ def classify_submission(
     edge.candidate_sha256 = best.sha256 if best is not None else None
     edge.extraction_sha256 = extraction_snapshot_sha256(best)
     edge.detected_differences_json = json.dumps(locals().get("detected_differences", []))
+    edge.candidate_text_snapshot = snapshot_text[:40_000] if snapshot_text else None
     db.flush()
 
     limitations: list[str] = []
@@ -1518,5 +1561,12 @@ def classify_submission(
         duplicate_submission_id=duplicate_submission_id,
         detected_differences=locals().get("detected_differences", []),
         model_version=outcome_model_name,
+        model_requested=model_requested,
+        model_used=outcome_model_name,
+        retrieval_mode=retrieval_mode,
+        semantic_ranking_succeeded=semantic_ranking_succeeded,
+        semantic_classification_succeeded=semantic_classification_succeeded,
+        used_exact_match_shortcut=used_exact_match_shortcut,
+        model_fallback_used=model_fallback_used,
         limitations=limitations,
     )

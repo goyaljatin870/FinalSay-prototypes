@@ -8,8 +8,10 @@ hypothesis. Both models are lazy-loaded and run locally on CPU.
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime, timezone
 import re
 import hashlib
+import math
 import os
 import tempfile
 import threading
@@ -34,6 +36,11 @@ class SemanticModelUnavailable(RuntimeError):
 _MODEL_LOCK = threading.RLock()
 _EMBEDDING_CACHE_LOCK = threading.RLock()
 _PAIR_CACHE_LOCK = threading.RLock()
+_RUNTIME_CANARY: dict[str, object] = {
+    "verified": False,
+    "detail": "Bounded semantic inference verification has not completed yet.",
+    "verified_at": None,
+}
 _MAX_EMBEDDING_CACHE = 16384
 _MAX_PAIR_CACHE = 2048
 _MONTHS = {
@@ -480,10 +487,40 @@ def get_semantic_model() -> SemanticComparisonModel:
     return SemanticComparisonModel()
 
 
+def verify_semantic_runtime() -> bool:
+    """Run one bounded offline inference canary and cache its verification outcome."""
+    global _RUNTIME_CANARY
+    try:
+        model = get_semantic_model()
+        vec = model.embed(["The examination starts on 10 March 2026."])
+        if vec.shape[0] != 1 or not all(math.isfinite(float(x)) for x in vec[0]):
+            raise SemanticModelUnavailable("Embedding canary produced non-finite values.")
+        lbl, conf, _rat, _ev = model.classify_with_evidence(
+            "The examination starts on 10 March 2026.",
+            "The examination starts on 24 March 2026.",
+        )
+        if not math.isfinite(conf) or lbl == "consistent":
+            raise SemanticModelUnavailable(f"NLI canary produced unexpected result {(lbl, conf)!r}.")
+        _RUNTIME_CANARY = {
+            "verified": True,
+            "detail": f"Bounded embedding and NLI canary verified (label={lbl}, conf={conf:.2f}).",
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _RUNTIME_CANARY = {
+            "verified": False,
+            "detail": f"Semantic inference canary failed: {type(exc).__name__}",
+            "verified_at": None,
+        }
+        return False
+
+
 def semantic_model_status() -> dict[str, object]:
-    """Inspect local cache status for the semantic embedding and NLI models without loading them."""
+    """Inspect local cache and runtime canary status for semantic models without running heavy inference."""
     settings = get_settings()
     details: dict[str, object] = {
+        "schema_version": 2,
         "status": "unavailable",
         "model": "semantic",
         "embedding_model": settings.semantic_embedding_model,
@@ -491,6 +528,11 @@ def semantic_model_status() -> dict[str, object]:
         "available": False,
         "cached": False,
         "loaded": bool(_load_models.cache_info().currsize > 0),
+        "embedding_cached": False,
+        "nli_cached": False,
+        "inference_verified": bool(_RUNTIME_CANARY.get("verified")),
+        "inference_detail": str(_RUNTIME_CANARY.get("detail") or ""),
+        "inference_verified_at": _RUNTIME_CANARY.get("verified_at"),
         "error_code": None,
         "detail": "Semantic model cache check pending.",
     }
