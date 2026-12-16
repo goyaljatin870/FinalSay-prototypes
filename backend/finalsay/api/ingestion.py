@@ -91,15 +91,17 @@ def _validate_upload_filename(raw_filename: str | None, content_type: str) -> st
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Invalid filename.",
         )
-    parts = [p.lower() for p in raw_filename.split(".") if p]
+    parts = [p.lower() for p in cleaned.split(".") if p]
     if len(parts) > 1:
         suffixes = [f".{part}" for part in parts[1:]]
-        if any(ext in _DANGEROUS_UPLOAD_EXTENSIONS for ext in suffixes):
+        final_ext = suffixes[-1]
+        penultimate_ext = suffixes[-2] if len(suffixes) >= 2 else ""
+        _DOUBLE_EXT_BLOCKED = {".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".vbs", ".dll", ".js", ".jar", ".php", ".py", ".rb"}
+        if final_ext in _DANGEROUS_UPLOAD_EXTENSIONS or penultimate_ext in _DOUBLE_EXT_BLOCKED:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
                 detail="Unsupported or executable file extension.",
             )
-        final_ext = suffixes[-1]
         if final_ext not in _ALLOWED_UPLOAD_EXTENSIONS:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
