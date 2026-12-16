@@ -301,7 +301,7 @@ def test_verification_manipulation_sqli_ssrf_and_staticwebapp_csp(client, db_ses
     assert spoof.status_code == 200
     data = spoof.json()
     assert data["authenticity_tier"] == "Suspicious"
-    assert data["verification_status"] == "Suspicious / Conflicts Detected"
+    assert data["verification_status"] == "Requires Manual Verification (Suspicious Cues)"
 
     # SQL injection strings inside student & admin search filters stay parameterized and safe
     sqli = "' OR 1=1 -- ; DROP TABLE \"user\";"

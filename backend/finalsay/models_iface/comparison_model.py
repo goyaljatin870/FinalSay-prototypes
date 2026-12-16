@@ -159,8 +159,8 @@ class MockComparisonModel(ComparisonModel):
     name = "mock"
 
     def classify(self, premise: str, hypothesis: str) -> Classification:
-        p_body = _strip_posted_headers(premise)
-        h_body = _strip_posted_headers(hypothesis)
+        p_body = _strip_scraper_wrappers(premise)
+        h_body = hypothesis or ""
         p_norm = re.sub(r"\s+", " ", p_body).strip()
         h_norm = re.sub(r"\s+", " ", h_body).strip()
         if p_norm and h_norm and p_norm == h_norm:
@@ -176,12 +176,15 @@ class MockComparisonModel(ComparisonModel):
         p_tokens, h_tokens = _tokens(p_body), _tokens(h_body)
         shared_count = len(p_tokens & h_tokens)
         body_overlap = _overlap(p_body, h_body)
-        raw_overlap = _overlap(_strip_scraper_wrappers(premise), _strip_scraper_wrappers(hypothesis))
+        raw_overlap = _overlap(_strip_scraper_wrappers(premise), hypothesis)
         overlap = max(body_overlap, raw_overlap) if (len(p_tokens) < 25 or len(h_tokens) < 25) else body_overlap
         containment = (shared_count / len(h_tokens)) if h_tokens else 0.0
 
-        # Do not assert date/cue verdicts across full unrelated notices based purely on dates.
-        if len(p_tokens) >= 25 and len(h_tokens) >= 25 and body_overlap < 0.22 and containment < 0.65:
+        # Do not assert date/cue verdicts across unrelated notices.
+        if (
+            (len(p_tokens) >= 25 and len(h_tokens) >= 25 and body_overlap < 0.22 and containment < 0.65)
+            or (len(p_tokens) >= 5 and len(h_tokens) >= 5 and body_overlap < 0.15 and containment < 0.30)
+        ):
             return (
                 "unresolved",
                 round(max(0.20, min(0.45, body_overlap + 0.15)), 2),

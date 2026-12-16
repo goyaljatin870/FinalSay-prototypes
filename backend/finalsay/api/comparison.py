@@ -116,6 +116,7 @@ def build_comparison_response(
                 for d in compare_structured_facts(
                     best_source_text,
                     submission.redacted_text or "",
+                    official_title=resolved_candidate.title,
                     official_issuer=resolved_candidate.issuer,
                     submitted_issuer=submission.issuer,
                 )

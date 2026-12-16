@@ -177,7 +177,7 @@ def test_phishing_shortlink_and_upi_cues_mark_suspicious_even_without_official_m
         db_session, phishing_sub, model=MockComparisonModel()
     )
     assert outcome.authenticity_tier == "Suspicious"
-    assert outcome.verification_status == "Suspicious / Conflicts Detected"
+    assert outcome.verification_status == "Requires Manual Verification (Suspicious Cues)"
     assert any("shortened" in item.lower() or "upi" in item.lower() for item in outcome.suspicious_signals)
 
 

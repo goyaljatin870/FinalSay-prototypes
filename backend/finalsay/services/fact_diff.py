@@ -285,21 +285,171 @@ def _sentence_split(text: str) -> list[str]:
     return [re.sub(r"\s+", " ", part).strip() for part in parts if len(unicode_tokens(part)) >= 3]
 
 
+def extract_header_fields(text: str) -> dict[str, str]:
+    """Extract explicit header lines (Subject/Title, Issuer/Dept, Date, Ref No) without discarding content."""
+    fields: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = re.match(r"^(subject|title)\s*:\s*(.+)$", stripped, re.IGNORECASE)
+        if m and "subject" not in fields:
+            fields["subject"] = re.sub(r"\s+", " ", m.group(2)).strip()
+            continue
+        m = re.match(r"^(?:issued\s+by|department|from)\s*:\s*(.+)$", stripped, re.IGNORECASE)
+        if m and "issuer" not in fields:
+            fields["issuer"] = re.sub(r"\s+", " ", m.group(1)).strip()
+            continue
+        m = re.match(r"^(?:publication\s+date|published(?:\s+date|\s+on)?|dated?)\s*:\s*(.+)$", stripped, re.IGNORECASE)
+        if m and "date" not in fields:
+            fields["date"] = re.sub(r"\s+", " ", m.group(1)).strip()
+            continue
+        m = re.match(r"^(?:ref(?:erence)?\s*(?:no\.?|number)?|circular\s*(?:no\.?|code)?)\s*[:.]\s*(.+)$", stripped, re.IGNORECASE)
+        if m and "reference_no" not in fields:
+            fields["reference_no"] = re.sub(r"\s+", " ", m.group(1)).strip()
+            continue
+    return fields
+
+
+def compare_header_fields(
+    official_text: str,
+    submitted_text: str,
+    *,
+    official_title: str | None = None,
+    official_issuer: str | None = None,
+) -> list[FactualDifference]:
+    """Compare explicit header lines; missing in submission is allowed, changed or added is a difference."""
+    off = extract_header_fields(official_text)
+    sub = extract_header_fields(submitted_text)
+    if official_title and "subject" not in off:
+        off["subject"] = re.sub(r"\s+", " ", official_title).strip()
+    if official_issuer and "issuer" not in off:
+        off["issuer"] = re.sub(r"\s+", " ", official_issuer).strip()
+
+    diffs: list[FactualDifference] = []
+    if "date" in sub:
+        sub_d = extract_full_dates(sub["date"])
+        off_d = extract_full_dates(off["date"]) if "date" in off else []
+        if off_d:
+            if not sub_d or dates_conflict(off_d, sub_d):
+                diffs.append(
+                    FactualDifference(
+                        category="header_date",
+                        label="Header Issue Date",
+                        official_value=off["date"],
+                        submitted_value=sub["date"],
+                        summary=f"Header date conflict: official lists '{off['date']}', submitted states '{sub['date']}'.",
+                    )
+                )
+        elif "date" in off and sub["date"].casefold() != off["date"].casefold():
+            diffs.append(
+                FactualDifference(
+                    category="header_date",
+                    label="Header Issue Date",
+                    official_value=off["date"],
+                    submitted_value=sub["date"],
+                    summary=f"Header date mismatch: official lists '{off['date']}', submitted states '{sub['date']}'.",
+                )
+            )
+        elif "date" not in off:
+            diffs.append(
+                FactualDifference(
+                    category="header_date",
+                    label="Header Issue Date",
+                    official_value="Not present",
+                    submitted_value=sub["date"],
+                    summary=f"Submission adds header date '{sub['date']}' absent from the official notice.",
+                )
+            )
+
+    if "issuer" in sub:
+        off_iss = off.get("issuer")
+        if off_iss and sub["issuer"].casefold() != off_iss.casefold():
+            diffs.append(
+                FactualDifference(
+                    category="header_issuer",
+                    label="Header Issuer / Department",
+                    official_value=off_iss,
+                    submitted_value=sub["issuer"],
+                    summary=f"Header issuer mismatch: official lists '{off_iss}', submitted claims '{sub['issuer']}'.",
+                )
+            )
+        elif not off_iss:
+            diffs.append(
+                FactualDifference(
+                    category="header_issuer",
+                    label="Header Issuer / Department",
+                    official_value="Not present",
+                    submitted_value=sub["issuer"],
+                    summary=f"Submission adds issuer header '{sub['issuer']}' absent from the official notice.",
+                )
+            )
+
+    if "subject" in sub:
+        off_subj = off.get("subject")
+        if off_subj and sub["subject"].casefold() != off_subj.casefold():
+            diffs.append(
+                FactualDifference(
+                    category="header_subject",
+                    label="Header Subject / Title",
+                    official_value=off_subj,
+                    submitted_value=sub["subject"],
+                    summary=f"Header subject mismatch: official title/subject is '{off_subj}', submitted claims '{sub['subject']}'.",
+                )
+            )
+        elif not off_subj:
+            if re.search(
+                r"\b(?:cancel(?:led|ed|lation)?|waiv(?:ed|er)|do\s+not\s+pay|fee|postpon|reschedul|closed|holiday|suspended)\b",
+                sub["subject"],
+                re.IGNORECASE,
+            ):
+                diffs.append(
+                    FactualDifference(
+                        category="header_subject",
+                        label="Header Subject / Title",
+                        official_value="Not present",
+                        submitted_value=sub["subject"],
+                        summary=f"Submission adds subject header '{sub['subject']}' absent from the official notice.",
+                    )
+                )
+
+    if "reference_no" in sub:
+        off_ref = off.get("reference_no")
+        if off_ref and re.sub(r"[^A-Z0-9]", "", sub["reference_no"].upper()) != re.sub(r"[^A-Z0-9]", "", off_ref.upper()):
+            diffs.append(
+                FactualDifference(
+                    category="header_reference_no",
+                    label="Header Reference No.",
+                    official_value=off_ref,
+                    submitted_value=sub["reference_no"],
+                    summary=f"Header reference mismatch: official lists '{off_ref}', submitted cites '{sub['reference_no']}'.",
+                )
+            )
+
+    return diffs
+
+
 def compare_structured_facts(
     official_text: str,
     submitted_text: str,
     *,
+    official_title: str | None = None,
     official_issuer: str | None = None,
     submitted_issuer: str | None = None,
 ) -> list[FactualDifference]:
     """Extract and compare critical notice facts across two notices.
 
-    Only compares fields present on both sides (or fabricated reference numbers)
-    to avoid false-positive mismatches on partial summaries.
+    Only strips scraper wrapper lines from the official notice; never strips
+    headers from the student's submission.
     """
-    p_body = strip_posted_headers(official_text or "")
-    h_body = strip_posted_headers(submitted_text or "")
-    diffs: list[FactualDifference] = []
+    p_body = strip_scraper_wrappers(official_text or "")
+    h_body = submitted_text or ""
+    diffs: list[FactualDifference] = compare_header_fields(
+        official_text or "",
+        submitted_text or "",
+        official_title=official_title,
+        official_issuer=official_issuer,
+    )
 
     # 1. Dates in body
     p_dates = extract_full_dates(p_body)
@@ -349,17 +499,17 @@ def compare_structured_facts(
             )
         )
 
-    # 4. Rooms / halls / venues
+    # 4. Rooms / halls / venues (detect changes AND newly added venues absent from official notice)
     p_venues = extract_venues(p_body)
     h_venues = extract_venues(h_body)
-    if p_venues and h_venues and p_venues != h_venues:
+    if (p_venues and h_venues and p_venues != h_venues) or (not p_venues and h_venues):
         diffs.append(
             FactualDifference(
                 category="venues",
                 label="Room / Venue",
-                official_value=", ".join(sorted(p_venues)),
+                official_value=", ".join(sorted(p_venues)) if p_venues else "Not specified",
                 submitted_value=", ".join(sorted(h_venues)),
-                summary=f"Venue/room mismatch: official {sorted(p_venues)} vs submitted {sorted(h_venues)}.",
+                summary=f"Venue/room mismatch: official {', '.join(sorted(p_venues)) if p_venues else 'none'} vs submitted {', '.join(sorted(h_venues))}.",
             )
         )
 
