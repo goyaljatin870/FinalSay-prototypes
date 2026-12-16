@@ -85,7 +85,7 @@ echo "Microsoft.Web registrationState=$WEB_STATE"
 REGISTERED_RPS=$(az provider list --query "[?registrationState=='Registered'].namespace" -o tsv 2>/dev/null | tr '\n' ' ' || true)
 echo "Registered Azure RPs: $REGISTERED_RPS"
 
-SUB_SUFFIX=$(az account show --query id -o tsv | tr -d '-\r\n' | tail -c 8)
+SUB_SUFFIX=$(az account show --query id -o tsv | python3 -c "import sys; print(sys.stdin.read().strip().replace('-', '')[-8:])")
 WEBAPP_NAME="${INDIA_POLLER_WEBAPP_NAME:-finalsay-in-poller-${SUB_SUFFIX}}"
 
 POLLER_HOST=$(az webapp show --name "$WEBAPP_NAME" --resource-group "$RG_NAME" --query defaultHostName -o tsv 2>/dev/null || true)
