@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     scrape_connect_timeout_seconds: int = Field(default=18, ge=5, le=60)
     scrape_proxy_url: str | None = Field(default=None, repr=False)
     scrape_proxy_hosts: str = ""
+    remote_sync_only_slugs: str = ""
 
     # Optional Google service-account file for official Delhi catalog PDFs
     # stored in Drive. The account needs read access to the linked files.

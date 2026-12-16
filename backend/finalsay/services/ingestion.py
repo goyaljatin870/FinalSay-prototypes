@@ -590,6 +590,8 @@ def fetch_all(
         adapters.extend((adapter, None) for adapter in get_fixture_adapters())
     configured_sources = []
     if include_live_sources:
+        from finalsay.config import get_settings
+
         source_query = select(Institution).where(
             Institution.active.is_(True),
             Institution.scrape_enabled.is_(True),
@@ -597,6 +599,14 @@ def fetch_all(
         )
         if source_slugs is not None:
             source_query = source_query.where(Institution.slug.in_(source_slugs))
+        else:
+            remote_only = {
+                s.strip()
+                for s in (get_settings().remote_sync_only_slugs or "").split(",")
+                if s.strip()
+            }
+            if remote_only:
+                source_query = source_query.where(Institution.slug.not_in(remote_only))
         configured_sources = list(
             db.scalars(source_query.order_by(Institution.id)).all()
         )

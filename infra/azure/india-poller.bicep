@@ -18,7 +18,7 @@ param slugs string = 'university-of-delhi,university-of-mumbai'
 param cronSecret string
 
 @description('Hourly cron schedule expression (UTC).')
-param cronExpression string = '15 * * * *'
+param cronExpression string = '10 * * * *'
 
 var uniqueSuffix = uniqueString(resourceGroup().id, location)
 var logAnalyticsName = '${appName}-logs-${take(uniqueSuffix, 6)}'

@@ -1,6 +1,10 @@
 #!/usr/bin/env sh
 set -e
 
+if [ "$#" -gt 0 ]; then
+  exec "$@"
+fi
+
 echo "==> Initializing FinalSay database and official notice sources..."
 python - <<'PY'
 import os

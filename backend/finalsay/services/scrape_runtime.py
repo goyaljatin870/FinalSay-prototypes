@@ -613,35 +613,51 @@ def run_scheduled_poll_cycle(
             next_delay = interval_seconds
 
         state = db.get(ScrapeScheduleState, 1)
-        state.status = (
-            "partial"
-            if summary.get("errors") or extraction_refresh.get("errors")
-            else "ok"
-        )
-        completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        state.last_completed_at = completed_at
-        if state.status == "ok" and summary.get("institutions"):
-            state.last_success_at = completed_at
-        state.failure_streak = failure_streak
-        state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
-        errors = [
-            f"{item.get('name') or item.get('slug')}: {item['error']}"
+        local_has_errors = bool(summary.get("errors") or extraction_refresh.get("errors"))
+        failed_sources: list[str] = [
+            str(item.get("slug") or item.get("name") or "unknown")
             for item in summary.get("institutions", [])
             if item.get("error")
         ]
-        errors.extend(str(error) for error in extraction_refresh.get("errors", []))
-        state.last_error = " | ".join(errors)[:4_000] or None
+        completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        from finalsay.config import get_settings
+
+        remote_only = {
+            s.strip()
+            for s in (get_settings().remote_sync_only_slugs or "").split(",")
+            if s.strip()
+        }
+        if not local_has_errors and remote_only:
+            # Verify every active enabled institution (including remote-synced
+            # sources skipped by fetch_all) before claiming overall status "ok".
+            recomputed = recompute_schedule_state_from_latest_runs(db, interval_seconds)
+            state = db.get(ScrapeScheduleState, 1)
+            failed_sources = list(recomputed["failed_sources"])
+            if failed_sources:
+                failure_streak += 1
+                next_delay = _source_retry_delay(interval_seconds, failure_streak)
+                state.failure_streak = failure_streak
+                state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
+        else:
+            state.status = "partial" if local_has_errors else "ok"
+            state.last_completed_at = completed_at
+            if state.status == "ok" and summary.get("institutions"):
+                state.last_success_at = completed_at
+            state.failure_streak = failure_streak
+            state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
+            errors = [
+                f"{item.get('name') or item.get('slug')}: {item['error']}"
+                for item in summary.get("institutions", [])
+                if item.get("error")
+            ]
+            errors.extend(str(error) for error in extraction_refresh.get("errors", []))
+            state.last_error = " | ".join(errors)[:4_000] or None
         db.commit()
         logger.info(
             "Scheduled notice poll completed: created=%d modified=%d unchanged=%d errors=%d extractions=%d extraction_errors=%d",
             summary["created"], summary["modified"], summary["skipped"], summary["errors"],
             extraction_refresh["stored"], len(extraction_refresh["errors"]),
         )
-        failed_sources = [
-            str(item.get("slug") or item.get("name") or "unknown")
-            for item in summary.get("institutions", [])
-            if item.get("error")
-        ]
         return {
             "status": state.status,
             "created": summary["created"],

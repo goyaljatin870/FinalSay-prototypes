@@ -638,3 +638,88 @@ def test_remote_sync_cli_collects_and_pushes_batches(monkeypatch):
     assert posts[0][0] == "https://example.azurecontainerapps.io/api/ingest/sync"
     assert posts[0][1]["notices"][0]["metadata"]["title"] == "Exam Schedule Dec 2026"
     assert posts[0][1]["backfill_cursor"] == "offset:20"
+
+
+def test_remote_sync_only_slugs_requires_all_latest_runs_ok(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timezone
+    import logging
+    from finalsay.config import get_settings
+    from finalsay.models import Institution, ScrapeRun
+    from finalsay.services import ingestion, scrape_runtime
+
+    monkeypatch.setattr(get_settings(), "remote_sync_only_slugs", "university-of-delhi")
+    inst_thapar = Institution(
+        name="Thapar",
+        slug="thapar-local",
+        source_url="https://www.thapar.edu/students/pages/student-notices",
+        scrape_type="thapar_html",
+        scrape_enabled=True,
+        active=True,
+    )
+    inst_du = Institution(
+        name="DU",
+        slug="university-of-delhi",
+        source_url="https://exam.du.ac.in/exam/index.php/notifications",
+        scrape_type="du_examination",
+        scrape_enabled=True,
+        active=True,
+    )
+    db_session.add_all([inst_thapar, inst_du])
+    db_session.commit()
+
+    def fake_fetch_all(db, *, source_slugs=None, **_kwargs):
+        # Verify fetch_all skips remote-only slug when source_slugs is omitted
+        assert source_slugs is None
+        now = datetime.now(timezone.utc)
+        db.add(
+            ScrapeRun(
+                institution_id=inst_thapar.id,
+                status="ok",
+                found=1,
+                created=1,
+                modified=0,
+                unchanged=0,
+                started_at=now,
+                completed_at=now,
+            )
+        )
+        db.commit()
+        return {
+            "created": 1,
+            "modified": 0,
+            "skipped": 0,
+            "removed": 0,
+            "errors": 0,
+            "institutions": [{"institution_id": inst_thapar.id, "slug": "thapar-local", "status": "ok", "error": None}],
+        }
+
+    monkeypatch.setattr(scrape_runtime, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(scrape_runtime, "_run_document_extraction_refresh", lambda *_a, **_kw: {"stored": 0, "errors": []})
+    monkeypatch.setattr(scrape_runtime, "_persist_document_extraction_errors", lambda *_a, **_kw: None)
+
+    # DU has no run yet -> schedule stays partial
+    res1 = scrape_runtime.run_scheduled_poll_cycle(3600, logging.getLogger("test"), force=True)
+    assert res1["status"] == "partial"
+    assert res1["failed_sources"] == ["university-of-delhi"]
+
+    # After DU remote run succeeds -> schedule becomes ok
+    now = datetime.now(timezone.utc)
+    db_session.add(
+        ScrapeRun(
+            institution_id=inst_du.id,
+            status="ok",
+            found=1,
+            created=1,
+            modified=0,
+            unchanged=0,
+            started_at=now,
+            completed_at=now,
+        )
+    )
+    db_session.commit()
+    res2 = scrape_runtime.run_scheduled_poll_cycle(3600, logging.getLogger("test"), force=True)
+    assert res2["status"] == "ok"
+    assert res2["failed_sources"] == []
+    assert res2["last_success_at"] is not None
