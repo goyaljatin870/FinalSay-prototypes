@@ -342,16 +342,22 @@ export default function ResultPage() {
             </button>
           </div>
         )}
-        {candidateOutdatedOrModerated && (
-          <div className="banner banner-bad" role="status">
-            <strong>Historical match notice updated or moderated:</strong>{' '}
-            This verdict matched notice #{outcome?.candidate_id}
-            {outcome?.candidate_version_no ? ` (v${outcome.candidate_version_no})` : ''}, which is now marked{' '}
-            {outcome?.candidate_source_state === 'removed'
-              ? 'removed from portal'
-              : outcome?.candidate_admin_status && outcome.candidate_admin_status !== 'active'
-                ? outcome.candidate_admin_status
-                : 'superseded by a newer version'}.{' '}
+        {(candidateOutdatedOrModerated || outcome?.evidence_status === 'changed' || outcome?.evidence_status === 'unavailable') && (
+          <div className="banner banner-bad" role="alert">
+            <strong>
+              {outcome?.evidence_status === 'changed'
+                ? 'Source evidence changed after verification:'
+                : outcome?.evidence_status === 'unavailable'
+                  ? 'Original source evidence unavailable or moderated:'
+                  : 'Historical match notice updated or moderated:'}
+            </strong>{' '}
+            {outcome?.evidence_changed_reason ? `${outcome.evidence_changed_reason} ` : ''}
+            {outcome?.candidate_id ? (
+              <>
+                Matched notice #{outcome.candidate_id}
+                {outcome.candidate_version_no ? ` (v${outcome.candidate_version_no})` : ''}.{' '}
+              </>
+            ) : null}
             <button
               type="button"
               className="btn-secondary no-print"
@@ -361,6 +367,23 @@ export default function ResultPage() {
               Recheck against current notices
             </button>
           </div>
+        )}
+        {outcome?.evidence_status === 'changed' && (
+          <section className="card stack-sm" aria-label="Historical versus current evidence">
+            <h3>Historical Snapshot vs Current Official Source</h3>
+            <p className="muted">
+              Original verdict recorded at {outcome.verified_at ? new Date(outcome.verified_at).toLocaleString() : 'initial check'}
+              {outcome.historical_candidate_sha256 ? ` (source SHA ${outcome.historical_candidate_sha256.slice(0, 12)})` : ''}.
+            </p>
+            {outcome.historical_official_text ? (
+              <details open>
+                <summary>Original official text used for this verdict</summary>
+                <pre className="pre">{outcome.historical_official_text}</pre>
+              </details>
+            ) : (
+              <p className="muted">Original source snapshot text is unavailable for this older record.</p>
+            )}
+          </section>
         )}
         {outcome ? (
           <div className="stack-sm result-summary">
@@ -579,7 +602,16 @@ export default function ResultPage() {
         ) : outcome?.confidence != null && outcome.model !== 'claim-manual-review' ? (
           <p className="muted">Technical model score: {outcome.confidence.toFixed(3)} (not a probability).</p>
         ) : null}
-        <p className="muted">Comparison model: {outcome?.model_version || outcome?.model || 'not available'}</p>
+        <p className="muted">
+          Comparison engine:{' '}
+          {outcome?.model_version === 'semantic'
+            ? 'Semantic NLI (active)'
+            : outcome?.model_version === 'mock'
+              ? 'Deterministic rule-based (offline/demo)'
+              : outcome?.model_version === 'semantic-unavailable'
+                ? 'Semantic NLI unavailable (routed to review)'
+                : outcome?.model_version || outcome?.model || 'Unknown'}
+        </p>
         {outcome?.submitted_at && <p className="muted">Submitted at: {new Date(outcome.submitted_at).toLocaleString()}</p>}
         {outcome?.verified_at && <p className="muted">Verified at: {new Date(outcome.verified_at).toLocaleString()}</p>}
         {outcome?.limitations && outcome.limitations.length > 0 && (

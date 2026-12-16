@@ -201,6 +201,11 @@ export interface ComparisonResponse {
   duplicate_submission_id?: number | null
   detected_differences?: DetectedDifference[]
   model_version?: string | null
+  evidence_status?: 'current' | 'changed' | 'unavailable' | 'unknown'
+  evidence_changed_reason?: string | null
+  historical_candidate_sha256?: string | null
+  historical_extraction_sha256?: string | null
+  historical_official_text?: string | null
   submitted_at?: string | null
   verified_at?: string | null
   limitations?: string[]

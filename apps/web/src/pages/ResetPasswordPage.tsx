@@ -15,19 +15,30 @@ export default function ResetPasswordPage() {
   const [resetMsg, setResetMsg] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState<'request' | 'reset' | null>(null)
-  const [emailConfigured, setEmailConfigured] = useState<boolean | null>(null)
+  const [capabilityState, setCapabilityState] = useState<'loading' | 'available' | 'unavailable' | 'failed'>('loading')
+
+  const loadCapabilities = async (isActive?: () => boolean) => {
+    setCapabilityState('loading')
+    try {
+      const res = await api.get<{ email_delivery_configured?: unknown }>('/auth/capabilities')
+      if (isActive && !isActive()) return
+      if (res.data?.email_delivery_configured === true) {
+        setCapabilityState('available')
+      } else if (res.data?.email_delivery_configured === false) {
+        setCapabilityState('unavailable')
+      } else {
+        setCapabilityState('failed')
+      }
+    } catch {
+      if (isActive && !isActive()) return
+      setCapabilityState('failed')
+    }
+  }
 
   useEffect(() => {
     warmBackend()
     let active = true
-    api
-      .get<{ email_delivery_configured: boolean }>('/auth/capabilities')
-      .then((res) => {
-        if (active) setEmailConfigured(Boolean(res.data?.email_delivery_configured))
-      })
-      .catch(() => {
-        if (active) setEmailConfigured(true)
-      })
+    void loadCapabilities(() => active)
     return () => {
       active = false
     }
@@ -35,7 +46,7 @@ export default function ResetPasswordPage() {
 
   const requestReset = async (ev: FormEvent) => {
     ev.preventDefault()
-    if (busy) return
+    if (busy || capabilityState !== 'available') return
     const trimmed = email.trim()
     if (!trimmed) {
       setError('Enter your registered email address.')
@@ -107,14 +118,31 @@ export default function ResetPasswordPage() {
                 required
               />
             </label>
-            <button type="submit" disabled={busy !== null || emailConfigured === false}>
-              {busy === 'request' ? 'Requesting…' : 'Request reset'}
+            <button type="submit" disabled={busy !== null || capabilityState !== 'available'}>
+              {busy === 'request'
+                ? 'Requesting…'
+                : capabilityState === 'loading'
+                  ? 'Checking mail availability…'
+                  : 'Request reset'}
             </button>
           </form>
-          {emailConfigured === false && (
+          {capabilityState === 'loading' && (
+            <p className="muted" role="status">
+              Checking whether password reset email delivery is available…
+            </p>
+          )}
+          {capabilityState === 'unavailable' && (
             <p className="banner banner-warn" role="status">
               Password reset email delivery is not configured on this server. Contact an administrator to reset your password.
             </p>
+          )}
+          {capabilityState === 'failed' && (
+            <div className="banner banner-bad" role="alert">
+              Could not confirm whether password reset email delivery is available.{' '}
+              <button type="button" className="btn-secondary" onClick={() => void loadCapabilities()}>
+                Retry check
+              </button>
+            </div>
           )}
           {requestMsg && <p className="banner banner-ok" role="status">{requestMsg}</p>}
           {error && <p className="error" role="alert">{error}</p>}

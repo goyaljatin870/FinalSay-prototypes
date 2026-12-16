@@ -78,7 +78,7 @@ function LandingOverview() {
         <h1>Verify campus notices against official institutional records.</h1>
         <p className="muted">
           FinalSay compares forwarded PDFs, images, and announcements against synced university portals
-          using OCR, structured fact checks, and semantic NLI — highlighting changed dates, fees,
+          using OCR, structured fact checks, and semantic NLI when enabled — highlighting changed dates, fees,
           deadlines, and reference numbers before you act.
         </p>
         <div className="row">
@@ -95,12 +95,12 @@ function LandingOverview() {
             <p className="muted">Continuously tracks verified university portals and official PDF circulars.</p>
           </div>
           <div className="landing-feature-card">
-            <h3>Factual &amp; Semantic Checks</h3>
+            <h3>Factual &amp; Model Checks</h3>
             <p className="muted">Detects altered dates, fees, times, rooms, course codes, and status flips.</p>
           </div>
           <div className="landing-feature-card">
             <h3>Tamper-Evident Audit</h3>
-            <p className="muted">Anchors SHA-256 notice hashes with daily Merkle proofs for integrity checks.</p>
+            <p className="muted">Computes SHA-256 hashes and local Merkle proofs (with optional Polygon Amoy anchoring).</p>
           </div>
         </div>
       </section>
