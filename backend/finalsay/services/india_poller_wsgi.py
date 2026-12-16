@@ -98,5 +98,7 @@ def application(
             {"status": "error", "detail": f"{type(exc).__name__}: {str(exc)[:300]}"},
         )
 
-    status_code = "200 OK" if summary.get("status") == "ok" else "502 Bad Gateway"
-    return _json_response(start_response, status_code, dict(summary))
+    status_code = "200 OK" if not summary.get("had_errors") else "502 Bad Gateway"
+    payload = dict(summary)
+    payload.setdefault("status", "error" if summary.get("had_errors") else "ok")
+    return _json_response(start_response, status_code, payload)

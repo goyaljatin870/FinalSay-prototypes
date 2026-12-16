@@ -66,7 +66,11 @@ def test_sync_delegates_to_run_remote_sync(monkeypatch) -> None:
 
     with patch(
         "finalsay.services.india_poller_wsgi.run_remote_sync",
-        return_value={"status": "ok", "results": [{"slug": "university-of-delhi", "status": "ok"}]},
+        return_value={
+            "synced": 1,
+            "had_errors": False,
+            "results": [{"institution_slug": "university-of-delhi", "status": "ok"}],
+        },
     ) as mock_sync:
         status, body = _call_wsgi(
             method="POST",
@@ -76,6 +80,7 @@ def test_sync_delegates_to_run_remote_sync(monkeypatch) -> None:
         )
 
     assert status == "200 OK"
+    assert body["had_errors"] is False
     assert body["status"] == "ok"
     mock_sync.assert_called_once_with(
         api_url="https://example.azurecontainerapps.io/api",
@@ -90,7 +95,11 @@ def test_sync_returns_502_on_partial_or_adapter_error(monkeypatch) -> None:
 
     with patch(
         "finalsay.services.india_poller_wsgi.run_remote_sync",
-        return_value={"status": "error", "results": [{"slug": "university-of-mumbai", "status": "error"}]},
+        return_value={
+            "status": "error",
+            "had_errors": True,
+            "results": [{"slug": "university-of-mumbai", "status": "error", "adapter_error": "timeout"}],
+        },
     ):
         status, body = _call_wsgi(
             method="POST",
@@ -99,7 +108,8 @@ def test_sync_returns_502_on_partial_or_adapter_error(monkeypatch) -> None:
         )
 
     assert status == "502 Bad Gateway"
-    assert body["status"] == "error"
+    assert body["had_errors"] is True
+    assert body["results"][0]["adapter_error"] == "timeout"
 
 
 def test_minimal_package_imports_without_heavy_backend_deps() -> None:

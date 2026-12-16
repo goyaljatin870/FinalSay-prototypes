@@ -151,7 +151,12 @@ def run_remote_sync(
             bearer_token=bearer_token,
             timeout=120.0,
         )
-        results.append(batch_resp if isinstance(batch_resp, dict) else {"institution_slug": spec.slug})
+        item_summary: dict[str, object] = (
+            dict(batch_resp) if isinstance(batch_resp, dict) else {"institution_slug": spec.slug}
+        )
+        if error:
+            item_summary["adapter_error"] = error
+        results.append(item_summary)
 
     return {
         "synced": len(results),
