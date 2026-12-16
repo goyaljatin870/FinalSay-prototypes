@@ -430,3 +430,137 @@ def test_scrape_cycle_skips_unreachable_institutions_during_extraction_backfill(
     scrape_runtime.scheduled_scrape_loop(stop, 3_600, logging.getLogger("test-skip"))
 
     assert seen_skips == [(2, {2})]
+
+
+def test_remote_sync_endpoints_require_auth_and_update_schedule_freshness(
+    client, db_session, monkeypatch
+):
+    from datetime import datetime, timezone
+    from finalsay.config import get_settings
+    from finalsay.models import Institution, Notice, ScrapeRun, ScrapeScheduleState
+
+    monkeypatch.setattr(get_settings(), "cron_secret", "sync-secret-123")
+    monkeypatch.setattr(get_settings(), "scrape_interval_seconds", 3600)
+
+    student_token = client.post(
+        "/api/auth/login",
+        data={"username": "student@finalsay.local", "password": "Student123!"},
+    ).json()["access_token"]
+    student_headers = {"Authorization": f"Bearer {student_token}"}
+    admin_token = client.post(
+        "/api/auth/login",
+        data={"username": "admin@finalsay.local", "password": "AdminPass12345678!"},
+    ).json()["access_token"]
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    inst_ok = Institution(
+        name="Thapar Live",
+        slug="thapar-sync-test",
+        source_url="https://www.thapar.edu/students/pages/student-notices",
+        scrape_type="thapar_html",
+        scrape_enabled=True,
+        active=True,
+    )
+    inst_du = Institution(
+        name="DU Sync Test",
+        slug="du-sync-test",
+        source_url="https://exam.du.ac.in/exam/index.php/notifications",
+        scrape_type="du_examination",
+        scrape_enabled=True,
+        active=True,
+    )
+    db_session.add_all([inst_ok, inst_du])
+    db_session.flush()
+
+    now = datetime.now(timezone.utc)
+    db_session.add_all([
+        ScrapeRun(
+            institution_id=inst_ok.id,
+            status="ok",
+            found=1,
+            created=1,
+            modified=0,
+            unchanged=0,
+            started_at=now,
+            completed_at=now,
+        ),
+        ScrapeRun(
+            institution_id=inst_du.id,
+            status="error",
+            found=0,
+            created=0,
+            modified=0,
+            unchanged=0,
+            error="SourceFetchError: request failed: <urlopen error timed out>",
+            started_at=now,
+            completed_at=now,
+        ),
+    ])
+    state = ScrapeScheduleState(
+        id=1,
+        status="partial",
+        last_attempted_at=now,
+        last_completed_at=now,
+        last_success_at=None,
+        last_error="DU Sync Test: timed out",
+        failure_streak=1,
+    )
+    db_session.merge(state)
+    db_session.commit()
+
+    # Unauthenticated and student callers must be denied
+    assert client.get("/api/ingest/sync/targets").status_code == 403
+    assert client.get("/api/ingest/sync/targets", headers=student_headers).status_code == 403
+    assert client.post("/api/ingest/sync", json={"institution_slug": "du-sync-test"}, headers=student_headers).status_code == 403
+
+    targets = client.get(
+        "/api/ingest/sync/targets?slugs=du-sync-test",
+        headers={"X-Cron-Secret": "sync-secret-123"},
+    )
+    assert targets.status_code == 200
+    assert [t["slug"] for t in targets.json()] == ["du-sync-test"]
+
+    sync_res = client.post(
+        "/api/ingest/sync",
+        headers={"X-Cron-Secret": "sync-secret-123"},
+        json={
+            "institution_slug": "du-sync-test",
+            "found": 1,
+            "status": "ok",
+            "supports_backfill": True,
+            "backfill_cursor": "https://exam.du.ac.in/exam/index.php/notifications?offset=20",
+            "backfill_complete": False,
+            "snapshot_complete": False,
+            "snapshot_keys": ["https://exam.du.ac.in/exam/uploads/new.pdf"],
+            "notices": [
+                {
+                    "text": "Issued by: University of Delhi\nSubject: Revised Date Sheet Dec 2026\nExams begin on 18 December 2026.",
+                    "source_url": "https://exam.du.ac.in/exam/uploads/new.pdf",
+                    "external_id": "https://exam.du.ac.in/exam/uploads/new.pdf",
+                    "metadata": {
+                        "title": "Revised Date Sheet Dec 2026",
+                        "source_date": "16 December 2026",
+                        "attachment_url": "https://exam.du.ac.in/exam/uploads/new.pdf",
+                        "extraction_quality": "extracted",
+                        "source_etag": '"etag-du-1"',
+                    },
+                }
+            ],
+        },
+    )
+    assert sync_res.status_code == 200
+    payload = sync_res.json()
+    assert payload["created"] == 1
+    assert payload["schedule_status"] == "ok"
+    assert payload["failed_sources"] == []
+    assert payload["last_success_at"] is not None
+
+    saved = db_session.query(Notice).filter(Notice.institution_id == inst_du.id, Notice.kind == "official").one()
+    assert saved.title == "Revised Date Sheet Dec 2026"
+    assert saved.source_etag == '"etag-du-1"'
+
+    sched = client.get("/api/ingest/schedule", headers=admin_headers)
+    assert sched.status_code == 200
+    assert sched.json()["status"] == "ok"
+    assert sched.json()["last_error"] is None
+    assert sched.json()["last_success_at"] is not None

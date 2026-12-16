@@ -61,6 +61,8 @@ from finalsay.schemas import (
     ScrapeScheduleOut,
     ScrapeScheduleUpdate,
     ScrapeRunOut,
+    SyncInstitutionBatchRequest,
+    SyncInstitutionBatchResponse,
 )
 from finalsay.services import comparison, extraction, ingestion
 from finalsay.services.extraction import InvalidDocumentError, OcrUnavailable
@@ -574,15 +576,8 @@ def set_scrape_schedule(
     )
 
 
-@router.post("/cron")
-def trigger_scheduled_cron_poll(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    force: bool = False,
-    wait: bool = True,
-    db: Session = Depends(get_db),
-) -> dict:
-    """Run one due scheduled poll synchronously for external cron triggers (e.g. GitHub Actions)."""
+def _authorize_cron_or_admin(request: Request, db: Session) -> None:
+    """Authenticate an operator or automation caller via X-Cron-Secret or admin JWT."""
     import secrets as _secrets
 
     settings = get_settings()
@@ -594,22 +589,36 @@ def trigger_scheduled_cron_poll(
             settings.cron_secret.encode("utf-8"),
         )
     )
-    if not authorized_by_secret:
-        auth_header = request.headers.get("Authorization") or ""
-        if not auth_header.lower().startswith("bearer "):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cron secret or admin authorization required.",
-            )
-        from finalsay.auth import get_current_user
+    if authorized_by_secret:
+        return
+    auth_header = request.headers.get("Authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cron secret or admin authorization required.",
+        )
+    from finalsay.auth import get_current_user
 
-        token = auth_header.split(" ", 1)[1].strip()
-        user = get_current_user(token=token, db=db)
-        if user.role != "admin":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin authorization required.",
-            )
+    token = auth_header.split(" ", 1)[1].strip()
+    user = get_current_user(token=token, db=db)
+    if user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin authorization required.",
+        )
+
+
+@router.post("/cron")
+def trigger_scheduled_cron_poll(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    force: bool = False,
+    wait: bool = True,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Run one due scheduled poll synchronously for external cron triggers (e.g. GitHub Actions)."""
+    _authorize_cron_or_admin(request, db)
+    settings = get_settings()
 
     _require_live_polling()
     setting = db.get(ApplicationSetting, _SCRAPE_INTERVAL_SETTING)
@@ -644,6 +653,95 @@ def trigger_scheduled_cron_poll(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Scheduled source poll could not run right now.",
         ) from exc
+
+
+@router.get("/sync/targets")
+def get_sync_targets(
+    request: Request,
+    slugs: str | None = None,
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    """Return active live institution adapter configs and cache validators for remote pollers."""
+    _authorize_cron_or_admin(request, db)
+    query = (
+        select(Institution)
+        .where(
+            Institution.active.is_(True),
+            Institution.scrape_enabled.is_(True),
+            Institution.scrape_type != "fixture",
+        )
+        .order_by(Institution.id)
+    )
+    if slugs:
+        requested = {s.strip() for s in slugs.split(",") if s.strip()}
+        if requested:
+            query = query.where(Institution.slug.in_(requested))
+    sources = list(db.scalars(query).all())
+    targets: list[dict[str, object]] = []
+    for source in sources:
+        progress = db.get(ScrapeProgress, source.id)
+        doc_rows = db.execute(
+            select(
+                Notice.source_document_url,
+                Notice.source_etag,
+                Notice.source_last_modified,
+            ).where(
+                Notice.kind == "official",
+                Notice.institution_id == source.id,
+                Notice.is_current.is_(True),
+                Notice.source_document_url.is_not(None),
+            )
+        ).all()
+        validators = {
+            url: {"etag": etag, "last_modified": last_modified}
+            for url, etag, last_modified in doc_rows
+            if etag or last_modified
+        }
+        targets.append({
+            "slug": source.slug,
+            "name": source.name,
+            "source_url": source.source_url,
+            "scrape_type": source.scrape_type,
+            "backfill_cursor": progress.cursor if progress else None,
+            "backfill_complete": bool(progress.backfill_complete) if progress else False,
+            "snapshot_cursor": progress.snapshot_cursor if progress else None,
+            "document_validators": validators,
+        })
+    return targets
+
+
+@router.post("/sync", response_model=SyncInstitutionBatchResponse)
+def sync_institution_notices(
+    payload: SyncInstitutionBatchRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> SyncInstitutionBatchResponse:
+    """Ingest pre-fetched notices from an authorized remote Azure/India scraper."""
+    _authorize_cron_or_admin(request, db)
+    _require_live_polling()
+    from finalsay.services.scrape_runtime import (
+        _configured_interval_seconds,
+        recompute_schedule_state_from_latest_runs,
+    )
+
+    try:
+        result = ingestion.sync_institution_batch(db, payload)
+        interval = _configured_interval_seconds(get_settings().scrape_interval_seconds)
+        schedule_info = recompute_schedule_state_from_latest_runs(db, interval)
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+    return SyncInstitutionBatchResponse(
+        **result,
+        schedule_status=str(schedule_info["status"]),
+        failed_sources=list(schedule_info["failed_sources"]),
+        last_success_at=schedule_info["last_success_at"],
+    )
 
 
 def build_institution_outputs(db: Session, sources: list[Institution]) -> list[dict]:

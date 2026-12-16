@@ -577,6 +577,41 @@ class ScrapeRunOut(BaseModel):
     completed_at: UtcDatetime | None = None
 
 
+class SyncNoticePayload(BaseModel):
+    text: str = Field(min_length=1, max_length=250_000)
+    source_url: str = Field(default="", max_length=1_000)
+    external_id: str | None = Field(default=None, max_length=500)
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class SyncInstitutionBatchRequest(BaseModel):
+    institution_slug: CleanStr = Field(min_length=1, max_length=100)
+    found: int = Field(default=0, ge=0)
+    status: Literal["ok", "partial", "error"] = "ok"
+    error: str | None = Field(default=None, max_length=4_000)
+    not_modified_count: int = Field(default=0, ge=0)
+    snapshot_complete: bool = False
+    snapshot_keys: list[str] = Field(default_factory=list)
+    snapshot_cursor: str | None = Field(default=None, max_length=500)
+    backfill_cursor: str | None = Field(default=None, max_length=500)
+    backfill_complete: bool = False
+    supports_backfill: bool = False
+    notices: list[SyncNoticePayload] = Field(default_factory=list, max_length=500)
+
+
+class SyncInstitutionBatchResponse(BaseModel):
+    status: str
+    institution_slug: str
+    found: int
+    created: int
+    modified: int
+    skipped: int
+    removed: int
+    schedule_status: str
+    failed_sources: list[str] = Field(default_factory=list)
+    last_success_at: UtcDatetime | None = None
+
+
 # --- Issuer ---
 
 class IssuerPublishRequest(BaseModel):

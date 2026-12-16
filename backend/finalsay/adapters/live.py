@@ -20,7 +20,8 @@ import time
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+import zlib
 
 from finalsay.adapters.base import InstitutionAdapter, RawNotice
 from finalsay import config
@@ -55,7 +56,19 @@ THAPAR_HOSTS = {"thapar.edu", "www.thapar.edu"}
 THAPAR_NOTICE_BOARDS = (
     "https://www.thapar.edu/students/pages/dean-academics-notice-board",
     "https://www.thapar.edu/students/pages/student-notices",
+    "https://www.thapar.edu/students/pages/dean-student-notice-board",
+    "https://www.thapar.edu/students/pages/scholarships",
+    "https://www.thapar.edu/students/pages/notifications-for-awards-award-criteria",
 )
+THAPAR_LATEST_UPDATES_URL = "https://www.thapar.edu/misces/latestupdated"
+THAPAR_SCHOLARSHIP_LIMIT = 15
+THAPAR_LATEST_SUBPAGE_LIMIT = 12
+_THAPAR_SKIPPED_LATEST_SLUGS = {
+    "faculty-opening",
+    "jrf-pa-openings",
+    "360-virtual-tour",
+    "nirf-data",
+}
 _PUBLICATION_DATE_RE = re.compile(
     r"\b(?:publication\s+date|published(?:\s+on)?|issued\s+on|date\s+of\s+issue|"
     r"notice\s+date|dated|(?<!last\s)(?<!due\s)(?<!closing\s)(?<!expiry\s)date)\s*[:\-]?\s*"
@@ -128,7 +141,33 @@ def _read_bounded_response(
         total += len(chunk)
         if total > max_bytes:
             raise SourceFetchError(f"response exceeded {max_bytes} bytes")
-    return b"".join(chunks)
+    raw_bytes = b"".join(chunks)
+    encoding = str((getattr(response, "headers", None) or {}).get("Content-Encoding") or "").lower().strip()
+    if encoding in {"gzip", "x-gzip", "deflate"}:
+        wbits = 16 + zlib.MAX_WBITS if "gzip" in encoding else zlib.MAX_WBITS
+        try:
+            decomp = zlib.decompressobj(wbits)
+            out_chunks: list[bytes] = []
+            out_total = 0
+            for idx in range(0, len(raw_bytes), RESPONSE_CHUNK_BYTES):
+                piece = decomp.decompress(
+                    raw_bytes[idx : idx + RESPONSE_CHUNK_BYTES],
+                    max_bytes + 1 - out_total,
+                )
+                out_chunks.append(piece)
+                out_total += len(piece)
+                if decomp.unconsumed_tail or out_total > max_bytes:
+                    raise SourceFetchError(f"response exceeded {max_bytes} bytes")
+            tail = decomp.flush()
+            if out_total + len(tail) > max_bytes:
+                raise SourceFetchError(f"response exceeded {max_bytes} bytes")
+            out_chunks.append(tail)
+            return b"".join(out_chunks)
+        except SourceFetchError:
+            raise
+        except zlib.error as exc:
+            raise SourceFetchError(f"request failed: invalid compressed response ({exc})") from exc
+    return raw_bytes
 
 
 def _host_is_public(host: str) -> bool:
@@ -239,11 +278,27 @@ class PublicSiteClient:
             time.sleep(MIN_REQUEST_INTERVAL - (now - previous))
         self._last_request[host] = time.monotonic()
 
+    def _opener_for_url(self, url: str):
+        settings = config.get_settings()
+        proxy_url = (settings.scrape_proxy_url or "").strip()
+        if not proxy_url:
+            return self._opener
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        scoped = {h.strip().lower() for h in (settings.scrape_proxy_hosts or "").split(",") if h.strip()}
+        if scoped and host not in scoped:
+            return self._opener
+        return build_opener(
+            ProxyHandler({"https": proxy_url, "http": proxy_url}),
+            HTTPSHandler(context=ssl.create_default_context()),
+            _NoRedirect(),
+        )
+
     def _single_get(self, url: str, max_bytes: int, request_headers: dict[str, str] | None = None):
         headers = {
             "User-Agent": self.user_agent,
             "Accept": "text/html,application/json,application/pdf,*/*;q=0.5",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate" if max_bytes < 5_000_000 else "identity",
         }
         headers.update(request_headers or {})
         request = Request(
@@ -252,12 +307,16 @@ class PublicSiteClient:
             method="GET",
         )
         try:
+            settings = config.get_settings()
+            connect_timeout = max(
+                5, int(getattr(settings, "scrape_connect_timeout_seconds", MAX_CONNECT_RESPONSE_SECONDS))
+            )
             open_timeout = (
-                MAX_CONNECT_RESPONSE_SECONDS
+                connect_timeout
                 if max_bytes < 5_000_000
                 else MAX_PDF_OPEN_TIMEOUT_SECONDS
             )
-            response = self._opener.open(request, timeout=open_timeout)
+            response = self._opener_for_url(url).open(request, timeout=open_timeout)
         except HTTPError as exc:
             with exc:
                 return exc.code, exc.headers, exc.read(4096)
@@ -507,6 +566,89 @@ class _ThaparNoticeLinks(HTMLParser):
             self._list_depth -= 1
             if self._list_depth == 0:
                 self._list_tag = None
+
+
+class _ThaparBodyDocumentLinks(HTMLParser):
+    """Extract links from Thapar's main content block (``div.txt-wrap`` or non-chrome body).
+
+    Used for companion pages such as Scholarships, Awards Notifications, and
+    ``/misces/latestupdated`` -> ``/misces/latestpages/...`` that do not place
+    every attachment inside a single ``NOTICE`` list.
+    """
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str]] = []
+        self.heading: str | None = None
+        self.last_updated: str | None = None
+        self._skip_depth = 0
+        self._saw_txt_wrap = False
+        self._txt_wrap_depth = 0
+        self._in_heading = False
+        self._heading_parts: list[str] = []
+        self._anchor: tuple[str, list[str]] | None = None
+
+    def handle_comment(self, data: str):
+        if self.last_updated is None:
+            match = re.search(r"Last\s+Updated\s*:\s*([A-Za-z0-9,\s/-]+)", data, re.IGNORECASE)
+            if match:
+                candidate = " ".join(match.group(1).split()).strip()
+                if candidate and "1970" not in candidate:
+                    self.last_updated = candidate
+
+    def handle_starttag(self, tag: str, attrs):  # noqa: ANN001
+        lower = tag.lower()
+        attrs_map = dict(attrs)
+        if lower in {"nav", "header", "footer"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        classes = set((attrs_map.get("class") or "").split())
+        if lower == "div":
+            if self._txt_wrap_depth > 0:
+                self._txt_wrap_depth += 1
+            elif "txt-wrap" in classes:
+                self._saw_txt_wrap = True
+                self._txt_wrap_depth = 1
+        if lower == "h2" and "inr-hd" in classes and not self._in_heading:
+            self._in_heading = True
+            self._heading_parts = []
+        elif lower == "a" and self._anchor is None:
+            if self._saw_txt_wrap and self._txt_wrap_depth == 0:
+                return
+            href = attrs_map.get("href", "").strip()
+            title = (attrs_map.get("title") or attrs_map.get("aria-label") or "").strip()
+            self._anchor = (href, [title] if title else [])
+
+    def handle_data(self, data: str):
+        if self._skip_depth:
+            return
+        if self._in_heading:
+            self._heading_parts.append(data)
+        if self._anchor is not None:
+            self._anchor[1].append(data)
+
+    def handle_endtag(self, tag: str):
+        lower = tag.lower()
+        if lower in {"nav", "header", "footer"} and self._skip_depth:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth:
+            return
+        if lower == "h2" and self._in_heading:
+            self._in_heading = False
+            heading_text = " ".join(" ".join(self._heading_parts).split()).strip()
+            if heading_text:
+                self.heading = heading_text
+        elif lower == "a" and self._anchor is not None:
+            href, text = self._anchor
+            title = " ".join(" ".join(text).split()).lstrip("•·- \t")
+            if href:
+                self.links.append((href, title))
+            self._anchor = None
+        elif lower == "div" and self._txt_wrap_depth > 0:
+            self._txt_wrap_depth -= 1
 
 
 class _PdfNoticeLinks(HTMLParser):
@@ -1212,6 +1354,83 @@ class _LiveAdapter(InstitutionAdapter):
 
 
 class ThaparNoticeAdapter(_LiveAdapter):
+    @staticmethod
+    def _is_generic_download_label(label: str) -> bool:
+        low = " ".join(label.lower().split())
+        return not low or low.startswith(("click here", "download", "view file", "here"))
+
+    def _collect_latest_update_links(
+        self,
+        seen_pdf_urls: set[str],
+        discovered_links: list[tuple[str, str, str | None]],
+    ) -> bool:
+        """Collect official notice PDFs linked from Thapar's Latest Updates feed."""
+        try:
+            final_url, headers, body = self.client.get(THAPAR_LATEST_UPDATES_URL, MAX_HTML_BYTES)
+        except SourceNotModified:
+            return True
+        except Exception:
+            return False
+        content_type = (headers.get("content-type") or headers.get("Content-Type") or "").lower()
+        if "application/pdf" in content_type:
+            return True
+        index_parser = _ThaparBodyDocumentLinks()
+        index_parser.feed(body.decode("utf-8", "replace"))
+
+        subpages: list[tuple[str, str]] = []
+        seen_subpages: set[str] = set()
+        for href, title in index_parser.links:
+            clean_href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
+            abs_url = urljoin(final_url, clean_href)
+            parsed = urlsplit(abs_url)
+            if parsed.hostname not in self.allowed_hosts:
+                continue
+            path_lower = parsed.path.lower()
+            if "/misces/latestpages/" in path_lower:
+                slug = path_lower.rstrip("/").rsplit("/", 1)[-1]
+                if slug in _THAPAR_SKIPPED_LATEST_SLUGS or abs_url in seen_subpages:
+                    continue
+                seen_subpages.add(abs_url)
+                subpages.append((abs_url, title))
+                if len(subpages) >= THAPAR_LATEST_SUBPAGE_LIMIT:
+                    break
+            elif path_lower.endswith((".pdf", ".jpg", ".jpeg", ".png")) and abs_url not in seen_pdf_urls:
+                seen_pdf_urls.add(abs_url)
+                discovered_links.append((abs_url, title or "Thapar University Latest Update", index_parser.last_updated))
+
+        all_ok = True
+        for sub_url, listing_title in subpages:
+            try:
+                sub_final, sub_headers, sub_body = self.client.get(sub_url, MAX_HTML_BYTES)
+            except SourceNotModified:
+                continue
+            except Exception:
+                all_ok = False
+                continue
+            sub_ct = (sub_headers.get("content-type") or sub_headers.get("Content-Type") or "").lower()
+            if "application/pdf" in sub_ct:
+                continue
+            sub_parser = _ThaparBodyDocumentLinks()
+            sub_parser.feed(sub_body.decode("utf-8", "replace"))
+            fallback_title = listing_title or sub_parser.heading or "Thapar University Notice"
+            for href, link_title in sub_parser.links:
+                clean_href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
+                doc_url = urljoin(sub_final, clean_href)
+                if urlsplit(doc_url).hostname not in self.allowed_hosts:
+                    continue
+                if not doc_url.lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png")):
+                    continue
+                if doc_url in seen_pdf_urls:
+                    continue
+                seen_pdf_urls.add(doc_url)
+                chosen_title = (
+                    fallback_title
+                    if self._is_generic_download_label(link_title)
+                    else link_title
+                )
+                discovered_links.append((doc_url, chosen_title[:500], sub_parser.last_updated))
+        return all_ok
+
     def fetch(self) -> list[RawNotice]:
         self.errors.clear()
         self.skipped_external_links: list[str] = []
@@ -1220,14 +1439,15 @@ class ThaparNoticeAdapter(_LiveAdapter):
         self.source_snapshot_keys = set()
         self.source_snapshot_complete = False
 
-        # Gather notice board pages: poll configured source_url first, then club companion boards
+        # Gather notice board pages: poll configured source_url first, then companion boards.
         target_urls = [self.source_url]
         for board in THAPAR_NOTICE_BOARDS:
             if board not in target_urls:
                 target_urls.append(board)
 
-        discovered_links: list[tuple[str, str]] = []
+        discovered_links: list[tuple[str, str, str | None]] = []
         seen_pdf_urls: set[str] = set()
+        companion_failed = False
 
         for board_url in target_urls:
             try:
@@ -1236,37 +1456,69 @@ class ThaparNoticeAdapter(_LiveAdapter):
                 # If a test client returns fixture-pdf for secondary URLs, ignore
                 if "application/pdf" in content_type:
                     continue
-                parser = _ThaparNoticeLinks()
-                parser.feed(body.decode("utf-8", "replace"))
-                for href, title in parser.links:
+                decoded = body.decode("utf-8", "replace")
+                notice_parser = _ThaparNoticeLinks()
+                notice_parser.feed(decoded)
+                board_links: list[tuple[str, str]] = list(notice_parser.links)
+                body_parser = _ThaparBodyDocumentLinks()
+                body_parser.feed(decoded)
+                # Structured boards with no NOTICE-list links (e.g. Scholarships,
+                # Awards, Dean Student Affairs) expose notice PDFs directly in txt-wrap.
+                if not board_links or board_url.endswith(("/scholarships", "/notifications-for-awards-award-criteria", "/dean-student-notice-board")):
+                    cap = THAPAR_SCHOLARSHIP_LIMIT if board_url.endswith("/scholarships") else 100
+                    existing = {h for h, _t in board_links}
+                    added = 0
+                    for href, title in body_parser.links:
+                        clean_path = href.lower().split("?", 1)[0]
+                        if not clean_path.endswith((".pdf", ".jpg", ".jpeg", ".png")):
+                            continue
+                        if href in existing:
+                            continue
+                        existing.add(href)
+                        board_links.append((href, title or body_parser.heading or "Thapar University Notice"))
+                        added += 1
+                        if added >= cap:
+                            break
+                for href, title in board_links:
                     href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
                     url = urljoin(final_url, href)
                     if url not in seen_pdf_urls:
                         seen_pdf_urls.add(url)
-                        discovered_links.append((url, title))
+                        discovered_links.append((url, title, body_parser.last_updated if not notice_parser.links else None))
             except SourceNotModified:
                 continue
             except Exception as exc:
                 if board_url == self.source_url:
                     self.errors.append(f"{board_url}: {exc}")
+                else:
+                    companion_failed = True
+
+        if not self.errors:
+            if not self._collect_latest_update_links(seen_pdf_urls, discovered_links):
+                companion_failed = True
 
         notices = []
-        for url, title in discovered_links[:MAX_NOTICES_PER_SOURCE]:
-            if urlsplit(url).hostname not in self.allowed_hosts:
-                # External short links are intentionally not followed: they
-                # are outside this source's host allowlist, and skipping one
-                # should not mark the successfully fetched first-party notice
-                # list as a failed poll.
-                self.skipped_external_links.append(url)
+        for url, title, date_hint in discovered_links[:MAX_NOTICES_PER_SOURCE]:
+            parsed_doc = urlsplit(url)
+            if parsed_doc.scheme != "https" or parsed_doc.hostname not in self.allowed_hosts:
+                # External short links and legacy plain-HTTP links are intentionally
+                # skipped so allowlisted HTTPS scraping stays strict without failing
+                # the first-party notice board.
+                if parsed_doc.hostname not in self.allowed_hosts:
+                    self.skipped_external_links.append(url)
                 continue
             if not url.lower().split("?", 1)[0].endswith((".pdf", ".jpg", ".jpeg", ".png")):
                 continue
             self.source_listing_count += 1
             self.source_snapshot_keys.add(url)
-            notice = self._document(url, title, external_id=url)
+            notice = self._document(url, title, date=date_hint, external_id=url)
             if notice is not None:
                 notices.append(notice)
-        self.source_snapshot_complete = bool(discovered_links) and len(discovered_links) <= MAX_NOTICES_PER_SOURCE
+        self.source_snapshot_complete = (
+            not companion_failed
+            and bool(discovered_links)
+            and len(discovered_links) <= MAX_NOTICES_PER_SOURCE
+        )
         return notices
 
 

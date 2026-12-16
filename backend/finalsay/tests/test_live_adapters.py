@@ -1419,3 +1419,125 @@ def test_drive_confirm_form_parser_handles_reordered_input_attributes():
     )
     assert parser.action == "https://drive.usercontent.google.com/download"
     assert parser.params == {"id": "file_1", "confirm": "t", "uuid": "abc-uuid"}
+
+
+def test_thapar_adapter_discovers_latest_updates_and_scholarships_without_footer_leak(monkeypatch):
+    import finalsay.adapters.live as live
+
+    pages = {
+        "https://www.thapar.edu/students/pages/student-notices": (
+            b'<html><body><div class="txt-wrap"><p>NOTICE</p><ul>'
+            b'<li><a href="/upload/files/Hostel%20AllocationNotice_tejas.pdf">Hostel allocation Notice</a></li>'
+            b'</ul></div><footer id="footer"><a href="/upload/files/Privacy%20PolicyTIET.pdf">Privacy Policy</a></footer></body></html>'
+        ),
+        "https://www.thapar.edu/students/pages/dean-academics-notice-board": b"<html><body></body></html>",
+        "https://www.thapar.edu/students/pages/dean-student-notice-board": b"<html><body></body></html>",
+        "https://www.thapar.edu/students/pages/scholarships": (
+            b'<html><body><div class="txt-wrap">'
+            b'<p><a href="/upload/files/Notice%20MCM%202026-27.pdf">&bull;Notice for TIET MCM 2026-27</a></p>'
+            b'</div><footer id="footer"><a href="/upload/files/Holiday%20List.pdf">Holidays</a></footer></body></html>'
+        ),
+        "https://www.thapar.edu/students/pages/notifications-for-awards-award-criteria": (
+            b'<html><body><div class="txt-wrap">'
+            b'<a href="http://www.thapar.edu/upload/files/Award%20Criteria.pdf">Award Criteria</a>'
+            b'</div></body></html>'
+        ),
+        "https://www.thapar.edu/misces/latestupdated": (
+            b'<html><body><div class="txt-wrap">'
+            b'<a href="/misces/latestpages/tentative-list-of-medal-prize-winner-students-for-the-session-2025-26">'
+            b'Final list of students for medals and prizes for the session 2025-26</a>'
+            b'<a href="/misces/latestpages/faculty-opening">Faculty Openings</a>'
+            b'</div><footer id="footer"><a href="/upload/files/GRC.pdf">GRC</a></footer></body></html>'
+        ),
+        "https://www.thapar.edu/misces/latestpages/tentative-list-of-medal-prize-winner-students-for-the-session-2025-26": (
+            b'<html><body><div class="txt-wrap">'
+            b'<!--<small><i>Last Updated: December 12, 2026  </i></small>-->'
+            b'<h2 class="inr-hd">Final list of students for medals and prizes for the session 2025-26</h2>'
+            b'<a href="/upload/files/Final%20list%202025-26.pdf">Click here to download the file</a>'
+            b'</div><footer id="footer"><a href="/upload/files/GRC.pdf">GRC</a></footer></body></html>'
+        ),
+    }
+
+    class MultiBoardClient:
+        def get(self, url, _max_bytes, **_kwargs):
+            if url in pages:
+                return url, {"Content-Type": "text/html"}, pages[url]
+            return url, {"Content-Type": "application/pdf"}, b"%PDF-1.4\n%%EOF"
+
+    adapter = ThaparNoticeAdapter(
+        "thapar-institute",
+        "Thapar Institute",
+        "https://www.thapar.edu/students/pages/student-notices",
+        {"www.thapar.edu"},
+    )
+    adapter.client = MultiBoardClient()
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Official notice body without footer.")
+
+    notices = adapter.fetch()
+    urls = {n.source_url for n in notices}
+    by_url = {n.source_url: n for n in notices}
+
+    assert "https://www.thapar.edu/upload/files/Hostel%20AllocationNotice_tejas.pdf" in urls
+    assert "https://www.thapar.edu/upload/files/Notice%20MCM%202026-27.pdf" in urls
+    medal_url = "https://www.thapar.edu/upload/files/Final%20list%202025-26.pdf"
+    assert medal_url in urls
+    assert by_url[medal_url].metadata["title"] == "Final list of students for medals and prizes for the session 2025-26"
+    assert by_url[medal_url].metadata["source_date"] == "December 12, 2026"
+    assert not any("Privacy" in u or "Holiday" in u or "GRC" in u for u in urls)
+    assert adapter.source_snapshot_complete is True
+    assert adapter.errors == []
+
+
+def test_thapar_adapter_companion_failure_keeps_snapshot_incomplete(monkeypatch):
+    import finalsay.adapters.live as live
+
+    class PartialFailureClient:
+        def get(self, url, _max_bytes, **_kwargs):
+            if url.endswith("/student-notices"):
+                return (
+                    url,
+                    {"Content-Type": "text/html"},
+                    b'<p>NOTICE</p><ul><li><a href="/upload/files/A.pdf">Notice A</a></li></ul>',
+                )
+            if url.endswith("/scholarships"):
+                raise SourceFetchError("request failed: <urlopen error timed out>")
+            if url.endswith(".pdf"):
+                return url, {"Content-Type": "application/pdf"}, b"%PDF-1.4\n%%EOF"
+            return url, {"Content-Type": "text/html"}, b"<html><body></body></html>"
+
+    adapter = ThaparNoticeAdapter(
+        "thapar-institute",
+        "Thapar Institute",
+        "https://www.thapar.edu/students/pages/student-notices",
+        {"www.thapar.edu"},
+    )
+    adapter.client = PartialFailureClient()
+    monkeypatch.setattr(live, "_pdf_text", lambda _data: "Official body.")
+
+    notices = adapter.fetch()
+    assert len(notices) == 1
+    assert adapter.errors == []
+    assert adapter.source_snapshot_complete is False
+
+
+def test_public_site_client_decompresses_gzip_and_enforces_uncompressed_cap():
+    import gzip
+
+    class FakeResp:
+        def __init__(self, body: bytes):
+            self.headers = {"Content-Encoding": "gzip"}
+            self.fp = None
+            self._body = body
+            self._pos = 0
+
+        def read(self, n: int) -> bytes:
+            chunk = self._body[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+    ok_payload = gzip.compress(b"<html>hello</html>")
+    assert _read_bounded_response(FakeResp(ok_payload), 1024) == b"<html>hello</html>"
+
+    bomb_payload = gzip.compress(b"A" * 5000)
+    with pytest.raises(SourceFetchError, match="exceeded 1000 bytes"):
+        _read_bounded_response(FakeResp(bomb_payload), 1000)

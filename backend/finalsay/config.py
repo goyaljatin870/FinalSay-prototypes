@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     scrape_interval_seconds: int = Field(default=0, ge=0)
     enable_background_scheduler: bool = True
     cron_secret: str | None = Field(default=None, repr=False)
+    scrape_connect_timeout_seconds: int = Field(default=18, ge=5, le=60)
+    scrape_proxy_url: str | None = Field(default=None, repr=False)
+    scrape_proxy_hosts: str = ""
 
     # Optional Google service-account file for official Delhi catalog PDFs
     # stored in Drive. The account needs read access to the linked files.

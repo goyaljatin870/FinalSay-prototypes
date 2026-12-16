@@ -35,7 +35,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from finalsay.db import SessionLocal, engine
-from finalsay.models import ApplicationSetting, ScrapeRun, ScrapeScheduleState
+from finalsay.models import ApplicationSetting, Institution, ScrapeRun, ScrapeScheduleState
 from finalsay.services.document_extraction_backfill import (
     refresh_unknown_document_extractions,
 )
@@ -392,6 +392,62 @@ def record_schedule_result(
     state.last_error = " | ".join(errors)[:4_000] or None
     db.flush()
     return state
+
+
+def recompute_schedule_state_from_latest_runs(
+    db: Session,
+    interval_seconds: int,
+) -> dict[str, object]:
+    """Recompute ScrapeScheduleState after an external/partial institution sync."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    state = db.get(ScrapeScheduleState, 1)
+    if state is None:
+        state = ScrapeScheduleState(id=1, status="idle")
+        db.add(state)
+        db.flush()
+
+    enabled_sources = list(
+        db.scalars(
+            select(Institution)
+            .where(
+                Institution.active.is_(True),
+                Institution.scrape_enabled.is_(True),
+                Institution.scrape_type != "fixture",
+            )
+            .order_by(Institution.id)
+        ).all()
+    )
+    failed_sources: list[str] = []
+    errors: list[str] = []
+    for source in enabled_sources:
+        latest = db.scalar(
+            select(ScrapeRun)
+            .where(ScrapeRun.institution_id == source.id)
+            .order_by(ScrapeRun.id.desc())
+            .limit(1)
+        )
+        if latest is None or latest.status != "ok" or latest.error:
+            failed_sources.append(source.slug)
+            if latest is not None and latest.error:
+                errors.append(f"{source.name}: {latest.error}")
+
+    state.last_completed_at = now
+    if enabled_sources and not failed_sources:
+        state.status = "ok"
+        state.last_success_at = now
+        state.failure_streak = 0
+        state.last_error = None
+        if interval_seconds > 0:
+            state.next_scheduled_at = now + timedelta(seconds=interval_seconds)
+    else:
+        state.status = "partial"
+        state.last_error = " | ".join(errors)[:4_000] or state.last_error
+    db.flush()
+    return {
+        "status": state.status,
+        "failed_sources": failed_sources,
+        "last_success_at": state.last_success_at,
+    }
 
 
 def start_background_scrape(interval_seconds: int, logger: logging.Logger) -> bool:

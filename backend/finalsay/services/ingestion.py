@@ -416,6 +416,151 @@ def _apply_source_snapshot(db: Session, institution: Institution, adapter) -> in
     return removed
 
 
+def _ingest_institution_notices(
+    db: Session,
+    *,
+    institution: Institution,
+    notices: list[RawNotice],
+    supports_backfill: bool,
+    backfill_next_cursor: str | None,
+    backfill_complete: bool,
+    source_snapshot_keys: set[str],
+    source_snapshot_complete: bool,
+    source_snapshot_cursor: str | None,
+    not_modified_count: int = 0,
+    provenance_days: set[str] | None = None,
+) -> tuple[int, int, int, int]:
+    """Upsert notices, snapshot removals, and backfill cursors for one institution."""
+    created = modified = skipped = removed = 0
+    source_days: set[str] = set()
+    for raw in notices:
+        _notice, outcome = upsert_official(db, raw, institution)
+        attachment_url = raw.metadata.get("attachment_url")
+        if attachment_url:
+            _notice.source_document_url = str(attachment_url)[:1_000]
+        if raw.metadata.get("source_etag"):
+            _notice.source_etag = str(raw.metadata["source_etag"])[:500]
+        if raw.metadata.get("source_last_modified"):
+            _notice.source_last_modified = str(raw.metadata["source_last_modified"])[:200]
+        if outcome == "created":
+            created += 1
+            source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
+        elif outcome == "modified":
+            modified += 1
+            source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
+        else:
+            skipped += 1
+    skipped += int(not_modified_count)
+
+    progress = None
+    merged_keys = set(source_snapshot_keys)
+    if supports_backfill:
+        progress = db.get(ScrapeProgress, institution.id)
+        if progress is None:
+            progress = ScrapeProgress(institution_id=institution.id)
+            db.add(progress)
+            db.flush()
+        try:
+            prior_snapshot_keys = set(json.loads(progress.snapshot_keys_json or "[]"))
+        except (TypeError, ValueError):
+            prior_snapshot_keys = set()
+        merged_keys = prior_snapshot_keys | merged_keys
+
+    class _SnapshotView:
+        pass
+
+    snapshot_view = _SnapshotView()
+    snapshot_view.source_snapshot_complete = source_snapshot_complete
+    snapshot_view.source_snapshot_keys = merged_keys
+    removed = _apply_source_snapshot(db, institution, snapshot_view)
+
+    if supports_backfill:
+        assert progress is not None
+        progress.cursor = backfill_next_cursor
+        progress.backfill_complete = bool(backfill_complete)
+        if source_snapshot_complete:
+            progress.snapshot_cursor = None
+            progress.snapshot_keys_json = "[]"
+            progress.snapshot_completed_at = datetime.now(timezone.utc)
+        else:
+            progress.snapshot_cursor = source_snapshot_cursor
+            progress.snapshot_keys_json = json.dumps(sorted(merged_keys), ensure_ascii=False)
+        progress.updated_at = datetime.now(timezone.utc)
+
+    if provenance_days is not None:
+        provenance_days.update(source_days)
+    elif source_days:
+        from finalsay.services.provenance import build_daily_merkle
+
+        for day in sorted(source_days):
+            build_daily_merkle(db, day)
+    return created, modified, skipped, removed
+
+
+def sync_institution_batch(db: Session, payload) -> dict:
+    """Persist pre-fetched notices and ScrapeRun state for an active live institution."""
+    institution = db.scalar(
+        select(Institution).where(
+            Institution.slug == payload.institution_slug,
+            Institution.scrape_type != "fixture",
+        )
+    )
+    if institution is None:
+        raise ValueError(f"configured live institution {payload.institution_slug!r} not found")
+
+    started_at = datetime.now(timezone.utc)
+    raw_notices = [
+        RawNotice(
+            text=item.text,
+            source_url=item.source_url,
+            institution_slug=institution.slug,
+            external_id=item.external_id,
+            metadata=dict(item.metadata or {}),
+        )
+        for item in payload.notices
+    ]
+    created, modified, skipped, removed = _ingest_institution_notices(
+        db,
+        institution=institution,
+        notices=raw_notices,
+        supports_backfill=bool(payload.supports_backfill),
+        backfill_next_cursor=payload.backfill_cursor,
+        backfill_complete=bool(payload.backfill_complete),
+        source_snapshot_keys=set(payload.snapshot_keys),
+        source_snapshot_complete=bool(payload.snapshot_complete),
+        source_snapshot_cursor=payload.snapshot_cursor,
+        not_modified_count=int(payload.not_modified_count),
+    )
+    found = int(payload.found or (len(raw_notices) + int(payload.not_modified_count)))
+    error = payload.error[:4_000] if payload.error else None
+    run_status = payload.status if payload.status in {"ok", "partial", "error"} else (
+        ("partial" if found else "error") if error else "ok"
+    )
+    db.add(
+        ScrapeRun(
+            institution_id=institution.id,
+            status=run_status,
+            found=found,
+            created=created,
+            modified=modified,
+            unchanged=skipped,
+            error=error,
+            started_at=started_at,
+            completed_at=datetime.now(timezone.utc),
+        )
+    )
+    db.flush()
+    return {
+        "status": run_status,
+        "institution_slug": institution.slug,
+        "found": found,
+        "created": created,
+        "modified": modified,
+        "skipped": skipped,
+        "removed": removed,
+    }
+
+
 def fetch_all(
     db: Session,
     *,
@@ -543,62 +688,25 @@ def fetch_all(
             adapter_errors = getattr(adapter, "errors", [])
             if adapter_errors:
                 error = " | ".join(str(item)[:250] for item in adapter_errors[:8])
-            source_days: set[str] = set()
             savepoint = None if commit_each_source else db.begin_nested()
             try:
-                for raw in notices:
-                    _notice, outcome = upsert_official(db, raw, institution)
-                    attachment_url = raw.metadata.get("attachment_url")
-                    if attachment_url:
-                        _notice.source_document_url = str(attachment_url)[:1_000]
-                    if raw.metadata.get("source_etag"):
-                        _notice.source_etag = str(raw.metadata["source_etag"])[:500]
-                    if raw.metadata.get("source_last_modified"):
-                        _notice.source_last_modified = str(
-                            raw.metadata["source_last_modified"]
-                        )[:200]
-                    if outcome == "created":
-                        created += 1
-                        source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
-                    elif outcome == "modified":
-                        modified += 1
-                        source_days.add(_notice.created_at.strftime("%Y-%m-%d"))
-                    else:
-                        skipped += 1
-                skipped += int(getattr(adapter, "not_modified_count", 0))
-                progress = None
-                if configured_source is not None and getattr(adapter, "supports_backfill", False):
-                    progress = db.get(ScrapeProgress, configured_source.id)
-                    if progress is None:
-                        progress = ScrapeProgress(institution_id=configured_source.id)
-                        db.add(progress)
-                        db.flush()
-                    try:
-                        prior_snapshot_keys = set(json.loads(progress.snapshot_keys_json or "[]"))
-                    except (TypeError, ValueError):
-                        prior_snapshot_keys = set()
-                    combined_snapshot_keys = prior_snapshot_keys | set(
-                        getattr(adapter, "source_snapshot_keys", set())
-                    )
-                    adapter.source_snapshot_keys = combined_snapshot_keys
-                removed = _apply_source_snapshot(db, institution, adapter)
-                if configured_source is not None and getattr(adapter, "supports_backfill", False):
-                    assert progress is not None
-                    progress.cursor = adapter.backfill_next_cursor
-                    progress.backfill_complete = bool(adapter.backfill_complete)
-                    if adapter.source_snapshot_complete:
-                        progress.snapshot_cursor = None
-                        progress.snapshot_keys_json = "[]"
-                        progress.snapshot_completed_at = datetime.now(timezone.utc)
-                    else:
-                        progress.snapshot_cursor = adapter.source_snapshot_cursor
-                        progress.snapshot_keys_json = json.dumps(
-                            sorted(adapter.source_snapshot_keys), ensure_ascii=False
-                        )
-                    progress.updated_at = datetime.now(timezone.utc)
+                created, modified, skipped, removed = _ingest_institution_notices(
+                    db,
+                    institution=institution,
+                    notices=notices,
+                    supports_backfill=bool(
+                        configured_source is not None and getattr(adapter, "supports_backfill", False)
+                    ),
+                    backfill_next_cursor=getattr(adapter, "backfill_next_cursor", None),
+                    backfill_complete=bool(getattr(adapter, "backfill_complete", False)),
+                    source_snapshot_keys=set(getattr(adapter, "source_snapshot_keys", set())),
+                    source_snapshot_complete=bool(getattr(adapter, "source_snapshot_complete", False)),
+                    source_snapshot_cursor=getattr(adapter, "source_snapshot_cursor", None),
+                    not_modified_count=int(getattr(adapter, "not_modified_count", 0)),
+                    provenance_days=provenance_days,
+                )
                 if savepoint is not None:
                     savepoint.commit()
-                provenance_days.update(source_days)
             except Exception:
                 if savepoint is not None:
                     savepoint.rollback()
