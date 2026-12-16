@@ -149,19 +149,34 @@ def test_check_cron_poll_response_helper(monkeypatch):
     spec.loader.exec_module(mod)
 
     now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
-    assert mod.validate_cron_payload({"status": "ok", "last_success_at": "2026-12-16T11:55:00Z"}, now_utc=now) == []
-    assert mod.validate_cron_payload({"status": "busy"}, now_utc=now) == []
-    assert mod.validate_cron_payload({"status": "not_due"}, now_utc=now) == []
-    assert mod.validate_cron_payload({"status": "partial", "errors": 1}, now_utc=now) == []
+    assert mod.validate_cron_payload(
+        {"status": "ok", "checked_sources": 3, "last_success_at": "2026-12-16T11:55:00Z"},
+        max_age_seconds=3600,
+        now_utc=now,
+    ) == []
+    assert mod.validate_cron_payload(
+        {"status": "not_due", "last_success_at": "2026-12-16T11:40:00Z"},
+        max_age_seconds=3600,
+        now_utc=now,
+    ) == []
+    assert mod.validate_cron_payload(
+        {"status": "busy", "last_success_at": "2026-12-16T11:50:00Z"},
+        max_age_seconds=3600,
+        now_utc=now,
+    ) == []
 
+    # Reject zero sources, partial degradation, missing freshness, future clock skew, and errors
+    assert mod.validate_cron_payload({"status": "ok", "checked_sources": 0, "last_success_at": "2026-12-16T11:55:00Z"}, now_utc=now)
+    assert mod.validate_cron_payload({"status": "partial", "errors": 1, "failed_sources": ["vtu"], "last_success_at": "2026-12-16T11:55:00Z"}, max_age_seconds=3600, now_utc=now)
+    assert mod.validate_cron_payload({"status": "ok", "last_success_at": "2026-12-16T14:00:00Z"}, max_age_seconds=3600, now_utc=now)
     assert mod.validate_cron_payload({"status": "ok", "last_success_at": None}, now_utc=now)
     assert mod.validate_cron_payload({"status": "error"}, now_utc=now)
     assert mod.validate_cron_payload({"status": "paused"}, now_utc=now)
     assert mod.validate_cron_payload({"status": "ok", "last_success_at": "2026-12-15T00:00:00Z"}, max_age_seconds=3600, now_utc=now)
 
     monkeypatch.setattr("sys.stdin", io.StringIO("not-json"))
-    assert mod.main([]) == 1
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"status": "ok", "last_success_at": "2026-12-16T11:59:00Z"}'))
+    assert mod.main(["--max-age-seconds", "3600"]) == 1
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"status": "ok", "checked_sources": 2, "last_success_at": "2026-12-16T11:59:00Z"}'))
     assert mod.main([]) == 0
 
 
@@ -177,7 +192,17 @@ def test_verify_deploy_gate_validator():
     assert mod.validate_deploy_gate(
         health_payload={"status": "ok"},
         ready_payload={"status": "ok"},
-        ml_payload={"status": "ok", "available": True, "model": "semantic", "cached": True, "release_sha": "abc"},
+        ml_payload={
+            "status": "ok",
+            "available": True,
+            "model": "semantic",
+            "cached": True,
+            "loaded": True,
+            "embedding_cached": True,
+            "nli_cached": True,
+            "inference_verified": True,
+            "release_sha": "abc",
+        },
         expected_sha="abc",
         require_semantic=True,
     ) == []
@@ -185,6 +210,23 @@ def test_verify_deploy_gate_validator():
         health_payload={"status": "ok"},
         ready_payload={"status": "ok"},
         ml_payload={"status": "ok", "available": True, "model": "mock", "cached": True, "release_sha": "abc"},
+        expected_sha="abc",
+        require_semantic=True,
+    )
+    assert mod.validate_deploy_gate(
+        health_payload={"status": "ok"},
+        ready_payload={"status": "ok"},
+        ml_payload={
+            "status": "ok",
+            "available": True,
+            "model": "semantic",
+            "cached": True,
+            "loaded": True,
+            "embedding_cached": True,
+            "nli_cached": True,
+            "inference_verified": False,
+            "release_sha": "abc",
+        },
         expected_sha="abc",
         require_semantic=True,
     )

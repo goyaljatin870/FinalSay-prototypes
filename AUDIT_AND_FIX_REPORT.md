@@ -50,4 +50,14 @@ To switch the live Azure Container App (`finalsay-backend` in `finalsay-rg`) fro
 - Added disjoint topic/source partition evaluation (`--split holdout` in `eval/corpus_regression.py`) and strict non-zero exit gates.
 - Fixed `.github/workflows/scheduled-poll.yml` YAML indentation defect using `scripts/check-cron-poll-response.py` and added bounded retry handling in `scripts/smoke-test-deployments.py` (observed initial 30s cold-start timeout before passing `200` on retry).
 - Fixed Appendix D browser E2E bug (`/reviewer/case/:id` route, `POST /api/reviewer/cases/:id/resolve` assertion, persisted queue + student reload update, `@media print`, and dedicated `issuer@e2e.local` publish -> student feed).
-- Final verified suite totals: **424/424** backend `pytest`, **21/21** Vitest, **6/6** Playwright E2E, `0` `pip-audit` vulnerabilities, `0` `npm audit --omit=dev` vulnerabilities (`10` dev-only npm advisories remain in build/test tools).
+- Final verified suite totals (Round Two): **424/424** backend `pytest`, **21/21** Vitest, **6/6** Playwright E2E, `0` `pip-audit` vulnerabilities, `0` `npm audit --omit=dev` vulnerabilities (`10` dev-only npm advisories remain in build/test tools).
+
+---
+
+## Round Three Remediation Update (`fix/finalsay-continuous-verification`)
+- **64 / 64 Independent Acceptance Checks Passed** (`63/63` Python across `test_finalsay_recheck.py`, `test_finalsay_followup.py`, `test_shuttle.py`, `test_semantic_integrity.py`, `test_runtime_checks.py` + `1/1` frontend `retryDeadline.test.ts`; up from `48 passed, 16 failed` Round Three baseline). Full mapping recorded in `regression-64-results.csv`.
+- Fixed unambiguous time normalization (`noon`/`midnight`/12h/24h, ambiguous bare `08:00` left unresolved, invalid values rejected) and aligned-clause time binding (`D03/D16/D17`), expanded venue/route sequence order (`D01/D02/D13`), free/paid (`D04/D21`), banned/disallowed (`D05`), actor roles (`D07`), omitted statement & added reservation guards (`D12/D14`).
+- Added `candidate_text_snapshot`, `evidence_status` (`current`/`changed`/`unavailable`/`unknown`), `historical_official_text`, and prominent alert/snapshot separation in `ResultPage.tsx` (`C20` UI/print).
+- Separated `model_requested` vs `model_used` vs `semantic-unavailable` and shortcut counts (`E01`); enforced semantic preflight and union-find partitioning across content hash, source key, and title family (`PYTHONHASHSEED=1/2` identical checksum `3f445487734ba555`).
+- Enforced strict freshness bounds (`--max-age-seconds 5400`) in `check-cron-poll-response.py` + `scheduled-poll.yml` (`F01–F06`), `schema_version=2` + `inference_verified` canary in `/api/health/ml` & `verify-deploy-gate.py` (`F07`), and 4-state `ResetPasswordPage.tsx` capability guarding.
+- Added `httpx2` to `requirements-dev.txt`, eliminating Starlette deprecation warnings (`457 passed, 0 failed, 0 warnings`; `24` Vitest; `6` Playwright E2E).

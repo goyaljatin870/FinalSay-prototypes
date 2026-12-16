@@ -123,7 +123,7 @@ def test_deploy_gate_rejects_mock_wrong_sha_and_uncached_semantic():
     )
     assert any("cached is False" in err for err in errors_cache)
 
-    # Valid semantic production payload passes
+    # Valid semantic production payload passes (requires full cache + loaded + inference canary evidence)
     assert (
         gate.validate_deploy_gate(
             health_payload={"status": "ok"},
@@ -133,6 +133,10 @@ def test_deploy_gate_rejects_mock_wrong_sha_and_uncached_semantic():
                 "model": "semantic",
                 "available": True,
                 "cached": True,
+                "loaded": True,
+                "embedding_cached": True,
+                "nli_cached": True,
+                "inference_verified": True,
                 "release_sha": "abc",
             },
             expected_sha="abc",

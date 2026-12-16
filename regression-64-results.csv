@@ -1,0 +1,65 @@
+id,suite,node_id,baseline_6a294cb,final_result
+A01,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[original],PASS,PASS
+A02,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[date],PASS,PASS
+A03,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[clock],PASS,PASS
+A04,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[room],PASS,PASS
+A05,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[attendance_scope],PASS,PASS
+A06,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[digital_card],PASS,PASS
+A07,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[id_substitution],PASS,PASS
+A08,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[permission_slip],PASS,PASS
+A09,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[campus],PASS,PASS
+A10,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[arrival_rule],PASS,PASS
+A11,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[audience],PASS,PASS
+A12,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_material_changes[extra_document],PASS,PASS
+A13,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_updated_attachment_replaces_old_match,PASS,PASS
+A14,Appendix A (test_finalsay_recheck.py),finalsay/tests/test_finalsay_recheck.py::test_scheduled_success_records_freshness,PASS,PASS
+B01,Appendix B (retryDeadline.test.ts),apps/web/src/api/retryDeadline.test.ts,PASS,PASS
+C01,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[All students-Postgraduate students],PASS,PASS
+C02,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[All students-International students],PASS,PASS
+C03,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[mandatory for all students-mandatory for postgraduate students],PASS,PASS
+C04,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[Room 102-Room 102 in Building B],PASS,PASS
+C05,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[by 09:00 AM-at or after 09:00 AM],PASS,PASS
+C06,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[by 09:00 AM-starting at 09:00 AM],PASS,PASS
+C07,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[a printed admit card-a printed admit card or passport],PASS,PASS
+C08,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[Students must bring-Invigilators must bring],PASS,PASS
+C09,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[examination starts-examination ends],PASS,PASS
+C10,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[Room 102-Room 102B],PASS,PASS
+C11,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_material_edit_needs_evidence[10 December 2026.-10 December 2026. Registration closes tomorrow.],PASS,PASS
+C12,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_full_notice_missing_instruction[Students must bring a printed admit card. -],PASS,PASS
+C13,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_full_notice_missing_instruction[Attendance is mandatory for all students. -],PASS,PASS
+C14,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_full_notice_missing_instruction[Students must arrive by 09:00 AM.-],PASS,PASS
+C15,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_equivalent_wording_is_not_a_conflict[by 09:00 AM-no later than 09:00 AM],PASS,PASS
+C16,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_equivalent_wording_is_not_a_conflict[a printed admit card-a hard copy of the admit card],PASS,PASS
+C17,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_equivalent_wording_is_not_a_conflict[must bring-need to bring],PASS,PASS
+C18,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_equivalent_wording_is_not_a_conflict[All students are informed-All students are hereby informed],PASS,PASS
+C19,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_title_only_index_change,PASS,PASS
+C20,Appendix C (test_finalsay_followup.py),finalsay/tests/test_finalsay_followup.py::test_replaced_evidence_is_not_silently_attributed_to_prior_verdict,PASS,PASS
+D01,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Gate A and arrives at Gate B-Gate B and arrives at Gate A],FAIL,PASS
+D02,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Gate A-Gate C],FAIL,PASS
+D03,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[The outbound service leaves at 08:00 AM. The return service leaves at 06:00 PM.-The outbound service leaves at 06:00 PM. The return service leaves at 08:00 AM.],PASS,PASS
+D04,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[The journey is free-The journey is paid],FAIL,PASS
+D05,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Bicycles are allowed-Bicycles are banned],FAIL,PASS
+D06,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Bicycles are allowed-Bicycles are not allowed],PASS,PASS
+D07,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Passengers must show-Drivers must show],FAIL,PASS
+D08,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[valid student card-valid student card and a ticket],PASS,PASS
+D09,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[All students can use-All students except commuters can use],PASS,PASS
+D10,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[all students. Bicycles-students living on campus. Bicycles],PASS,PASS
+D11,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[The journey is free for all students. -],PASS,PASS
+D12,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Bicycles are allowed on the shuttle bus.-],FAIL,PASS
+D13,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Gate A-Gate 3],FAIL,PASS
+D14,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[The journey is free for all students.-The journey is free for all students. Seats must be reserved in advance.],FAIL,PASS
+D15,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Gate A-Gate A],PASS,PASS
+D16,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[08:00 AM-8:00 AM],FAIL,PASS
+D17,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[06:00 PM-18:00],FAIL,PASS
+D18,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[All students can use-Every student can use],PASS,PASS
+D19,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Bicycles are allowed-Bicycles are permitted],PASS,PASS
+D20,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[Passengers must show-Passengers are required to show],PASS,PASS
+D21,Appendix D (test_shuttle.py),finalsay/tests/test_shuttle.py::test_shuttle[The journey is free-The journey is free of charge],PASS,PASS
+E01,Appendix E (test_semantic_integrity.py),finalsay/tests/test_semantic_integrity.py::test_unavailable_semantic_cannot_pass,FAIL,PASS
+F01,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload0],FAIL,PASS
+F02,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload1],FAIL,PASS
+F03,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload2],FAIL,PASS
+F04,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload3],FAIL,PASS
+F05,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload4],PASS,PASS
+F06,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_cannot_prove_freshness[payload5],PASS,PASS
+F07,Appendix F (test_runtime_checks.py),finalsay/tests/test_runtime_checks.py::test_require_semantic_rejects_missing_model_evidence,FAIL,PASS
