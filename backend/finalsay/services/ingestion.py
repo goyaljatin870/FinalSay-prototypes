@@ -371,6 +371,8 @@ def upsert_official(
         alerts.notify_updated_notice(db, current, notice)
     else:
         alerts.notify_created_notice(db, notice)
+    from finalsay.services.retrieval_index import invalidate_institution_index
+    invalidate_institution_index(institution.id)
     return notice, outcome
 
 
@@ -408,6 +410,9 @@ def _apply_source_snapshot(db: Session, institution: Institution, adapter) -> in
             notice.source_removed_at = now
             alerts.notify_source_removed(db, notice)
             removed += 1
+    if removed > 0:
+        from finalsay.services.retrieval_index import invalidate_institution_index
+        invalidate_institution_index(institution.id)
     return removed
 
 
