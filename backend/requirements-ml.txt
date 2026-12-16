@@ -2,6 +2,6 @@
 # from Hugging Face and cached on the first semantic-model run.
 sentence-transformers>=3,<6
 transformers>=4.45,<5
-torch>=2.0
+torch>=2.0,<2.16
 sentencepiece>=0.2,<1
 protobuf>=4,<8

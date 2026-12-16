@@ -16,7 +16,7 @@ RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2" \
 COPY backend/requirements-ml.txt ./requirements-ml.txt
 # Install CPU-only PyTorch (~180 MB instead of ~2.95 GB CUDA wheels) when ML is enabled.
 RUN if [ "$INSTALL_ML" = "true" ]; then \
-      pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.0" \
+      pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.0,<2.16" \
       && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ml.txt; \
     fi
 
