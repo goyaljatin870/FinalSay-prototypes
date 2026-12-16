@@ -89,7 +89,7 @@ sequenceDiagram
     actor Student
     participant UI as React SubmitPage / ResultPage
     participant API as FastAPI /api/ingest
-    participant OCR as extraction.py + redact.py
+    participant OCR as services/extraction.py
     participant ML as semantic_model.py + fact_diff.py
     participant DB as PostgreSQL
 
@@ -118,7 +118,7 @@ sequenceDiagram
     participant DB as PostgreSQL
     User->>UI: Submit email + password
     UI->>Auth: POST /api/auth/login (OAuth2 form)
-    Auth->>DB: Check AuthRateLimitEvent & verify Argon2/bcrypt hash
+    Auth->>DB: Check AuthRateLimitEvent & verify bcrypt hash
     alt Valid active user
         Auth-->>UI: JWT Bearer token (sub, role, exp)
     else Invalid / rate-limited

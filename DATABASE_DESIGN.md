@@ -22,7 +22,7 @@ erDiagram
 ```
 
 ## 2. Core Tables & Indexes
-- `user`: `id`, `email` (unique + functional lower index `ix_user_email_lower`), `password_hash` (Argon2/bcrypt), `role`, `institution_id` (FK `institution.id`), `active`, `created_at`.
+- `user`: `id`, `email` (unique + functional lower index `ix_user_email_lower`), `password_hash` (bcrypt), `role`, `institution_id` (FK `institution.id`), `active`, `created_at`.
 - `institution`: `id`, `name`, `slug` (unique), `source_url`, `scrape_type`, `active`, `poll_enabled`, `last_polled_at`, `last_error`.
 - `notice`: `id`, `kind` (`official`/`submission`), `institution_id`, `submitted_by`, `title`, `redacted_text`, `supplemental_extracted_text`, `sha256` (indexed), `source_url`, `source_key`, `source_state`, `admin_status`, `version_no`, `is_current`, `previous_version_id` (indexed).
 - `notice_field`, `notice_document_extraction`: structured extracted fields and linked official PDF page extractions.

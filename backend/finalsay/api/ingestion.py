@@ -96,7 +96,7 @@ def _validate_upload_filename(raw_filename: str | None, content_type: str) -> st
         suffixes = [f".{part}" for part in parts[1:]]
         final_ext = suffixes[-1]
         penultimate_ext = suffixes[-2] if len(suffixes) >= 2 else ""
-        _DOUBLE_EXT_BLOCKED = {".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".vbs", ".dll", ".js", ".jar", ".php", ".py", ".rb"}
+        _DOUBLE_EXT_BLOCKED = {".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".vbs", ".dll", ".js", ".jar", ".php", ".py", ".rb", ".svg", ".html", ".htm", ".xhtml", ".xml"}
         if final_ext in _DANGEROUS_UPLOAD_EXTENSIONS or penultimate_ext in _DOUBLE_EXT_BLOCKED:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
