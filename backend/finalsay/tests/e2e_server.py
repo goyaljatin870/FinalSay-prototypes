@@ -25,9 +25,10 @@ os.environ["FINALSAY_JWT_SECRET"] = "e2e-test-secret-key-not-used-in-production"
 atexit.register(lambda: shutil.rmtree(_TMP_DIR, ignore_errors=True))
 
 import uvicorn  # noqa: E402
+from finalsay.auth import hash_password  # noqa: E402
 from finalsay.db import SessionLocal  # noqa: E402
 from finalsay.main import app  # noqa: E402
-from finalsay.models import Institution, Notice  # noqa: E402
+from finalsay.models import Institution, IssuerMembership, Notice, User  # noqa: E402
 from finalsay.services import ingestion, provenance  # noqa: E402
 
 
@@ -68,6 +69,57 @@ def _seed_e2e_corpus() -> None:
                 published_date="10 Sept 2026",
             )
             provenance.build_daily_merkle(db, notice.created_at.strftime("%Y-%m-%d"))
+
+        reviewer = db.query(User).filter(User.email == "reviewer@e2e.local").one_or_none()
+        if reviewer is None:
+            db.add(
+                User(
+                    email="reviewer@e2e.local",
+                    hashed_password=hash_password("ReviewerPass123!"),
+                    role="reviewer",
+                    display_name="E2E Reviewer",
+                    active=True,
+                )
+            )
+            db.flush()
+
+        issuer = db.query(User).filter(User.email == "issuer@e2e.local").one_or_none()
+        if issuer is None:
+            issuer = User(
+                email="issuer@e2e.local",
+                hashed_password=hash_password("IssuerPass123!"),
+                role="issuer",
+                display_name="E2E Issuer",
+                active=True,
+            )
+            db.add(issuer)
+            db.flush()
+
+        grant = (
+            db.query(IssuerMembership)
+            .filter(
+                IssuerMembership.user_id == issuer.id,
+                IssuerMembership.institution_id == inst.id,
+            )
+            .one_or_none()
+        )
+        if grant is None:
+            db.add(IssuerMembership(user_id=issuer.id, institution_id=inst.id, active=True))
+
+        sample_student = db.query(User).filter(User.email == "student@finalsay.local").one_or_none()
+        if sample_student is not None and sample_student.institution_id is None:
+            sample_student.institution_id = inst.id
+        elif sample_student is None:
+            db.add(
+                User(
+                    email="student@finalsay.local",
+                    hashed_password=hash_password("Student123!"),
+                    role="student",
+                    display_name="Sample Student",
+                    institution_id=inst.id,
+                    active=True,
+                )
+            )
         db.commit()
 
 

@@ -41,3 +41,13 @@ To switch the live Azure Container App (`finalsay-backend` in `finalsay-rg`) fro
 1. Ensure Container App secrets/env vars include a valid 32+ char `FINALSAY_JWT_SECRET`, PostgreSQL `FINALSAY_DATABASE_URL` (`postgresql+psycopg2://...`), `FINALSAY_CORS_ORIGINS=https://lemon-grass-09a9c0e00.4.azurestaticapps.net,https://goyaljatin870.github.io`, `FINALSAY_PUBLIC_APP_URL=https://lemon-grass-09a9c0e00.4.azurestaticapps.net`, and `FINALSAY_SCRAPE_INTERVAL_SECONDS=3600`.
 2. Update `FINALSAY_ENVIRONMENT=production` and `FINALSAY_COMPARISON_MODEL=semantic` on `finalsay-backend` in Azure Portal (or `az containerapp update -n finalsay-backend -g finalsay-rg --set-env-vars FINALSAY_ENVIRONMENT=production FINALSAY_COMPARISON_MODEL=semantic`).
 3. Optionally set GitHub Actions variable `FINALSAY_REQUIRE_SEMANTIC=true` once step 2 is complete so `verify-deploy-gate.py` enforces `--require-semantic` on every deploy.
+
+---
+
+## Round Two Remediation Update (`fix/finalsay-continuous-verification`)
+- Resolved all 14 remaining verification follow-up failures (`test_finalsay_followup.py` + `test_finalsay_recheck.py`: **34 passed, 0 failed**; plus **1/1** `retryDeadline.test.ts`).
+- Fixed title/metadata retrieval cache key (`services/retrieval_index.py`) and added immutable snapshot columns (`candidate_sha256`, `extraction_sha256`, `detected_differences_json`) on `RelationEdge` with post-verification source-drift detection.
+- Added disjoint topic/source partition evaluation (`--split holdout` in `eval/corpus_regression.py`) and strict non-zero exit gates.
+- Fixed `.github/workflows/scheduled-poll.yml` YAML indentation defect using `scripts/check-cron-poll-response.py` and added bounded retry handling in `scripts/smoke-test-deployments.py` (observed initial 30s cold-start timeout before passing `200` on retry).
+- Fixed Appendix D browser E2E bug (`/reviewer/case/:id` route, `POST /api/reviewer/cases/:id/resolve` assertion, persisted queue + student reload update, `@media print`, and dedicated `issuer@e2e.local` publish -> student feed).
+- Final verified suite totals: **424/424** backend `pytest`, **21/21** Vitest, **6/6** Playwright E2E, `0` `pip-audit` vulnerabilities, `0` `npm audit --omit=dev` vulnerabilities (`10` dev-only npm advisories remain in build/test tools).
