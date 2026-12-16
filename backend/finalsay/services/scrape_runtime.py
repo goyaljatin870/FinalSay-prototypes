@@ -482,7 +482,19 @@ def run_scheduled_poll_cycle(
     """Execute one locked scheduled poll cycle; used by both the worker loop and /cron."""
     if not acquire_scrape_slot():
         logger.info("Skipping scheduled notice poll because another poll is active")
-        return {"status": "busy"}
+        db_ro = SessionLocal()
+        try:
+            st = db_ro.get(ScrapeScheduleState, 1)
+            return {
+                "status": "busy",
+                "last_success_at": st.last_success_at.isoformat() if st and st.last_success_at else None,
+                "last_attempted_at": st.last_attempted_at.isoformat() if st and st.last_attempted_at else None,
+                "last_completed_at": st.last_completed_at.isoformat() if st and st.last_completed_at else None,
+            }
+        except Exception:  # noqa: BLE001
+            return {"status": "busy"}
+        finally:
+            db_ro.close()
 
     db = SessionLocal()
     try:
@@ -501,6 +513,9 @@ def run_scheduled_poll_cycle(
                 return {
                     "status": "not_due",
                     "next_scheduled_at": state.next_scheduled_at,
+                    "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
+                    "last_attempted_at": state.last_attempted_at.isoformat() if state.last_attempted_at else None,
+                    "last_completed_at": state.last_completed_at.isoformat() if state.last_completed_at else None,
                 }
         failure_streak = state.failure_streak or 0
         state.status = "running"
@@ -549,12 +564,19 @@ def run_scheduled_poll_cycle(
             summary["created"], summary["modified"], summary["skipped"], summary["errors"],
             extraction_refresh["stored"], len(extraction_refresh["errors"]),
         )
+        failed_sources = [
+            str(item.get("slug") or item.get("name") or "unknown")
+            for item in summary.get("institutions", [])
+            if item.get("error")
+        ]
         return {
             "status": state.status,
             "created": summary["created"],
             "modified": summary["modified"],
             "skipped": summary["skipped"],
             "errors": summary["errors"],
+            "checked_sources": len(summary.get("institutions") or ()),
+            "failed_sources": failed_sources,
             "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
             "next_scheduled_at": state.next_scheduled_at,
         }

@@ -28,7 +28,7 @@ jobs:
             echo "Triggering bounded /api/ingest/cron?wait=true..."
             RESP=$(curl -fsS --max-time 240 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true")
             echo "$RESP"
-            printf '%s\n' "$RESP" | python3 scripts/check-cron-poll-response.py
+            printf '%s\n' "$RESP" | python3 scripts/check-cron-poll-response.py --max-age-seconds 5400
           else
             echo "FINALSAY_CRON_SECRET is required to verify scheduled poll completion."
             exit 1

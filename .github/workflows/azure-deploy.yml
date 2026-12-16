@@ -171,10 +171,10 @@ jobs:
           API_URL: ${{ vars.VITE_API_URL }}
         run: |
           curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 30 "$API_URL/health/ready"
-          if [ "${{ vars.FINALSAY_REQUIRE_SEMANTIC }}" = "true" ]; then
-            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}" --require-semantic
-          else
+          if [ "${{ vars.FINALSAY_ALLOW_DEMO_MOCK }}" = "true" ]; then
             python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}"
+          else
+            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}" --require-semantic
           fi
 
       - uses: actions/download-artifact@v4

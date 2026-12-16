@@ -81,10 +81,12 @@ def create_app() -> FastAPI:
 
             def _warm_semantic() -> None:
                 try:
-                    from finalsay.models_iface.semantic_model import SemanticComparisonModel
+                    from finalsay.models_iface.semantic_model import verify_semantic_runtime
 
-                    SemanticComparisonModel()._models()
-                    logger.info("Semantic ML models warmed up")
+                    if verify_semantic_runtime():
+                        logger.info("Semantic ML models warmed up and runtime canary verified")
+                    else:
+                        logger.warning("Semantic ML warmup canary did not verify")
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Semantic ML warmup failed: %s", type(exc).__name__)
 
@@ -255,21 +257,27 @@ def create_app() -> FastAPI:
                 return payload
             except Exception:  # noqa: BLE001
                 return {
+                    "schema_version": 2,
                     "status": "unavailable",
                     "model": "semantic",
                     "available": False,
                     "cached": False,
                     "loaded": False,
+                    "embedding_cached": False,
+                    "nli_cached": False,
+                    "inference_verified": False,
                     "error_code": "model_probe_failed",
                     "detail": "Semantic model status unavailable.",
                     "release_sha": release_sha,
                 }
         return {
+            "schema_version": 2,
             "status": "ok",
             "model": model_name,
             "available": True,
             "cached": "not-applicable",
             "loaded": model_name == "mock",
+            "inference_verified": model_name == "mock",
             "error_code": None,
             "detail": f"Configured model '{model_name}'.",
             "release_sha": release_sha,
