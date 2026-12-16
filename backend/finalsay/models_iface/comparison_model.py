@@ -54,7 +54,7 @@ def _normalize_amount_token(raw: str) -> str:
 
 
 def _sentence_split(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?\n])\s+", text.strip())
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
     return [re.sub(r"\s+", " ", part).strip() for part in parts if len(_tokens(part)) >= 4]
 
 
@@ -110,11 +110,11 @@ def _find_physical_body_mismatch(p_body: str, h_body: str) -> str | None:
                 f"official '{best_s_p[:110]}' vs submitted '{s_h[:110]}'."
             )
         p_nums = {
-            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", best_s_p)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", best_s_p)
             if not re.fullmatch(r"20\d{2}", tok)
         }
         h_nums = {
-            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", s_h)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", s_h)
             if not re.fullmatch(r"20\d{2}", tok)
         }
         if p_nums and h_nums and p_nums != h_nums:

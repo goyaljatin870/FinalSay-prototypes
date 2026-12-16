@@ -187,6 +187,14 @@ def resolve(
         base_rationale = (edge.rationale or "").strip()
         prefix = f"Reviewer resolved as '{payload.label}'."
         edge.rationale = f"{prefix} {base_rationale}".strip() if base_rationale else prefix
+    if payload.label == "consistent":
+        edge.student_verdict = "CONFIRMED"
+        edge.student_summary = "Reviewed and confirmed against the official notice."
+    elif payload.label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
+        edge.student_verdict = "CONTRADICTED"
+        edge.student_summary = edge.rationale or f"Reviewed as '{payload.label}'."
+    else:
+        edge.student_verdict = "NEEDS_MANUAL_VERIFICATION"
 
     case.status = "closed"
     case.resolved_by = current_user.id

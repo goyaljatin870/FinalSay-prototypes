@@ -51,21 +51,38 @@ class RegressionSummary:
 
 def _make_altered_variants(text: str, title: str | None) -> list[tuple[str, str]]:
     variants: list[tuple[str, str]] = []
-    # Altered date
+    # Altered header date
     variants.append(("altered_date", f"Date: 29 February 2028\n{text}"))
-    # Altered issuer
+    # Altered header issuer
     variants.append(("altered_issuer", f"Issued by: Unofficial Student Fee Agent\n{text}"))
-    # Altered subject
+    # Altered header subject
     variants.append(("altered_subject", f"Subject: Examination fee waived, do not pay\n{text}"))
     # Added payment line
     variants.append(("added_payment", f"{text}\nPay fees immediately via UPI to agent@oksbi."))
-    # Altered time / venue / fee if present, else explicit schedule override
-    if re.search(r"\b(?:Rs\.?|INR|₹)\s*\d+", text, re.I):
-        variants.append(("altered_amount", re.sub(r"\b(Rs\.?|INR|₹)\s*\d[\d,]*", r"\1 99999", text, count=1, flags=re.I)))
-    elif re.search(r"\b\d{1,2}:\d{2}\s*(?:am|pm)\b", text, re.I):
+    # Meaningful sentence-level changes (cycled deterministically)
+    if re.search(r"(?:₹|\bINR\b|\bRs\.?)\s*\d+", text, re.I):
+        variants.append(("altered_amount", re.sub(r"(₹|\bINR\b|\bRs\.?)\s*\d[\d,]*", r"\1 99999", text, count=1, flags=re.I)))
+    else:
+        variants.append(("added_fee", f"{text}\nA mandatory processing fee of Rs. 1775 must be paid immediately."))
+
+    if re.search(r"\b\d{1,2}:\d{2}\s*(?:am|pm)\b", text, re.I):
         variants.append(("altered_time", re.sub(r"\b\d{1,2}:\d{2}\s*(?:am|pm)\b", "11:45 PM", text, count=1, flags=re.I)))
     else:
         variants.append(("altered_venue", f"{text}\nVenue changed to Room Z-999."))
+
+    # Sentence-level policy / negation / status / contact changes
+    if re.search(r"\b(?:mandatory|compulsory)\b", text, re.I):
+        variants.append(("modality_flip", re.sub(r"\b(?:mandatory|compulsory)\b", "optional", text, count=1, flags=re.I)))
+    elif re.search(r"\boptional\b", text, re.I):
+        variants.append(("modality_flip", re.sub(r"\boptional\b", "mandatory", text, count=1, flags=re.I)))
+    elif re.search(r"\bpostponed\b", text, re.I):
+        variants.append(("status_flip", re.sub(r"\bpostponed\b", "cancelled", text, count=1, flags=re.I)))
+    elif re.search(r"\bwill be\b", text, re.I):
+        variants.append(("negation_flip", re.sub(r"\bwill be\b", "will not be", text, count=1, flags=re.I)))
+    else:
+        variants.append(("added_policy_clause", f"{text}\nStudents must submit their original marksheet and bank details on the portal."))
+
+    variants.append(("added_contact", f"{text}\nSend confirmation to verify-fees@example.com."))
     return variants
 
 

@@ -651,7 +651,7 @@ def _revision_first(submission: Notice, candidates: list[Candidate]) -> list[Can
             (
                 _explicit_revision_title_match(submission, item.notice)
                 and same_subject_for_revision(item)
-                and publication_order(item) >= exact_pub
+                and publication_order(item) > exact_pub
             ),
             item.exact_match,
             update_match(item) and same_subject_for_revision(item),

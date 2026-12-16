@@ -14,7 +14,7 @@
   "verbatim_confirmed": 200,
   "verbatim_confirmed_rate": 1.0,
   "verbatim_contradicted": 0,
-  "altered_total": 1000,
+  "altered_total": 1600,
   "altered_confirmed": 0,
   "altered_counts_by_type": {
     "altered_date": {
@@ -34,19 +34,43 @@
       "confirmed": 0
     },
     "altered_amount": {
-      "total": 37,
+      "total": 38,
       "confirmed": 0
     },
     "altered_venue": {
-      "total": 136,
+      "total": 166,
+      "confirmed": 0
+    },
+    "negation_flip": {
+      "total": 50,
+      "confirmed": 0
+    },
+    "added_contact": {
+      "total": 200,
+      "confirmed": 0
+    },
+    "added_fee": {
+      "total": 162,
+      "confirmed": 0
+    },
+    "added_policy_clause": {
+      "total": 127,
       "confirmed": 0
     },
     "altered_time": {
-      "total": 27,
+      "total": 34,
+      "confirmed": 0
+    },
+    "modality_flip": {
+      "total": 21,
+      "confirmed": 0
+    },
+    "status_flip": {
+      "total": 2,
       "confirmed": 0
     }
   },
   "unrelated_total": 40,
   "unrelated_confirmed": 0,
-  "elapsed_seconds": 347.41
+  "elapsed_seconds": 547.84
 }

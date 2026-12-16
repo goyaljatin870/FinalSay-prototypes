@@ -100,6 +100,31 @@ _STATUS_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"\b(?:online|virtual|remote)\s+(?:mode|exam|examination|classes?|test)\b", re.I),
         re.compile(r"\b(?:offline|in-person|physical)\s+(?:mode|exam|examination|classes?|test)\b", re.I),
     ),
+    (
+        "fee_requirement",
+        re.compile(r"\b(?:free\s+of\s+cost|no\s+fee|fee\s+(?:is\s+)?waived|without\s+(?:any\s+)?fee)\b", re.I),
+        re.compile(r"\b(?:fee\s+(?:is\s+)?payable|chargeable|fee\s+applicable|must\s+pay|pay\s+(?:a\s+)?fee)\b", re.I),
+    ),
+    (
+        "eligibility_scope",
+        re.compile(r"\b(?:all\s+students|every\s+student|open\s+to\s+all)\b", re.I),
+        re.compile(r"\b(?:only\s+(?:final\s+year|regular|hostel|selected)|barred\s+from|not\s+eligible|disqualified)\b", re.I),
+    ),
+    (
+        "schedule_holding",
+        re.compile(r"\b(?:held\s+as\s+scheduled|conducted\s+as\s+scheduled|will\s+be\s+held|shall\s+be\s+held)\b", re.I),
+        re.compile(r"\b(?:cancelled|canceled|suspended|postponed|deferred|withdrawn)\b", re.I),
+    ),
+)
+
+_ADDED_POLICY_CUE_RE = re.compile(
+    r"\b(?:fee|pay|payable|upi|suspend(?:ed)?|cancel(?:led|ed)?|postpon(?:ed)?|eligib(?:le|ility)|"
+    r"mandat(?:ory)?|compuls(?:ory)?|optional|exempt(?:ed)?|prohibited|forbidden|deadline|fine|penalt(?:y|ies)|hostel|portal|submit|barred)\b",
+    re.I,
+)
+_CONTACT_URL_EMAIL_RE = re.compile(
+    r"(?:https?://[^\s<>\"']+|(?<!\[)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
 )
 
 _VENUE_NON_CODES = {"is", "are", "was", "will", "the", "for", "and", "of", "in", "on", "at", "no", "to"}
@@ -281,8 +306,8 @@ def extract_departments(text: str) -> set[str]:
 
 
 def _sentence_split(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?\n])\s+", text.strip())
-    return [re.sub(r"\s+", " ", part).strip() for part in parts if len(unicode_tokens(part)) >= 3]
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    return [re.sub(r"\s+", " ", part).strip() for part in parts if len(unicode_tokens(part)) >= 2]
 
 
 def extract_header_fields(text: str) -> dict[str, str]:
@@ -469,33 +494,37 @@ def compare_structured_facts(
     # 2. Fees / monetary amounts / percentages
     p_amounts = {_normalize_amount_token(m.group(0)) for m in _AMOUNT_PERCENT_RE.finditer(p_body)}
     h_amounts = {_normalize_amount_token(m.group(0)) for m in _AMOUNT_PERCENT_RE.finditer(h_body)}
-    if p_amounts and h_amounts and p_amounts != h_amounts:
+    if (p_amounts and h_amounts and p_amounts != h_amounts) or (not p_amounts and h_amounts):
         p_pct = {a for a in p_amounts if a.endswith("%")}
         h_pct = {a for a in h_amounts if a.endswith("%")}
         p_money = p_amounts - p_pct
         h_money = h_amounts - h_pct
-        if (p_pct and h_pct and p_pct != h_pct) or (p_money and h_money and p_money != h_money):
+        if (
+            (not p_money and h_money)
+            or (p_pct and h_pct and p_pct != h_pct)
+            or (p_money and h_money and p_money != h_money)
+        ):
             diffs.append(
                 FactualDifference(
                     category="fees",
                     label="Fee / Monetary / Percentage",
-                    official_value=", ".join(sorted(p_amounts)),
+                    official_value=", ".join(sorted(p_amounts)) if p_amounts else "Not specified",
                     submitted_value=", ".join(sorted(h_amounts)),
-                    summary=f"Fee/percentage mismatch: official {sorted(p_amounts)} vs submitted {sorted(h_amounts)}.",
+                    summary=f"Fee/percentage mismatch: official {sorted(p_amounts) if p_amounts else 'none'} vs submitted {sorted(h_amounts)}.",
                 )
             )
 
     # 3. Examination / event times
     p_times = extract_times(p_body)
     h_times = extract_times(h_body)
-    if p_times and h_times and p_times != h_times:
+    if (p_times and h_times and p_times != h_times) or (not p_times and h_times):
         diffs.append(
             FactualDifference(
                 category="times",
                 label="Examination / Event Time",
-                official_value=", ".join(sorted(p_times)),
+                official_value=", ".join(sorted(p_times)) if p_times else "Not specified",
                 submitted_value=", ".join(sorted(h_times)),
-                summary=f"Time mismatch: official {sorted(p_times)} vs submitted {sorted(h_times)}.",
+                summary=f"Time mismatch: official {sorted(p_times) if p_times else 'none'} vs submitted {sorted(h_times)}.",
             )
         )
 
@@ -516,28 +545,28 @@ def compare_structured_facts(
     # 5. Course codes
     p_codes = extract_course_codes(p_body)
     h_codes = extract_course_codes(h_body)
-    if p_codes and h_codes and p_codes != h_codes:
+    if (p_codes and h_codes and p_codes != h_codes) or (not p_codes and h_codes):
         diffs.append(
             FactualDifference(
                 category="course_codes",
                 label="Course Code",
-                official_value=", ".join(sorted(p_codes)),
+                official_value=", ".join(sorted(p_codes)) if p_codes else "Not specified",
                 submitted_value=", ".join(sorted(h_codes)),
-                summary=f"Course code mismatch: official {sorted(p_codes)} vs submitted {sorted(h_codes)}.",
+                summary=f"Course code mismatch: official {sorted(p_codes) if p_codes else 'none'} vs submitted {sorted(h_codes)}.",
             )
         )
 
     # 6. Academic year / semester
     p_terms = extract_academic_terms(official_text or "")
     h_terms = extract_academic_terms(submitted_text or "")
-    if p_terms and h_terms and p_terms != h_terms:
+    if (p_terms and h_terms and p_terms != h_terms) or (not p_terms and h_terms):
         diffs.append(
             FactualDifference(
                 category="academic_term",
                 label="Academic Year / Semester",
-                official_value=", ".join(sorted(p_terms)),
+                official_value=", ".join(sorted(p_terms)) if p_terms else "Not specified",
                 submitted_value=", ".join(sorted(h_terms)),
-                summary=f"Academic year/semester mismatch: official {sorted(p_terms)} vs submitted {sorted(h_terms)}.",
+                summary=f"Academic year/semester mismatch: official {sorted(p_terms) if p_terms else 'none'} vs submitted {sorted(h_terms)}.",
             )
         )
 
@@ -610,7 +639,23 @@ def compare_structured_facts(
             if sim > best_sim:
                 best_sim = sim
                 best_s_p = s_p
-        if best_s_p is None or best_sim < 0.55:
+        if best_s_p is None or best_sim < 0.30:
+            if (
+                len(h_toks) >= 6
+                and p_sents
+                and best_sim < 0.35
+                and _ADDED_POLICY_CUE_RE.search(s_h)
+            ):
+                diffs.append(
+                    FactualDifference(
+                        category="added_clause",
+                        label="Added Policy / Instruction",
+                        official_value="Not present in official notice",
+                        submitted_value=s_h[:140],
+                        summary=f"Submitted copy adds an unverified policy/action clause: '{s_h[:90]}'.",
+                    )
+                )
+                break
             continue
         p_neg = bool(_NEGATION_RE.search(best_s_p))
         h_neg = bool(_NEGATION_RE.search(s_h))
@@ -643,11 +688,11 @@ def compare_structured_facts(
             )
             break
         p_nums = {
-            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", best_s_p)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", best_s_p)
             if not re.fullmatch(r"20\d{2}", tok)
         }
         h_nums = {
-            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", s_h)
+            tok for tok in re.findall(r"\b\d+(?:\.\d+)?%?\b", s_h)
             if not re.fullmatch(r"20\d{2}", tok)
         }
         if p_nums and h_nums and p_nums != h_nums:
@@ -661,5 +706,20 @@ def compare_structured_facts(
                 )
             )
             break
+
+    # 11. Added/altered contact email or URL absent from official notice
+    p_contacts = {m.group(0).casefold().rstrip(".,;)") for m in _CONTACT_URL_EMAIL_RE.finditer(p_body)}
+    h_contacts = {m.group(0).casefold().rstrip(".,;)") for m in _CONTACT_URL_EMAIL_RE.finditer(h_body)}
+    extra_contacts = sorted(h_contacts - p_contacts)
+    if extra_contacts and len(unicode_tokens(p_body)) >= 5:
+        diffs.append(
+            FactualDifference(
+                category="contact",
+                label="Contact / Link",
+                official_value=", ".join(sorted(p_contacts)) if p_contacts else "Not specified",
+                submitted_value=", ".join(extra_contacts),
+                summary=f"Unverified contact email or URL in submitted copy: {', '.join(extra_contacts)}.",
+            )
+        )
 
     return diffs

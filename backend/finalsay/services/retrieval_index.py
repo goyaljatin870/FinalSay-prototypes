@@ -148,10 +148,15 @@ def get_institution_index(
     """Return a cached retrieval index matching the exact current official corpus signature."""
     with _CACHE_LOCK:
         ver = _VERSION_BY_INST.get(institution_id, 0)
-        sig_parts = [
-            f"{n.id}:{n.sha256 or ''}:{len(supplements_by_id.get(n.id, ()))}"
-            for n in sorted(officials, key=lambda item: item.id)
-        ]
+        sig_parts = []
+        for n in sorted(officials, key=lambda item: item.id):
+            supp_texts = supplements_by_id.get(n.id, ())
+            supp_hash = (
+                hashlib.sha256("\n".join(supp_texts).encode("utf-8")).hexdigest()[:16]
+                if supp_texts
+                else "0"
+            )
+            sig_parts.append(f"{n.id}:{n.sha256 or ''}:{supp_hash}")
         sig = hashlib.sha256(f"v{ver}|{'|'.join(sig_parts)}".encode("utf-8")).hexdigest()[:24]
         cache_key = (institution_id, sig)
         cached = _INDEX_CACHE.get(cache_key)
