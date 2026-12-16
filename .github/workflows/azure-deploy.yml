@@ -158,6 +158,61 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
+      - name: Inspect and ensure Container App runtime config
+        env:
+          APP_NAME: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+          RG_NAME: ${{ vars.AZURE_RESOURCE_GROUP }}
+          ALLOW_DEMO_MOCK: ${{ vars.FINALSAY_ALLOW_DEMO_MOCK }}
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, os
+          app = json.loads(subprocess.check_output([
+              "az", "containerapp", "show",
+              "--name", os.environ["APP_NAME"],
+              "--resource-group", os.environ["RG_NAME"],
+              "-o", "json",
+          ], text=True))
+          tpl = app.get("properties", {}).get("template", {})
+          container = (tpl.get("containers") or [{}])[0]
+          resources = container.get("resources") or {}
+          print("Scale:", json.dumps(tpl.get("scale")))
+          print("Resources:", json.dumps(resources))
+          env_map = {}
+          for item in container.get("env") or []:
+              name = item.get("name", "")
+              is_secret = bool(item.get("secretRef"))
+              env_map[name] = item.get("value") if not is_secret else "<secretRef>"
+              safe = item.get("value") if (not is_secret and name in {
+                  "FINALSAY_ENVIRONMENT",
+                  "FINALSAY_COMPARISON_MODEL",
+                  "FINALSAY_CORS_ORIGINS",
+                  "FINALSAY_PUBLIC_APP_URL",
+                  "FINALSAY_SCRAPE_INTERVAL_SECONDS",
+                  "FINALSAY_AZURE_BLOB_CONTAINER",
+                  "FINALSAY_ENABLE_BACKGROUND_SCHEDULER",
+              }) else ("<secretRef>" if is_secret else "<configured>")
+              print(f"ENV {name}={safe}")
+
+          if os.environ.get("ALLOW_DEMO_MOCK") != "true":
+              cmd = [
+                  "az", "containerapp", "update",
+                  "--name", os.environ["APP_NAME"],
+                  "--resource-group", os.environ["RG_NAME"],
+                  "--output", "none",
+              ]
+              needs_update = False
+              if env_map.get("FINALSAY_COMPARISON_MODEL") != "semantic":
+                  cmd.extend(["--set-env-vars", "FINALSAY_COMPARISON_MODEL=semantic"])
+                  needs_update = True
+              mem = str(resources.get("memory") or "")
+              if mem in {"0.5Gi", "1Gi", "1.0Gi", "1.5Gi"}:
+                  cmd.extend(["--cpu", "1.0", "--memory", "2.0Gi"])
+                  needs_update = True
+              if needs_update:
+                  print("Updating Container App runtime for semantic ML...")
+                  subprocess.check_call(cmd)
+          PY
+
       - name: Deploy Backend to Azure Container Apps
         uses: azure/container-apps-deploy-action@v2
         with:
@@ -170,11 +225,11 @@ jobs:
         env:
           API_URL: ${{ vars.VITE_API_URL }}
         run: |
-          curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 5 --max-time 30 "$API_URL/health/ready"
+          curl --fail --silent --show-error --retry 12 --retry-all-errors --retry-delay 5 --max-time 30 "$API_URL/health/ready"
           if [ "${{ vars.FINALSAY_ALLOW_DEMO_MOCK }}" = "true" ]; then
-            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}"
+            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}" --deadline-seconds 180
           else
-            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}" --require-semantic
+            python scripts/verify-deploy-gate.py --api-url "$API_URL" --expected-sha "${{ github.sha }}" --require-semantic --deadline-seconds 180
           fi
 
       - uses: actions/download-artifact@v4
