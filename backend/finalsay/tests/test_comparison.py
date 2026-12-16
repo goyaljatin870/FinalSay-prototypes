@@ -840,8 +840,9 @@ def test_posted_header_dates_ignored_when_physical_body_matches(db_session):
     outcome = comparison.classify_submission(
         db_session, submission, model=MockComparisonModel()
     )
-    assert outcome.label == "consistent", (outcome.label, outcome.rationale)
-    assert outcome.student_verdict == "CONFIRMED"
+    # Phase 1.1: altered header Date (12 Nov vs 13 Nov) must block CONFIRMED / consistent.
+    assert outcome.label != "consistent", (outcome.label, outcome.rationale)
+    assert outcome.student_verdict != "CONFIRMED"
 
 
 def test_physical_fee_and_policy_tampering_detected_with_same_dates():
@@ -911,7 +912,8 @@ def test_partial_page_screenshot_with_differing_dated_header_matches_physically(
         "regular semesters alongside mandatory core courses listed below."
     )
     label, conf, rationale = model.classify(full_official, page1_scan)
-    assert label == "consistent", (label, conf, rationale)
+    # Phase 1.1: differing Dated: header (Aug 13 vs Aug 20) must not classify as consistent.
+    assert label != "consistent", (label, conf, rationale)
     assert conf >= 0.8
 
 

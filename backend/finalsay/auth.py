@@ -7,10 +7,11 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 import time
 
+import bcrypt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+import jwt
+from jwt import InvalidTokenError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,7 @@ from finalsay.db import SessionLocal, engine, get_db
 from finalsay.models import AuthRateLimitEvent, Notice, User
 from finalsay.schemas import normalize_email_address
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_DUMMY_BCRYPT_HASH = bcrypt.hashpw(b"finalsay-dummy-timing-guard", bcrypt.gensalt()).decode("utf-8")
 
 # tokenUrl points at the login endpoint so /docs "Authorize" works.
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=True)
@@ -162,12 +163,22 @@ def enforce_login_account_rate_limit(email: str) -> None:
     )
 
 
+def _bcrypt_secret_bytes(password: str) -> bytes:
+    encoded = (password or "").encode("utf-8")
+    return encoded[:72] if len(encoded) > 72 else encoded
+
+
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(_bcrypt_secret_bytes(password), bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+    if not hashed:
+        return False
+    try:
+        return bcrypt.checkpw(_bcrypt_secret_bytes(plain), hashed.encode("utf-8"))
+    except ValueError:
+        return False
 
 
 def create_access_token(
@@ -216,7 +227,7 @@ def get_current_user(
         if token_tv is None or isinstance(token_tv, bool):
             raise credentials_error
         expected_tv = int(token_tv)
-    except (JWTError, ValueError, TypeError) as exc:  # noqa: PERF203
+    except (InvalidTokenError, ValueError, TypeError) as exc:  # noqa: PERF203
         raise credentials_error from exc
 
     user = db.get(User, user_id)
@@ -264,11 +275,15 @@ def authenticate_user(db: Session, email: str, password: str) -> User | None:
     try:
         normalized_email = normalize_email_address(email)
     except ValueError:
+        verify_password(password, _DUMMY_BCRYPT_HASH)
         return None
     user = db.scalar(
         select(User).where(func.lower(User.email) == normalized_email)
     )
-    if user is None or not user.active or not verify_password(password, user.hashed_password):
+    if user is None:
+        verify_password(password, _DUMMY_BCRYPT_HASH)
+        return None
+    if not user.active or not verify_password(password, user.hashed_password):
         return None
     return user
 

@@ -72,6 +72,23 @@ def create_app() -> FastAPI:
         worker = ensure_scheduler_started(stop_event, interval, logger) if interval > 0 else None
         if worker is None:
             logger.info("Scheduled notice polling disabled")
+        if (
+            settings.comparison_model == "semantic"
+            and os.environ.get("FINALSAY_SKIP_WARMUP") != "1"
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            import threading
+
+            def _warm_semantic() -> None:
+                try:
+                    from finalsay.models_iface.semantic_model import SemanticComparisonModel
+
+                    SemanticComparisonModel()._models()
+                    logger.info("Semantic ML models warmed up")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Semantic ML warmup failed: %s", type(exc).__name__)
+
+            threading.Thread(target=_warm_semantic, name="finalsay-ml-warmup", daemon=True).start()
         try:
             yield
         finally:
@@ -299,6 +316,10 @@ def create_app() -> FastAPI:
             pass
 
         ml_info = health_ml()
+        email_configured = bool(
+            settings.smtp_host
+            and (settings.smtp_from or settings.smtp_user)
+        )
         return {
             "status": "ok" if db_ok and ml_info.get("status") == "ok" else "degraded",
             "environment": settings.environment,
@@ -307,6 +328,8 @@ def create_app() -> FastAPI:
             "ml": ml_info,
             "ocr_available": bool(_tesseract_available()),
             "anchor_mode": settings.anchor,
+            "email_delivery_configured": email_configured,
+            "email_delivery_status": "configured" if email_configured else "email delivery not configured",
             "scheduler_enabled": bool(settings.enable_background_scheduler and effective_interval > 0),
             "scheduler_interval_seconds": effective_interval,
             "scrape_running": is_scrape_running(),

@@ -85,8 +85,13 @@ export default function NavBar() {
 
   const onLogout = () => {
     setCampusError('')
+    try {
+      sessionStorage.setItem('finalsay_logged_out', '1')
+    } catch {
+      // Ignore storage errors.
+    }
     logout()
-    navigate('/login')
+    navigate('/login', { replace: true, state: { from: '/' } })
   }
 
   return (

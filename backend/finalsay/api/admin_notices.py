@@ -253,6 +253,8 @@ def review_notice(
     if notice.is_current and previous_status != payload.status:
         alerts.notify_review_status_change(db, notice, previous_status, payload.status)
     db.commit()
+    from finalsay.services.retrieval_index import invalidate_institution_index
+    invalidate_institution_index(notice.institution_id)
     db.refresh(notice)
     return notice
 
@@ -287,6 +289,8 @@ def bulk_review_notices(
             alerts.notify_review_status_change(db, notice, prev, payload.status)
         updated += 1
     db.commit()
+    from finalsay.services.retrieval_index import invalidate_institution_index
+    invalidate_institution_index()
     return {"updated": updated}
 
 
@@ -301,6 +305,8 @@ def import_offline_official_corpus(
     if result.get("inserted", 0) > 0:
         provenance.build_all_missing_roots(db)
         db.commit()
+        from finalsay.services.retrieval_index import invalidate_institution_index
+        invalidate_institution_index()
     return result
 
 
@@ -351,6 +357,9 @@ def delete_admin_notice(
             StudentNotification.previous_notice_id == notice_id,
         )
     ).delete(synchronize_session=False)
+    inst_id = notice.institution_id
     db.delete(notice)
     db.commit()
+    from finalsay.services.retrieval_index import invalidate_institution_index
+    invalidate_institution_index(inst_id)
     return {"status": "deleted", "message": f"Official notice #{notice_id} deleted."}

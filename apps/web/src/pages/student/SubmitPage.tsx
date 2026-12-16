@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { api, errorMessage } from '../../api/client'
+import { api, errorMessage, SUBMIT_TIMEOUT_MS } from '../../api/client'
 import { useAuth } from '../../auth/AuthContext'
 import { saveResult } from '../../api/resultCache'
 import { useInstitutions } from '../../hooks/useInstitutions'
@@ -65,6 +65,7 @@ export default function SubmitPage() {
       const form = new FormData()
       form.append('file', file)
       const res = await api.post<ExtractPreviewResponse>('/ingest/extract-preview', form, {
+        timeout: SUBMIT_TIMEOUT_MS,
         onUploadProgress: (evt) => {
           if (evt.total) setUploadProgress(Math.round((evt.loaded * 100) / evt.total))
         },
@@ -108,6 +109,7 @@ export default function SubmitPage() {
       if (file) form.append('file', file)
       if (user?.institution_id) form.append('institution_id', String(user.institution_id))
       const res = await api.post<ComparisonResponse>('/ingest/submit', form, {
+        timeout: SUBMIT_TIMEOUT_MS,
         onUploadProgress: (evt) => {
           if (file && evt.total) setUploadProgress(Math.round((evt.loaded * 100) / evt.total))
         },
@@ -160,12 +162,22 @@ export default function SubmitPage() {
             <>
               <strong>{institution.name}</strong>
               <span className="institution-count">{institution.current_notice_count.toLocaleString()} current notices</span>
+              <span className="muted" style={{ fontSize: '0.82rem' }}>
+                {institution.last_successful_sync_at
+                  ? `Last synced ${new Date(institution.last_successful_sync_at).toLocaleString()}`
+                  : 'Sync timestamp unavailable'}
+              </span>
               <Link to="/notices">Browse source</Link>
             </>
           ) : (
             <span className="error">Your selected college is unavailable. Choose another college in the header.</span>
           )}
         </div>
+        {institution && institution.is_stale && (
+          <p className="banner banner-warn" role="status" style={{ marginTop: '0.5rem' }}>
+            Official source sync for {institution.name} has not succeeded in over 24 hours. Recent updates may not be reflected yet.
+          </p>
+        )}
         {institution && institution.current_notice_count === 0 && (
           <p className="institution-empty" role="status">
             There are no current official notices for {institution.name} yet, so we can’t

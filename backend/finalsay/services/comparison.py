@@ -632,19 +632,33 @@ def _revision_first(submission: Notice, candidates: list[Candidate]) -> list[Can
         published_on = item.notice.published_on
         return published_on.toordinal() if published_on is not None else 0
 
+    non_exact_top = max((c.score for c in candidates if not c.exact_match), default=0.0)
+    exact_pub = max((publication_order(c) for c in candidates if c.exact_match), default=0)
+    sub_ref = _normalize_ref_token(_notice_reference_no(submission))
+
+    def same_subject_for_revision(item: Candidate) -> bool:
+        if item.score >= max(0.25, non_exact_top * 0.75):
+            return True
+        if sub_ref:
+            cand_ref = _normalize_ref_token(_notice_reference_no(item.notice))
+            if cand_ref and cand_ref == sub_ref:
+                return True
+        return False
+
     return sorted(
         candidates,
         key=lambda item: (
-            _explicit_revision_title_match(submission, item.notice),
-            update_match(item),
-            # A later publication date is meaningful only after topic relevance
-            # and retrieval score. Previously it sorted every candidate by date
-            # before score, so a recent unrelated exam notice could beat an old
-            # exact-title match by months.
+            (
+                _explicit_revision_title_match(submission, item.notice)
+                and same_subject_for_revision(item)
+                and publication_order(item) > exact_pub
+            ),
+            item.exact_match,
+            update_match(item) and same_subject_for_revision(item),
+            item.score,
             item.title_similarity or _title_topic_similarity(
                 submission.title, item.notice.title
             ),
-            item.score,
             publication_order(item),
         ),
         reverse=True,
@@ -657,6 +671,7 @@ class Candidate:
     score: float
     semantic_similarity: float | None = None
     title_similarity: float = 0.0
+    exact_match: bool = False
 
 
 def retrieve_candidates(
@@ -692,6 +707,7 @@ def retrieve_candidates(
 
     officials = db.scalars(query).all()
 
+    supplements: dict[int, list[str]] = {}
     if officials:
         supplement_query = (
             select(
@@ -710,13 +726,20 @@ def retrieve_candidates(
             supplement_query = supplement_query.where(
                 Notice.institution_id == submission.institution_id
             )
-        supplements: dict[int, list[str]] = {}
         for notice_id, text in db.execute(supplement_query):
             supplements.setdefault(notice_id, []).append(text)
         for official in officials:
             official.supplemental_extracted_text = "\n".join(
                 supplements.get(official.id, [])
             )
+
+    from finalsay.services.retrieval_index import get_institution_index
+
+    index = get_institution_index(submission.institution_id, officials, supplements)
+    exact_id, tfidf_scores = index.query(
+        submission.redacted_text or "",
+        title=effective_submission_title,
+    )
 
     model = model or get_comparison_model()
     semantic_ranker = getattr(model, "rank_candidates", None)
@@ -752,17 +775,20 @@ def retrieve_candidates(
                 # similarity than a related but wrong process. Keep a source
                 # when its topic/category/date context is strong, even if it is
                 # just below the generic embedding threshold.
-                if similarity < minimum and title_similarity < 0.45 and not (has_topic and context_score >= 0.22):
+                tfidf_score = tfidf_scores.get(notice.id, 0.0)
+                if similarity < minimum and title_similarity < 0.45 and tfidf_score < 0.25 and notice.id != exact_id and not (has_topic and context_score >= 0.22):
                     continue
-                if strong_title_matches and title_similarity < 0.25:
+                if strong_title_matches and title_similarity < 0.25 and tfidf_score < 0.35 and notice.id != exact_id:
                     continue
-                # Let an informative subject/title rescue a listing-only official
-                # record whose sparse text gives it a weak embedding score.
+                # Hybrid score: combine embedding rank, TF-IDF 1-2 gram score, and title similarity.
+                base_hybrid = 0.55 * rank_score + 0.45 * tfidf_score
                 score = (
-                    0.45 * rank_score + 0.55 * title_similarity
+                    0.75 * base_hybrid + 0.25 * title_similarity
                     if title_similarity > 0
-                    else rank_score
+                    else base_hybrid
                 )
+                if notice.id == exact_id:
+                    score = 1.0
                 if _likely_typed_claim(submission):
                     score = max(0.0, score + context_score)
                 candidates.append(
@@ -771,6 +797,7 @@ def retrieve_candidates(
                         score=score,
                         semantic_similarity=similarity,
                         title_similarity=title_similarity,
+                        exact_match=(notice.id == exact_id),
                     )
                 )
             return _revision_first(submission, candidates)[:top_k]
@@ -782,16 +809,24 @@ def retrieve_candidates(
     for official in officials:
         if _candidate_conflicts_with_claim(submission, official):
             continue
-        score = _overlap(sub_tokens, _tokens(_submission_text(official)))
+        tfidf_score = tfidf_scores.get(official.id, 0.0)
+        lexical_score = tfidf_score if tfidf_score > 0.0 else _overlap(sub_tokens, _tokens(_submission_text(official)))
         title_similarity = _title_topic_similarity(effective_submission_title, official.title)
-        score = 0.45 * score + 0.55 * title_similarity if title_similarity > 0 else score
+        score = 0.75 * lexical_score + 0.25 * title_similarity if title_similarity > 0 else lexical_score
+        if official.id == exact_id:
+            score = 1.0
         if _likely_typed_claim(submission):
             context_score, _has_topic = _claim_context_score(submission, official)
             score = max(0.0, score + context_score)
         if aud_tokens and _tokens(official.audience) & aud_tokens:
             score += 0.1  # small boost for matching audience
         scored.append(
-            Candidate(notice=official, score=score, title_similarity=title_similarity)
+            Candidate(
+                notice=official,
+                score=score,
+                title_similarity=title_similarity,
+                exact_match=(official.id == exact_id),
+            )
         )
 
     scored.sort(key=lambda c: c.score, reverse=True)
@@ -984,9 +1019,16 @@ def verification_audit_for(
             or candidate.extraction_quality in ("extracted", "issuer_submitted")
         )
     )
-    if suspicious or student_verdict == "CONTRADICTED":
+    has_specific_conflict = any(
+        "mismatch" in item.lower() or "conflict" in item.lower() or "date safety check" in item.lower()
+        for item in suspicious
+    )
+    if student_verdict == "CONTRADICTED" or (suspicious and has_specific_conflict and student_verdict != "NOT_FOUND"):
         authenticity_tier = "Suspicious"
         verification_status = "Suspicious / Conflicts Detected"
+    elif suspicious:
+        authenticity_tier = "Suspicious"
+        verification_status = "Requires Manual Verification (Suspicious Cues)"
     elif student_verdict == "CONFIRMED" and authoritative_candidate:
         authenticity_tier = "Verified against an authoritative source"
     elif student_verdict == "CONFIRMED":
@@ -1078,6 +1120,7 @@ def classify_submission(
     else:
         premise = _submission_text(best)
         hypothesis = _submission_text(submission)
+        is_verbatim_match = False
         claim_label, claim_summary = _claim_schedule_check(submission, best)
         if claim_label and claim_summary:
             # For concise typed claims, compare the claimed activity/date with
@@ -1119,29 +1162,49 @@ def classify_submission(
             evidence.append("Claim check: no sufficiently specific official evidence was identified for this claim.")
             gated = True
         else:
-            from finalsay.models_iface.comparison_model import _strip_posted_headers
-            from finalsay.services.fact_diff import compare_structured_facts
+            from finalsay.services.fact_diff import compare_structured_facts, strip_scraper_wrappers
 
-            sub_body_raw = _strip_posted_headers(submission.redacted_text or "")
-            best_source_text = best.redacted_text or ""
+            sub_raw = submission.redacted_text or ""
+            best_raw = best.redacted_text or ""
+            best_source_text = best_raw
             supplemental = getattr(best, "supplemental_extracted_text", "") or ""
-            if supplemental and len(_strip_posted_headers(best_source_text)) < len(supplemental):
+            if supplemental and len(strip_scraper_wrappers(best_source_text)) < len(supplemental):
                 best_source_text = supplemental
-            best_body_raw = _strip_posted_headers(best_source_text)
-            sub_norm = re.sub(r"\s+", " ", sub_body_raw).strip()
+            best_body_raw = strip_scraper_wrappers(best_source_text)
+            sub_norm = re.sub(r"\s+", " ", sub_raw).strip()
+            best_raw_full_norm = re.sub(r"\s+", " ", best_raw).strip()
+            best_supp_norm = re.sub(r"\s+", " ", supplemental).strip()
             best_norm = re.sub(r"\s+", " ", best_body_raw).strip()
             has_contradict_words = bool(re.search(r"\b(cancel|postpon|reschedul|delay|extend|fake|rumou?r)", sub_norm.lower()))
+            is_verbatim_match = bool(
+                sub_norm
+                and (
+                    (best_raw_full_norm and sub_norm == best_raw_full_norm)
+                    or (best_supp_norm and sub_norm == best_supp_norm)
+                    or (
+                        best_norm
+                        and sub_norm == best_norm
+                        and not compare_structured_facts(
+                            best_source_text,
+                            sub_raw,
+                            official_title=best.title,
+                            official_issuer=best.issuer,
+                            submitted_issuer=submission.issuer,
+                        )
+                    )
+                )
+            )
 
-            if sub_norm and best_norm and sub_norm == best_norm:
+            if is_verbatim_match:
                 label, confidence, rationale = (
                     "consistent",
                     0.99,
-                    "The submitted notice body matches the readable official notice.",
+                    "The submitted notice matches the readable official notice.",
                 )
                 gated = False
                 student_verdict = "CONFIRMED"
                 student_summary = "The physical text in your copy matches the readable official notice."
-                evidence.append("Physical match: submitted notice body is identical to the official notice (portal header/posted metadata excluded).")
+                evidence.append("Physical match: submitted notice is identical to the official notice.")
                 if has_contradict_words:
                     evidence.append(
                         "Note: the official notice itself announces a cancellation, postponement, or schedule change; verify the latest version on the institutional portal."
@@ -1185,8 +1248,8 @@ def classify_submission(
                 )
                 label = "unresolved"
 
-            schedule_conflicts = _schedule_date_conflicts(best, submission)
-            if label == "consistent" and schedule_conflicts:
+            schedule_conflicts = _schedule_date_conflicts(best, submission) if not is_verbatim_match and label == "consistent" else {}
+            if not is_verbatim_match and label == "consistent" and schedule_conflicts:
                 for category, (official_dates, submitted_dates) in sorted(schedule_conflicts.items()):
                     evidence.append(
                         f"Date safety check ({category}): official notice contains "
@@ -1210,7 +1273,7 @@ def classify_submission(
                     gated = True
                     student_verdict = "NEEDS_MANUAL_VERIFICATION"
 
-            if not _has_listing_only_evidence(best):
+            if not is_verbatim_match and not _has_listing_only_evidence(best):
                 best_source_text = best.redacted_text or ""
                 supplemental = getattr(best, "supplemental_extracted_text", "") or ""
                 if supplemental and len(best_source_text) < len(supplemental):
@@ -1218,6 +1281,7 @@ def classify_submission(
                 structured_diffs = compare_structured_facts(
                     best_source_text,
                     submission.redacted_text or "",
+                    official_title=best.title,
                     official_issuer=best.issuer,
                     submitted_issuer=submission.issuer,
                 )
@@ -1265,14 +1329,17 @@ def classify_submission(
         manipulation_cues = _detect_suspicious_manipulation_cues(
             submission.redacted_text or ""
         )
-        if manipulation_cues:
-            for cue in manipulation_cues:
+        # Only flag manipulation cues that were NOT already present verbatim in the official record.
+        official_cues = set(_detect_suspicious_manipulation_cues(best.redacted_text or "")) if best is not None else set()
+        new_manipulation_cues = [cue for cue in manipulation_cues if cue not in official_cues]
+        if new_manipulation_cues:
+            for cue in new_manipulation_cues:
                 if cue not in evidence:
                     evidence.append(cue)
             if not claim_summary and label == "consistent":
                 label = "contradictory"
                 confidence = max(confidence, 0.82)
-                rationale = manipulation_cues[0]
+                rationale = new_manipulation_cues[0]
                 student_verdict = "CONTRADICTED"
                 gated = False
 

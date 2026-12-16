@@ -7,6 +7,8 @@ export const api = axios.create({
   timeout: 20000,
 })
 
+export const SUBMIT_TIMEOUT_MS = 60_000
+
 let warmupInFlight: Promise<void> | null = null
 let lastWarmupAt = 0
 const WARMUP_COOLDOWN_MS = 15_000

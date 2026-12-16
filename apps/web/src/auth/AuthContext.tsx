@@ -93,6 +93,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (email: string, password: string) => {
     setSessionNotice('')
+    try {
+      sessionStorage.removeItem('finalsay_logged_out')
+    } catch {
+      // Ignore storage errors.
+    }
     // OAuth2 password flow: form-encoded body with `username`/`password`.
     const body = new URLSearchParams()
     body.set('username', email)

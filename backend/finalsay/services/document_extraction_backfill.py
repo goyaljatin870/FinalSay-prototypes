@@ -216,6 +216,10 @@ def refresh_unknown_document_extractions(
         )
         if not dry_run:
             db.flush()
+            if stored > 0:
+                from finalsay.services.retrieval_index import invalidate_institution_index
+
+                invalidate_institution_index(institution.id)
 
     return summary
 

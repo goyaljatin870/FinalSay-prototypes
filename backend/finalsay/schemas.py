@@ -148,6 +148,8 @@ class InstitutionChoiceOut(BaseModel):
     id: int
     name: str
     current_notice_count: int = 0
+    last_successful_sync_at: datetime | None = None
+    is_stale: bool = False
 
 
 # --- Provenance ---

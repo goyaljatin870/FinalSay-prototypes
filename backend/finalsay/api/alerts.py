@@ -193,7 +193,7 @@ def follow_notice(
 def unfollow_notice(
     notice_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user) if False else Depends(require_role("student")),
+    current_user: User = Depends(require_role("student")),
 ) -> dict[str, bool]:
     target = db.get(Notice, notice_id)
     if target is None:

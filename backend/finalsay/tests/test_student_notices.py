@@ -75,6 +75,8 @@ def test_public_institution_picker_exposes_only_safe_active_choices(client, db_s
         "id": active.id,
         "name": "Active University",
         "current_notice_count": 1,
+        "last_successful_sync_at": None,
+        "is_stale": True,
     }]
 
 

@@ -15,10 +15,16 @@ export default function ProtectedRoute({ children, roles }: Props) {
 
   if (loading) return <p className="muted">Loading…</p>
   if (!user) {
+    let explicitLogout = false
+    try {
+      explicitLogout = sessionStorage.getItem('finalsay_logged_out') === '1'
+    } catch {
+      explicitLogout = false
+    }
     return (
       <Navigate
         to="/login"
-        state={{ from: `${location.pathname}${location.search}` }}
+        state={explicitLogout ? undefined : { from: `${location.pathname}${location.search}` }}
         replace
       />
     )

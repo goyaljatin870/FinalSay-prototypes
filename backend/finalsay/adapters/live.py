@@ -40,6 +40,7 @@ MIN_REQUEST_INTERVAL = 0.5
 MAX_RESPONSE_SECONDS = 45
 MAX_PDF_RESPONSE_SECONDS = 90
 MAX_CONNECT_RESPONSE_SECONDS = 18
+MAX_PDF_OPEN_TIMEOUT_SECONDS = 30
 RESPONSE_CHUNK_BYTES = 64 * 1024
 DEFAULT_REQUEST_TIMEOUT = 45
 DNS_LOOKUP_TIMEOUT_SECONDS = 5
@@ -254,7 +255,7 @@ class PublicSiteClient:
             open_timeout = (
                 MAX_CONNECT_RESPONSE_SECONDS
                 if max_bytes < 5_000_000
-                else MAX_RESPONSE_SECONDS
+                else MAX_PDF_OPEN_TIMEOUT_SECONDS
             )
             response = self._opener.open(request, timeout=open_timeout)
         except HTTPError as exc:
@@ -288,6 +289,7 @@ class PublicSiteClient:
     ):
         """Retry transient transport failures and rate/server errors twice."""
         transient_statuses = {429, 500, 502, 503, 504}
+        timeout_budget_deadline = time.monotonic() + MAX_RESPONSE_SECONDS
         for attempt in range(MAX_REQUEST_ATTEMPTS):
             self._wait_for_host(host)
             try:
@@ -300,9 +302,15 @@ class PublicSiteClient:
             except SourceFetchError as exc:
                 # Size-limit and validation errors are deterministic and must
                 # not trigger another download. Timeout failures use one fast
-                # retry so unreachable hosts do not stall an entire poll cycle.
-                max_attempts = 2 if "timed out" in str(exc).lower() else MAX_REQUEST_ATTEMPTS
-                if not str(exc).startswith("request failed") or attempt + 1 >= max_attempts:
+                # retry within the 45-second per-URL budget so unreachable hosts
+                # do not stall an entire poll cycle.
+                is_timeout = "timed out" in str(exc).lower()
+                max_attempts = 2 if is_timeout else MAX_REQUEST_ATTEMPTS
+                if (
+                    not str(exc).startswith("request failed")
+                    or attempt + 1 >= max_attempts
+                    or (is_timeout and time.monotonic() >= timeout_budget_deadline)
+                ):
                     raise
                 delay = min(2.0, 0.5 * (2**attempt))
                 time.sleep(delay)

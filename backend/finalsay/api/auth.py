@@ -320,6 +320,18 @@ def _send_reset_email(recipient: str, raw_token: str) -> bool:
         return False
 
 
+@router.get("/capabilities")
+def auth_capabilities() -> dict[str, bool]:
+    """Expose non-sensitive auth capability flags for the login and recovery UI."""
+    settings = get_settings()
+    email_configured = bool(
+        settings.smtp_host
+        and (settings.smtp_from or settings.smtp_user)
+        and not settings.offline
+    )
+    return {"email_delivery_configured": email_configured}
+
+
 @router.post(
     "/forgot-password",
     dependencies=[Depends(enforce_auth_rate_limit)],

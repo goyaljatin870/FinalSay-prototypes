@@ -48,6 +48,13 @@ def build_comparison_response(
         else []
     )
 
+    if resolved_candidate is not None and not getattr(resolved_candidate, "supplemental_extracted_text", None):
+        supp_joined = "\n\n".join(
+            ext.extracted_text for ext in candidate_extractions if getattr(ext, "extracted_text", None)
+        )
+        if supp_joined:
+            resolved_candidate.supplemental_extracted_text = supp_joined
+
     if outcome is not None:
         rationale = outcome.rationale
         evidence = outcome.evidence
@@ -78,8 +85,14 @@ def build_comparison_response(
             evidence = [rationale]
 
         is_auto_state = resolved_edge.status in {"auto", "unresolved"}
-        if is_auto_state and getattr(resolved_edge, "student_summary", None):
+        is_reviewed_state = resolved_edge.status in {"reviewed", "confirmed", "corrected"}
+        if getattr(resolved_edge, "student_summary", None) and (is_auto_state or is_reviewed_state):
             student_summary = resolved_edge.student_summary
+        elif is_reviewed_state:
+            student_summary = (
+                resolved_edge.rationale
+                or f"Reviewed by moderator: classified as '{resolved_edge.label}'."
+            )
         else:
             student_summary = (
                 resolved_edge.rationale
@@ -92,7 +105,7 @@ def build_comparison_response(
             )
         if is_auto_state and getattr(resolved_edge, "student_verdict", None):
             student_verdict = resolved_edge.student_verdict
-        elif resolved_edge.status == "reviewed":
+        elif is_reviewed_state:
             if resolved_edge.label == "consistent":
                 student_verdict = "CONFIRMED"
             elif resolved_edge.label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
@@ -105,21 +118,32 @@ def build_comparison_response(
             )
         detected_differences = []
         if resolved_candidate is not None and not comparison._has_listing_only_evidence(resolved_candidate):
-            from finalsay.services.fact_diff import compare_structured_facts
+            import re as _re
+            from finalsay.services.fact_diff import compare_structured_facts, strip_scraper_wrappers
 
-            best_source_text = resolved_candidate.redacted_text or ""
+            sub_raw = submission.redacted_text or ""
+            cand_raw = resolved_candidate.redacted_text or ""
             supplemental = getattr(resolved_candidate, "supplemental_extracted_text", "") or ""
-            if supplemental and len(best_source_text) < len(supplemental):
+            best_source_text = cand_raw
+            if supplemental and len(strip_scraper_wrappers(cand_raw)) < len(supplemental):
                 best_source_text = supplemental
-            detected_differences = [
-                d.as_dict()
-                for d in compare_structured_facts(
-                    best_source_text,
-                    submission.redacted_text or "",
-                    official_issuer=resolved_candidate.issuer,
-                    submitted_issuer=submission.issuer,
-                )
-            ]
+            sub_norm = _re.sub(r"\s+", " ", sub_raw).strip()
+            cand_full_norm = _re.sub(r"\s+", " ", cand_raw).strip()
+            supp_norm = _re.sub(r"\s+", " ", supplemental).strip()
+            is_verbatim = bool(
+                sub_norm and ((cand_full_norm and sub_norm == cand_full_norm) or (supp_norm and sub_norm == supp_norm))
+            )
+            if not is_verbatim:
+                detected_differences = [
+                    d.as_dict()
+                    for d in compare_structured_facts(
+                        best_source_text,
+                        sub_raw,
+                        official_title=resolved_candidate.title,
+                        official_issuer=resolved_candidate.issuer,
+                        submitted_issuer=submission.issuer,
+                    )
+                ]
         model_version = resolved_edge.model or ""
         limitations = []
         if resolved_candidate is None:

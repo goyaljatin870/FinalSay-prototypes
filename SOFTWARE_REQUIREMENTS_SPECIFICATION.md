@@ -27,12 +27,12 @@ flowchart LR
 ```
 
 ## 3. Functional Requirements
-- **FR-1 Authentication & RBAC**: JWT Bearer authentication (`HS256`), Argon2/bcrypt password hashing, role-based dependencies (`student`, `reviewer`, `issuer`, `admin`), single-use expiring password reset tokens, and PostgreSQL-backed sliding-window rate limiting.
-- **FR-2 Official Source Synchronization**: Automated and manual scraping across configured institutional portals (`html_links`, `du_exam_accordion`, `thapar_latest`, `ggsipu_notices`, `ipu_admission`, etc.) with `source_url` normalization, retry/backoff, PDF extraction, and advisory-lock concurrency protection.
+- **FR-1 Authentication & RBAC**: JWT Bearer authentication (`HS256` via `PyJWT`), `bcrypt` password hashing, role-based dependencies (`student`, `reviewer`, `issuer`, `admin`), single-use expiring password reset tokens, and PostgreSQL-backed sliding-window rate limiting.
+- **FR-2 Official Source Synchronization**: Automated and manual scraping across configured institutional portals (`thapar_html`, `nitj_api`, `iitb_html`, `vtu_examination`, `du_examination`, `mumbai_circulars`, plus the generic HTML adapter) with `source_url` normalization, retry/backoff, PDF extraction, `last_successful_sync_at` tracking, and advisory-lock concurrency protection.
 - **FR-3 Document Extraction & OCR**: Embedded PDF text extraction via `pypdf` with automatic `PyMuPDF` + `Tesseract OCR` fallback for scanned/hybrid PDFs and image uploads (`PNG`, `JPEG`, `GIF`, `WEBP`), plus `/api/ingest/extract-preview` for pre-submission review.
 - **FR-4 Notice Verification & Factual Diff Engine**: Candidate retrieval (`SentenceTransformer` embeddings + lexical fallback), three-way NLI classification (`DeBERTa-v3-small` or deterministic `MockComparisonModel`), and structured factual difference checks (`fact_diff.py`) across dates, fee amounts, times, venues, course codes, academic years/semesters, reference numbers, departments, negations, and status flips.
 - **FR-5 Confidence Gating & Reviewer Queue**: Submissions below `confidence_threshold` or labeled `unresolved` create `ReviewCase` entries for human adjudication.
-- **FR-6 Provenance & Integrity**: SHA-256 content hashing (`redact.py` PII masking before storage/Blob archiving), daily `MerkleRoot` + `MerkleProof` generation, and local hash-chain or Polygon Amoy anchoring.
+- **FR-6 Provenance & Integrity**: SHA-256 content hashing (`services/extraction.py` PII masking before storage/Blob archiving), daily `MerkleRoot` + `MerkleProof` generation, and local hash-chain or Polygon Amoy anchoring.
 - **FR-7 Student & Admin Portals**: React 18 + Vite PWA hosted on Azure Static Web Apps with accessible forms, side-by-side highlighted comparison, printable PDF report, and admin telemetry.
 
 ## 4. Non-Functional Requirements
