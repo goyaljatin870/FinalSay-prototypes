@@ -343,11 +343,6 @@ def text_from_pdf(
         ) from exc
     embedded = "\n".join(parts).strip()[:30_000]
     if not embedded or _pdf_text_needs_ocr(embedded):
-        if not embedded and _tesseract_available() is None:
-            raise OcrUnavailable(
-                "This PDF appears to be scanned and no Tesseract OCR engine is available. "
-                "Please paste the notice text instead."
-            )
         if max_ocr_pages == 10 and ocr_budget_seconds is None and not fast_ocr:
             scanned = _ocr_pdf(data)
         else:
@@ -360,6 +355,11 @@ def text_from_pdf(
             scanned = "\n".join(page_map[idx] for idx in sorted(page_map)).strip()
         if _usable_ocr(scanned, embedded):
             return scanned[:30_000]
+        if not embedded and not scanned and _tesseract_available() is None:
+            raise OcrUnavailable(
+                "This PDF appears to be scanned and no Tesseract OCR engine is available. "
+                "Please paste the notice text instead."
+            )
     else:
         # Handle hybrid multi-page PDFs where e.g. page 1 has cover text but later
         # pages in the notice are scanned images.
