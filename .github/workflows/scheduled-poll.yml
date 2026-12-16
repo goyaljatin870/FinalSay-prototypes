@@ -56,12 +56,12 @@ jobs:
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
               CRON_QUERY="wait=true&force=true"
             fi
-            for attempt in 1 2 3 4; do
+            for attempt in $(seq 1 10); do
               echo "Triggering bounded /api/ingest/cron?${CRON_QUERY} (attempt ${attempt})..."
               RESP=$(curl -fsS --max-time 360 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?${CRON_QUERY}")
               echo "$RESP"
               STATUS_VAL=$(printf '%s\n' "$RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' || true)
-              if [ "$STATUS_VAL" != "busy" ] || [ "$attempt" -eq 4 ]; then
+              if [ "$STATUS_VAL" != "busy" ] || [ "$attempt" -eq 10 ]; then
                 break
               fi
               echo "Backend poll currently busy; waiting 30s..."

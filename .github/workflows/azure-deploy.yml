@@ -204,12 +204,15 @@ jobs:
               if env_map.get("FINALSAY_COMPARISON_MODEL") != "semantic":
                   cmd.extend(["--set-env-vars", "FINALSAY_COMPARISON_MODEL=semantic"])
                   needs_update = True
+              if "FINALSAY_DATABASE_URL" not in env_map and int((tpl.get("scale") or {}).get("maxReplicas") or 0) > 1:
+                  cmd.extend(["--max-replicas", "1"])
+                  needs_update = True
               mem = str(resources.get("memory") or "")
               if mem in {"0.5Gi", "1Gi", "1.0Gi", "1.5Gi"}:
                   cmd.extend(["--cpu", "1.0", "--memory", "2.0Gi"])
                   needs_update = True
               if needs_update:
-                  print("Updating Container App runtime for semantic ML...")
+                  print("Updating Container App runtime config...")
                   subprocess.check_call(cmd)
           PY
 
