@@ -7,7 +7,7 @@ import io
 import json
 from pathlib import Path
 
-from jose import jwt
+import jwt
 from PIL import Image
 import pytest
 

@@ -47,6 +47,12 @@ jobs:
         working-directory: backend
         run: python -m pytest finalsay/tests -q -o addopts=''
 
+      - name: Audit Python dependencies
+        working-directory: backend
+        run: |
+          python -m pip install -q pip-audit
+          python -m pip_audit -r requirements.txt
+
       - name: Compile backend modules
         working-directory: backend
         run: python -m compileall -q finalsay
@@ -72,6 +78,10 @@ jobs:
       - name: Run frontend unit tests
         working-directory: apps/web
         run: npm run test:unit
+
+      - name: Audit production frontend dependencies
+        working-directory: apps/web
+        run: npm audit --omit=dev
 
       - name: Build frontend
         working-directory: apps/web
