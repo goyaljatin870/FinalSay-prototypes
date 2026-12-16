@@ -13,6 +13,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Log in to Azure for India ACI poller
+        if: vars.AZURE_RESOURCE_GROUP != '' && vars.FINALSAY_ALLOW_DEMO_MOCK != 'true'
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Run India poller for geo-restricted portals (DU & Mumbai)
+        if: vars.AZURE_RESOURCE_GROUP != '' && vars.FINALSAY_ALLOW_DEMO_MOCK != 'true'
+        env:
+          BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL }}
+          API_URL: ${{ vars.VITE_API_URL }}
+          CRON_SECRET: ${{ secrets.FINALSAY_CRON_SECRET }}
+          RG_NAME: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "FINALSAY_CRON_SECRET not configured; skipping India ACI poller."
+            exit 0
+          fi
+          if [ -n "$BACKEND_URL" ]; then API_URL="${BACKEND_URL%/}/api"; fi
+          [[ "$API_URL" == https://*/api ]] || { echo "Configure an HTTPS backend API URL ending in /api"; exit 1; }
+          curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$API_URL/health/ready"
+          echo ""
+          REPO_LOWER=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')
+          export IMAGE="ghcr.io/${REPO_LOWER}:latest"
+          export API_URL
+          bash scripts/run_azure_india_poller.sh
+
       - name: Wake Azure Container App and trigger due scheduled poll
         env:
           BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL }}

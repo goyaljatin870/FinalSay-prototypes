@@ -247,7 +247,7 @@ jobs:
           skip_app_build: true
           skip_api_build: true
 
-      - name: Deploy and run India poller job for geo-restricted portals
+      - name: Run India poller for geo-restricted portals
         if: vars.FINALSAY_ALLOW_DEMO_MOCK != 'true'
         env:
           API_URL: ${{ vars.VITE_API_URL }}
@@ -257,48 +257,10 @@ jobs:
           IMAGE: ${{ steps.img.outputs.name }}
         run: |
           if [ -z "$CRON_SECRET" ]; then
-            echo "FINALSAY_CRON_SECRET not configured; skipping India poller deployment."
+            echo "FINALSAY_CRON_SECRET not configured; skipping India poller execution."
             exit 0
           fi
-          DEPLOYED_LOC=""
-          for loc in centralindia southindia; do
-            echo "Deploying India poller job to Azure region: $loc (resource group: $RG_NAME)"
-            if az deployment group create \
-                 --resource-group "$RG_NAME" \
-                 --name "finalsay-in-poller-$loc" \
-                 --template-file infra/azure/india-poller.bicep \
-                 --parameters location="$loc" \
-                              containerImage="$IMAGE" \
-                              apiUrl="$API_URL" \
-                              cronSecret="$CRON_SECRET" \
-                 --output none; then
-              DEPLOYED_LOC="$loc"
-              break
-            fi
-            az containerapp job delete --name finalsay-in-poller --resource-group "$RG_NAME" --yes 2>/dev/null || true
-          done
-          if [ -z "$DEPLOYED_LOC" ]; then
-            echo "Could not provision India poller in centralindia or southindia."
-            exit 1
-          fi
-          echo "India poller deployed in $DEPLOYED_LOC ($RG_NAME); starting immediate execution..."
-          EXEC_NAME=$(az containerapp job start --name finalsay-in-poller --resource-group "$RG_NAME" --query name -o tsv)
-          echo "Started job execution: $EXEC_NAME"
-          JOB_STATUS="Running"
-          for _ in $(seq 1 48); do
-            JOB_STATUS=$(az containerapp job execution show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" --query properties.status -o tsv)
-            echo "India poller execution status: $JOB_STATUS"
-            if [ "$JOB_STATUS" = "Succeeded" ] || [ "$JOB_STATUS" = "Failed" ]; then
-              break
-            fi
-            sleep 10
-          done
-          if [ "$JOB_STATUS" != "Succeeded" ]; then
-            echo "India poller execution finished with status=$JOB_STATUS"
-            az containerapp job execution show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" -o json || true
-            az containerapp job logs show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" --tail 200 || true
-            exit 1
-          fi
+          bash scripts/run_azure_india_poller.sh
           az containerapp update \
             --name "$APP_NAME" \
             --resource-group "$RG_NAME" \
