@@ -424,3 +424,74 @@ def test_redaction_rate_limit_cron_and_archived_notice_hardening(
     finally:
         auth_rate_limiter.clear()
         get_settings.cache_clear()
+
+
+def test_csv_export_handles_empty_single_and_multibatch_rows(client, db_session, make_user):
+    admin = make_user("csv-admin@example.com", "AdminPass123456!", "admin")
+    tok = client.post(
+        "/api/auth/login",
+        data={"username": admin.email, "password": "AdminPass123456!"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    empty_resp = client.get("/api/admin/notices/export", headers=headers)
+    assert empty_resp.status_code == 200
+    assert len(empty_resp.text.strip().splitlines()) == 1
+
+    inst = Institution(name="CSV Univ", slug="csv-univ", scrape_type="generic_html", active=True)
+    db_session.add(inst)
+    db_session.flush()
+    db_session.add(
+        Notice(
+            kind="official",
+            institution_id=inst.id,
+            title="=cmd|' /C calc'!A0",
+            redacted_text="Single notice",
+            admin_status="active",
+        )
+    )
+    db_session.commit()
+    single_resp = client.get("/api/admin/notices/export", headers=headers)
+    assert single_resp.status_code == 200
+    lines = single_resp.text.strip().splitlines()
+    assert len(lines) == 2
+    assert "'=cmd" in lines[1]
+
+    bulk = [
+        Notice(
+            kind="official",
+            institution_id=inst.id,
+            title=f"Bulk Notice {i}",
+            redacted_text=f"Notice text {i}",
+            admin_status="active",
+        )
+        for i in range(1004)
+    ]
+    db_session.add_all(bulk)
+    db_session.commit()
+    multi_resp = client.get("/api/admin/notices/export", headers=headers)
+    assert multi_resp.status_code == 200
+    assert len(multi_resp.text.strip().splitlines()) == 1 + 1005
+
+
+def test_password_change_revokes_previous_jwt_tokens(client, db_session, make_user):
+    user = make_user("revoke-test@example.com", "OldPass12345!", "student")
+    login_resp = client.post(
+        "/api/auth/login",
+        data={"username": user.email, "password": "OldPass12345!"},
+    )
+    assert login_resp.status_code == 200
+    old_token = login_resp.json()["access_token"]
+
+    me_ok = client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_token}"})
+    assert me_ok.status_code == 200
+
+    change_resp = client.post(
+        "/api/auth/change-password",
+        json={"current_password": "OldPass12345!", "new_password": "NewPass12345!"},
+        headers={"Authorization": f"Bearer {old_token}"},
+    )
+    assert change_resp.status_code == 200
+
+    me_revoked = client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_token}"})
+    assert me_revoked.status_code == 401

@@ -2,8 +2,10 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProtectedRoute from './ProtectedRoute'
+
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const mockAuth = vi.fn()
 vi.mock('../auth/AuthContext', () => ({
@@ -12,8 +14,19 @@ vi.mock('../auth/AuthContext', () => ({
 
 describe('ProtectedRoute', () => {
   let container: HTMLDivElement | null = null
+  let root: ReturnType<typeof createRoot> | null = null
+
+  beforeEach(() => {
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  })
 
   afterEach(() => {
+    if (root) {
+      act(() => {
+        root?.unmount()
+      })
+      root = null
+    }
     container?.remove()
     container = null
     vi.clearAllMocks()
@@ -22,9 +35,9 @@ describe('ProtectedRoute', () => {
   function renderWithRoute(initialPath: string, roles?: Array<'student' | 'admin' | 'reviewer' | 'issuer'>) {
     container = document.createElement('div')
     document.body.appendChild(container)
-    const root = createRoot(container)
+    root = createRoot(container)
     act(() => {
-      root.render(
+      root!.render(
         <MemoryRouter initialEntries={[initialPath]}>
           <Routes>
             <Route path="/login" element={<div>Login View</div>} />

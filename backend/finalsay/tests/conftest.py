@@ -22,7 +22,7 @@ _DB_PATH = os.path.join(_TMP_DIR, "test.db")
 os.environ["FINALSAY_DATABASE_URL"] = f"sqlite:///{_DB_PATH}"
 os.environ["FINALSAY_ENVIRONMENT"] = "development"
 os.environ["FINALSAY_SEED_DEMO_USERS"] = "true"
-os.environ["FINALSAY_JWT_SECRET"] = "test-secret"
+os.environ["FINALSAY_JWT_SECRET"] = "test-jwt-secret-key-for-finalsay-unit-tests-32bytes"
 # Keep the unit suite deterministic and offline. The semantic model is covered
 # by local integration checks that use actual pretrained weights.
 os.environ["FINALSAY_COMPARISON_MODEL"] = "mock"

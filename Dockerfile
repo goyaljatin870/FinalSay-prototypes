@@ -11,7 +11,8 @@ ARG INSTALL_ML=true
 WORKDIR /app
 
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade "pip>=26.2" \
+    && pip install --no-cache-dir -r requirements.txt
 COPY backend/requirements-ml.txt ./requirements-ml.txt
 # Install CPU-only PyTorch (~180 MB instead of ~2.95 GB CUDA wheels) when ML is enabled.
 RUN if [ "$INSTALL_ML" = "true" ]; then \

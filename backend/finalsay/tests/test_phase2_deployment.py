@@ -125,3 +125,129 @@ def test_semantic_disk_embedding_cache_persists_across_instances(tmp_path, monke
     v2 = m2._official_vectors([], ["Notice A", "Notice B"])
     assert v2.shape == (2, 4)
     assert np.allclose(v1, v2)
+
+
+def test_all_workflow_yaml_files_parse_cleanly():
+    import yaml
+
+    workflows_dir = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+    files = sorted(workflows_dir.glob("*.yml"))
+    assert len(files) >= 4
+    for path in files:
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict), f"Workflow {path.name} did not parse into a mapping"
+
+
+def test_check_cron_poll_response_helper(monkeypatch):
+    import importlib.util
+    import io
+
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "check-cron-poll-response.py"
+    spec = importlib.util.spec_from_file_location("check_cron_poll_response", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
+    assert mod.validate_cron_payload({"status": "ok", "last_success_at": "2026-12-16T11:55:00Z"}, now_utc=now) == []
+    assert mod.validate_cron_payload({"status": "busy"}, now_utc=now) == []
+    assert mod.validate_cron_payload({"status": "not_due"}, now_utc=now) == []
+    assert mod.validate_cron_payload({"status": "partial", "errors": 1}, now_utc=now) == []
+
+    assert mod.validate_cron_payload({"status": "ok", "last_success_at": None}, now_utc=now)
+    assert mod.validate_cron_payload({"status": "error"}, now_utc=now)
+    assert mod.validate_cron_payload({"status": "paused"}, now_utc=now)
+    assert mod.validate_cron_payload({"status": "ok", "last_success_at": "2026-12-15T00:00:00Z"}, max_age_seconds=3600, now_utc=now)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("not-json"))
+    assert mod.main([]) == 1
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"status": "ok", "last_success_at": "2026-12-16T11:59:00Z"}'))
+    assert mod.main([]) == 0
+
+
+def test_verify_deploy_gate_validator():
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "verify-deploy-gate.py"
+    spec = importlib.util.spec_from_file_location("verify_deploy_gate", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    assert mod.validate_deploy_gate(
+        health_payload={"status": "ok"},
+        ready_payload={"status": "ok"},
+        ml_payload={"status": "ok", "available": True, "model": "semantic", "cached": True, "release_sha": "abc"},
+        expected_sha="abc",
+        require_semantic=True,
+    ) == []
+    assert mod.validate_deploy_gate(
+        health_payload={"status": "ok"},
+        ready_payload={"status": "ok"},
+        ml_payload={"status": "ok", "available": True, "model": "mock", "cached": True, "release_sha": "abc"},
+        expected_sha="abc",
+        require_semantic=True,
+    )
+
+
+def test_azure_blob_storage_paths(monkeypatch):
+    import sys
+    import types
+    from finalsay.config import get_settings
+    from finalsay.services import azure_storage
+
+    class _FakeContentSettings:
+        def __init__(self, *, content_type: str):
+            self.content_type = content_type
+
+    fake_blob_mod = types.SimpleNamespace(
+        BlobServiceClient=object,
+        ContentSettings=_FakeContentSettings,
+    )
+    fake_storage_mod = types.SimpleNamespace(blob=fake_blob_mod)
+    fake_azure_mod = types.SimpleNamespace(storage=fake_storage_mod)
+    monkeypatch.setitem(sys.modules, "azure", fake_azure_mod)
+    monkeypatch.setitem(sys.modules, "azure.storage", fake_storage_mod)
+    monkeypatch.setitem(sys.modules, "azure.storage.blob", fake_blob_mod)
+
+    monkeypatch.setenv("FINALSAY_OFFLINE", "false")
+    monkeypatch.setenv("FINALSAY_AZURE_BLOB_CONNECTION_STRING", "")
+    get_settings.cache_clear()
+    try:
+        assert (
+            azure_storage.upload_submission_artifact(
+                submission_id=1, sha256_hex="abc", content_type="application/pdf", payload=b"%PDF-1.4"
+            )
+            is None
+        )
+
+        monkeypatch.setenv("FINALSAY_AZURE_BLOB_CONNECTION_STRING", "DefaultEndpointsProtocol=https;AccountName=a;AccountKey=b;")
+        get_settings.cache_clear()
+
+        uploaded = {}
+
+        class _FakeContainer:
+            def upload_blob(self, *, name, data, overwrite=True, **kwargs):
+                uploaded["name"] = name
+                uploaded["data"] = data
+                uploaded["overwrite"] = overwrite
+
+        monkeypatch.setattr(azure_storage, "_get_container_client", lambda *_a, **_kw: _FakeContainer())
+        blob_name = azure_storage.upload_submission_artifact(
+            submission_id=7, sha256_hex="deadbeef", content_type="application/pdf", payload=b"%PDF-1.4"
+        )
+        assert blob_name == "submissions/7/deadbeef.pdf"
+        assert uploaded["data"] == b"%PDF-1.4"
+
+        def _broken(*_a, **_kw):
+            raise RuntimeError("network outage")
+
+        monkeypatch.setattr(azure_storage, "_get_container_client", _broken)
+        assert (
+            azure_storage.upload_submission_artifact(
+                submission_id=8, sha256_hex="deadbeef", content_type="image/png", payload=b"\x89PNG\r\n\x1a\n"
+            )
+            is None
+        )
+    finally:
+        get_settings.cache_clear()

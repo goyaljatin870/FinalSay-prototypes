@@ -555,6 +555,7 @@ def run_scheduled_poll_cycle(
             "modified": summary["modified"],
             "skipped": summary["skipped"],
             "errors": summary["errors"],
+            "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
             "next_scheduled_at": state.next_scheduled_at,
         }
     except Exception:  # noqa: BLE001 - scheduler must survive a failed cycle

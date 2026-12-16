@@ -10,6 +10,9 @@ jobs:
     name: Wake & Poll Official Sources on Azure
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Wake Azure Container App and trigger due scheduled poll
         env:
           BACKEND_URL: ${{ vars.FINALSAY_BACKEND_URL }}
@@ -25,15 +28,7 @@ jobs:
             echo "Triggering bounded /api/ingest/cron?wait=true..."
             RESP=$(curl -fsS --max-time 240 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true")
             echo "$RESP"
-            python3 - <<'PY' "$RESP"
-import json, sys
-data = json.loads(sys.argv[1])
-status = data.get("status")
-if status not in {"ok", "not_due", "busy", "partial"}:
-    raise SystemExit(f"Unexpected cron poll status: {data}")
-if status == "error":
-    raise SystemExit(f"Cron poll failed: {data}")
-PY
+            printf '%s\n' "$RESP" | python3 scripts/check-cron-poll-response.py
           else
             echo "FINALSAY_CRON_SECRET is required to verify scheduled poll completion."
             exit 1

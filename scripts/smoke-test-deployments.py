@@ -10,13 +10,31 @@ import urllib.error
 import urllib.request
 
 
-def _request(url: str, *, method: str = "GET", headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
-    req = urllib.request.Request(url, method=method, headers=headers or {})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.status, dict(resp.headers), resp.read(16384)
-    except urllib.error.HTTPError as exc:
-        return exc.code, dict(exc.headers), exc.read(4096)
+import time
+
+
+def _request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    timeout: float = 35.0,
+    retries: int = 2,
+) -> tuple[int, dict[str, str], bytes]:
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers), resp.read(16384)
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read(4096)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(2)
+                continue
+    return 0, {}, f"Request failed: {last_exc}".encode("utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
