@@ -436,11 +436,18 @@ def semantic_model_status() -> dict[str, object]:
     """Inspect local cache status for the semantic embedding and NLI models without loading them."""
     settings = get_settings()
     details: dict[str, object] = {
+        "status": "unavailable",
+        "model": "semantic",
         "embedding_model": settings.semantic_embedding_model,
         "nli_model": settings.semantic_nli_model,
+        "available": False,
         "cached": False,
+        "loaded": bool(_load_models.cache_info().currsize > 0),
+        "error_code": None,
+        "detail": "Semantic model cache check pending.",
     }
     try:
+        import sentence_transformers  # noqa: F401
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -455,11 +462,26 @@ def semantic_model_status() -> dict[str, object]:
 
         emb_ok = _is_cached(settings.semantic_embedding_model)
         nli_ok = _is_cached(settings.semantic_nli_model)
+        cached = emb_ok and nli_ok
         details["embedding_cached"] = emb_ok
         details["nli_cached"] = nli_ok
-        details["cached"] = emb_ok and nli_ok
-    except Exception as exc:  # noqa: BLE001
-        details["error"] = str(exc)
+        details["cached"] = cached
+        details["available"] = cached
+        details["status"] = "ok" if cached else "degraded"
+        details["error_code"] = None if cached else "cache_missing"
+        details["detail"] = (
+            "Semantic embedding and NLI weights are cached locally."
+            if cached
+            else "Semantic model weights are not yet cached locally."
+        )
+    except ImportError:
+        details["status"] = "unavailable"
+        details["error_code"] = "ml_dependencies_missing"
+        details["detail"] = "ML dependencies (sentence-transformers/torch) are not installed."
+    except Exception:  # noqa: BLE001
+        details["status"] = "unavailable"
+        details["error_code"] = "model_probe_failed"
+        details["detail"] = "Semantic model cache probe failed."
     return details
 
 

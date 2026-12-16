@@ -163,6 +163,7 @@ export default function AdminNoticesPage() {
         params: {
           institution_id: institutionId || undefined,
           status: status || undefined,
+          sort,
           q: query.trim() || undefined,
         },
         responseType: 'blob',

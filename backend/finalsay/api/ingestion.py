@@ -510,6 +510,7 @@ def get_scrape_schedule(db: Session = Depends(get_db)) -> ScrapeScheduleOut:
         status=state.status,
         last_attempted_at=state.last_attempted_at,
         last_completed_at=state.last_completed_at,
+        last_success_at=getattr(state, "last_success_at", None),
         next_scheduled_at=state.next_scheduled_at,
         last_error=state.last_error,
     )
@@ -565,6 +566,7 @@ def set_scrape_schedule(
         status=state.status,
         last_attempted_at=state.last_attempted_at,
         last_completed_at=state.last_completed_at,
+        last_success_at=getattr(state, "last_success_at", None),
         next_scheduled_at=state.next_scheduled_at,
         last_error=state.last_error,
     )

@@ -112,7 +112,7 @@ export default function SubmitPage() {
           if (file && evt.total) setUploadProgress(Math.round((evt.loaded * 100) / evt.total))
         },
       })
-      saveResult(res.data)
+      saveResult(res.data, user?.id)
       navigate(`/result/${res.data.submission_id}`)
     } catch (err) {
       setError(errorMessage(err))

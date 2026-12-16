@@ -112,16 +112,20 @@ def student_notice_feed(
         Notice.admin_status == "active",
         Notice.source_state == "active",
     )
-    date_rows = db.execute(
-        select(Notice.published_on, func.count(Notice.id))
-        .where(
-            Notice.kind == "official",
-            Notice.is_current.is_(True),
-            Notice.institution_id == institution.id,
-            Notice.admin_status == "active",
-            Notice.source_state == "active",
+    if q and q.strip():
+        needle = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{needle}%"
+        base = base.where(
+            or_(
+                Notice.title.ilike(pattern, escape="\\"),
+                Notice.issuer.ilike(pattern, escape="\\"),
+                Notice.redacted_text.ilike(pattern, escape="\\"),
+            )
         )
-        .group_by(Notice.published_on)
+    date_subq = base.subquery()
+    date_rows = db.execute(
+        select(date_subq.c.published_on, func.count(date_subq.c.id))
+        .group_by(date_subq.c.published_on)
     ).all()
     month_counts: dict[str, int] = {}
     undated_count = 0
@@ -139,17 +143,6 @@ def student_notice_feed(
         query = query.where(
             Notice.published_on >= month_start,
             Notice.published_on < month_end,
-        )
-
-    if q and q.strip():
-        needle = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{needle}%"
-        query = query.where(
-            or_(
-                Notice.title.ilike(pattern, escape="\\"),
-                Notice.issuer.ilike(pattern, escape="\\"),
-                Notice.redacted_text.ilike(pattern, escape="\\"),
-            )
         )
 
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0

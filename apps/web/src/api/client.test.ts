@@ -1,6 +1,6 @@
 import { AxiosError, AxiosHeaders } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { errorMessage, getToken, isTransientColdStartError, safeHttpUrl, setToken } from './client'
+import { api, errorMessage, getToken, isTransientColdStartError, safeHttpUrl, setToken, warmBackend } from './client'
 
 describe('safeHttpUrl', () => {
   it('allows http and https URLs and rejects unsafe schemes', () => {
@@ -84,5 +84,23 @@ describe('errorMessage', () => {
     expect(isTransientColdStartError(netErr)).toBe(true)
     expect(isTransientColdStartError(badGateway)).toBe(true)
     expect(isTransientColdStartError(conflict)).toBe(false)
+  })
+})
+
+describe('warmBackend deduplication', () => {
+  it('coalesces concurrent warmup calls within the cooldown window', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-16T01:00:00Z'))
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({ data: { status: 'ok' } } as never)
+
+    await Promise.all([warmBackend(), warmBackend(), warmBackend()])
+    expect(getSpy).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(16_000)
+    await warmBackend()
+    expect(getSpy).toHaveBeenCalledTimes(2)
+
+    getSpy.mockRestore()
+    vi.useRealTimers()
   })
 })

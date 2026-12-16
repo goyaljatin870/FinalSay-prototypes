@@ -178,6 +178,11 @@ export interface ComparisonResponse {
   candidate_notice_date?: string | null
   candidate_deadline?: string | null
   candidate_source_url?: string | null
+  candidate_version_no?: number | null
+  candidate_sha256?: string | null
+  candidate_is_current?: boolean | null
+  candidate_admin_status?: string | null
+  candidate_source_state?: string | null
   candidate_text?: string | null
   candidate_supplemental_extractions?: NoticeDocumentExtractionOut[]
   evidence?: string[]

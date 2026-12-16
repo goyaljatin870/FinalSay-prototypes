@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 
-test.describe('FinalSay Hardening Routes and Auth Flows', () => {
-  test('landing overview, 404 route, and forgot/reset password views render cleanly', async ({
+test.describe('FinalSay Hardening Routes, Accessibility, and Mobile Layout', () => {
+  test('landing overview, 404 route, keyboard focus, mobile layout, and forgot/reset password views render cleanly', async ({
     page,
   }) => {
     const errors: string[] = []
@@ -12,6 +12,18 @@ test.describe('FinalSay Hardening Routes and Auth Flows', () => {
       page.getByRole('heading', { name: /Verify campus notices against official institutional records/i }),
     ).toBeVisible()
     await expect(page.getByRole('link', { name: 'Log in' }).first()).toBeVisible()
+
+    // Keyboard skip-link & Tab focus check
+    await page.keyboard.press('Tab')
+    const skipLink = page.getByRole('link', { name: 'Skip to main content' })
+    await expect(skipLink).toBeFocused()
+
+    // Mobile viewport overflow check
+    await page.setViewportSize({ width: 375, height: 812 })
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    )
+    expect(overflow).toBe(false)
 
     await page.goto('/forgot-password')
     await expect(page.getByRole('heading', { name: 'Reset password' })).toBeVisible()

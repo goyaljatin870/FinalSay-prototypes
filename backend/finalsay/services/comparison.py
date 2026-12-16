@@ -989,7 +989,7 @@ def verification_audit_for(
         verification_status = "Suspicious / Conflicts Detected"
     elif student_verdict == "CONFIRMED" and authoritative_candidate:
         authenticity_tier = "Verified against an authoritative source"
-    elif student_verdict in ("CONFIRMED", "PARTIALLY_SUPPORTED"):
+    elif student_verdict == "CONFIRMED":
         authenticity_tier = "Likely genuine but not independently confirmed"
     else:
         authenticity_tier = "Unverified"

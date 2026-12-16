@@ -232,6 +232,10 @@ def run_migrations(engine: Engine) -> None:
                     "CREATE INDEX IF NOT EXISTS ix_scrape_run_inst_completed "
                     "ON scrape_run (institution_id, status, completed_at, id)"
                 )
+            if "scrape_schedule_state" in existing_tables and "last_success_at" not in current_columns("scrape_schedule_state"):
+                connection.exec_driver_sql(
+                    "ALTER TABLE scrape_schedule_state ADD COLUMN last_success_at TIMESTAMP"
+                )
             if "user" in existing_tables:
                 connection.exec_driver_sql(
                     'CREATE INDEX IF NOT EXISTS ix_user_role_active ON "user" (role, active)'

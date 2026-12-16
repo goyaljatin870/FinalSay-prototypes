@@ -4,20 +4,55 @@ import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios'
 // proxy forwards it to the FastAPI backend at 127.0.0.1:8000.
 export const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '/api',
-  timeout: 60000,
+  timeout: 20000,
 })
 
-/** Pre-warm Azure Container Apps when an unauthenticated entry page mounts. */
-export function warmBackend(): void {
-  void api.get('/health/ready').catch(() => {})
+let warmupInFlight: Promise<void> | null = null
+let lastWarmupAt = 0
+const WARMUP_COOLDOWN_MS = 15_000
+
+/** Deduplicated pre-warm for Azure Container Apps when an entry page mounts. */
+export function warmBackend(): Promise<void> {
+  const now = Date.now()
+  if (warmupInFlight) return warmupInFlight
+  if (now - lastWarmupAt < WARMUP_COOLDOWN_MS) return Promise.resolve()
+  lastWarmupAt = now
+  warmupInFlight = api
+    .get('/health/ready', { timeout: 10000 })
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      warmupInFlight = null
+    })
+  return warmupInFlight
 }
 
 interface RetryableConfig extends InternalAxiosRequestConfig {
   __retryCount?: number
+  __retryDeadline?: number
 }
 
-const COLD_START_MAX_RETRIES = 4
+const COLD_START_MAX_RETRIES = 3
+const RETRY_OVERALL_BUDGET_MS = 25_000
 const COLD_START_RETRY_STATUSES = new Set([502, 503, 504])
+
+function sleepAbortable(ms: number, signal?: AbortSignal | { aborted?: boolean; addEventListener?: (t: string, cb: () => void, o?: { once?: boolean }) => void }): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => resolve(), ms)
+    signal?.addEventListener?.(
+      'abort',
+      () => {
+        clearTimeout(timer)
+        reject(new DOMException('Aborted', 'AbortError'))
+      },
+      { once: true },
+    )
+  })
+}
 
 export function safeHttpUrl(url: string | null | undefined): string | null {
   if (!url) return null
@@ -89,10 +124,22 @@ api.interceptors.response.use(
     const status = err.response?.status
     const isTransient = isTransientColdStartError(err)
     const retryCount = config.__retryCount ?? 0
+    const deadline = config.__retryDeadline ?? (Date.now() + RETRY_OVERALL_BUDGET_MS)
+    config.__retryDeadline = deadline
+    const delayMs = Math.min(4000, 1000 * (retryCount + 1))
 
-    if ((method === 'get' || method === 'head') && isTransient && retryCount < COLD_START_MAX_RETRIES) {
+    if (
+      (method === 'get' || method === 'head') &&
+      isTransient &&
+      retryCount < COLD_START_MAX_RETRIES &&
+      Date.now() + delayMs <= deadline
+    ) {
       config.__retryCount = retryCount + 1
-      await new Promise((resolve) => setTimeout(resolve, 1500 * config.__retryCount!))
+      await sleepAbortable(delayMs, config.signal as AbortSignal | undefined)
+      if (config.signal?.aborted) {
+        return Promise.reject(err)
+      }
+      config.timeout = Math.max(2000, deadline - Date.now())
       return api.request(config)
     }
     const urlPath = config.url ?? ''

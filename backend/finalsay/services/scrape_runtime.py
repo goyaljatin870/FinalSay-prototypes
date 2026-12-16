@@ -374,12 +374,11 @@ def record_schedule_result(
         failure_streak = 0
         next_delay = interval_seconds
 
-    state.status = (
-        "partial"
-        if summary.get("errors") or extraction_summary.get("errors")
-        else "ok"
-    )
+    has_errors = bool(summary.get("errors") or extraction_summary.get("errors"))
+    state.status = "partial" if has_errors else "ok"
     state.last_completed_at = now
+    if not has_errors:
+        state.last_success_at = now
     state.failure_streak = failure_streak
     state.next_scheduled_at = (
         now + timedelta(seconds=next_delay) if interval_seconds > 0 else None

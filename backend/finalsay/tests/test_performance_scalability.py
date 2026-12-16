@@ -109,14 +109,29 @@ def test_gzip_compression_and_scalability_indexes_and_concurrent_reads(client, d
     assert gz_res.headers.get("content-encoding") == "gzip"
     assert len(gz_res.json()["items"]) == 20
 
-    # Performance indexes exist on hot lookup tables.
+    # Performance indexes exist on hot lookup tables (dialect-safe lookup avoids SQLite expression-index SAWarning).
     insp = inspect(engine)
     notice_idx = {idx["name"] for idx in insp.get_indexes("notice")}
     scrape_idx = {idx["name"] for idx in insp.get_indexes("scrape_run")}
-    user_idx = {idx["name"] for idx in insp.get_indexes("user")}
+    with engine.connect() as conn:
+        if engine.dialect.name == "sqlite":
+            user_idx = {
+                row[0]
+                for row in conn.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='user'"
+                ).fetchall()
+            }
+        else:
+            user_idx = {
+                row[0]
+                for row in conn.exec_driver_sql(
+                    "SELECT indexname FROM pg_indexes WHERE tablename='user'"
+                ).fetchall()
+            }
     assert "ix_notice_official_lookup" in notice_idx
     assert "ix_scrape_run_inst_completed" in scrape_idx
     assert "ix_user_role_active" in user_idx
+    assert "ix_user_email_lower" in user_idx
 
     # Concurrent read load (20 parallel requests) completes cleanly with 0 errors.
     def _hit(_idx: int) -> int:

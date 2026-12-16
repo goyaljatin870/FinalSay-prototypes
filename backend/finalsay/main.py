@@ -8,7 +8,7 @@ import sys
 from threading import Event
 import time
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
@@ -105,7 +105,7 @@ def create_app() -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        if settings.environment == "production":
+        if get_settings().environment == "production":
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
@@ -228,45 +228,87 @@ def create_app() -> FastAPI:
     def health_ml() -> dict[str, object]:
         """Report configured comparison model & whether semantic weights are warm/cached locally."""
         model_name = settings.comparison_model
-        loaded = False
-        available = True
-        detail = f"Configured model '{model_name}'."
+        release_sha = os.environ.get("FINALSAY_RELEASE_SHA", "unknown")
         if model_name == "semantic":
             try:
                 from finalsay.models_iface.semantic_model import semantic_model_status
 
-                return semantic_model_status()
-            except Exception as exc:  # noqa: BLE001
-                available = False
-                detail = f"Semantic model unavailable ({type(exc).__name__})."
+                payload = semantic_model_status()
+                payload["release_sha"] = release_sha
+                return payload
+            except Exception:  # noqa: BLE001
+                return {
+                    "status": "unavailable",
+                    "model": "semantic",
+                    "available": False,
+                    "cached": False,
+                    "loaded": False,
+                    "error_code": "model_probe_failed",
+                    "detail": "Semantic model status unavailable.",
+                    "release_sha": release_sha,
+                }
         return {
-            "status": "ok" if available else "unavailable",
+            "status": "ok",
             "model": model_name,
-            "loaded": loaded,
-            "available": available,
-            "detail": detail,
+            "available": True,
+            "cached": "not-applicable",
+            "loaded": model_name == "mock",
+            "error_code": None,
+            "detail": f"Configured model '{model_name}'.",
+            "release_sha": release_sha,
         }
 
     @app.get("/api/health/details", tags=["health"])
-    def health_details(db: Session = Depends(get_db)) -> dict[str, object]:
-        """Non-sensitive service status across database, ML engine, OCR, anchor, and scheduler."""
+    def health_details(
+        request: Request,
+        db: Session = Depends(get_db),
+    ) -> dict[str, object]:
+        """Service status across DB, ML, OCR, anchor, and scheduler (admin-gated in production)."""
+        from finalsay.auth import get_current_user
+        from finalsay.models import ApplicationSetting
         from finalsay.services.extraction import _tesseract_available
         from finalsay.services.scrape_runtime import is_scrape_running
+
+        if get_settings().environment == "production":
+            auth_header = request.headers.get("Authorization") or ""
+            if not auth_header.lower().startswith("bearer "):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Authentication required for detailed diagnostics in production.",
+                )
+            token = auth_header.split(" ", 1)[1].strip()
+            user = get_current_user(token=token, db=db)
+            if user.role != "admin":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Administrator privileges required.",
+                )
 
         db_ok = True
         try:
             db.execute(text("SELECT 1"))
         except SQLAlchemyError:
             db_ok = False
+
+        effective_interval = settings.scrape_interval_seconds
+        try:
+            saved = db.get(ApplicationSetting, "scrape_interval_seconds")
+            if saved is not None:
+                effective_interval = int(saved.value)
+        except (SQLAlchemyError, ValueError):
+            pass
+
         ml_info = health_ml()
         return {
-            "status": "ok" if db_ok else "degraded",
+            "status": "ok" if db_ok and ml_info.get("status") == "ok" else "degraded",
             "environment": settings.environment,
+            "release_sha": os.environ.get("FINALSAY_RELEASE_SHA", "unknown"),
             "database": "ok" if db_ok else "unavailable",
             "ml": ml_info,
-            "ocr_tesseract_available": _tesseract_available(),
+            "ocr_available": bool(_tesseract_available()),
             "anchor_mode": settings.anchor,
-            "scheduler_enabled": bool(settings.enable_background_scheduler and settings.scrape_interval_seconds > 0),
+            "scheduler_enabled": bool(settings.enable_background_scheduler and effective_interval > 0),
+            "scheduler_interval_seconds": effective_interval,
             "scrape_running": is_scrape_running(),
         }
 

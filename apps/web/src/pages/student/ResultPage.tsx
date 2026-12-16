@@ -10,27 +10,7 @@ import type {
 import { loadResult, saveResult } from '../../api/resultCache'
 import { useNoticeFollows } from '../../hooks/useNoticeFollows'
 import { useAuth } from '../../auth/AuthContext'
-
-// Lightweight word-level diff highlighter for side-by-side notice comparison.
-function computeDiffTokens(officialText: string, submittedText: string): {
-  officialSpans: { text: string; changed: boolean }[]
-  submittedSpans: { text: string; changed: boolean }[]
-} {
-  const oWords = officialText.split(/(\s+)/)
-  const sWords = submittedText.split(/(\s+)/)
-  const oSet = new Set(oWords.map((w) => w.trim().toLowerCase()).filter(Boolean))
-  const sSet = new Set(sWords.map((w) => w.trim().toLowerCase()).filter(Boolean))
-  return {
-    officialSpans: oWords.map((w) => ({
-      text: w,
-      changed: Boolean(w.trim()) && !sSet.has(w.trim().toLowerCase()),
-    })),
-    submittedSpans: sWords.map((w) => ({
-      text: w,
-      changed: Boolean(w.trim()) && !oSet.has(w.trim().toLowerCase()),
-    })),
-  }
-}
+import { computeBoundedSequenceDiff } from '../../utils/textDiff'
 
 // Keep the first screen readable for students; evidence and machine details
 // remain available in collapsed sections for reviewers and technical users.
@@ -44,6 +24,8 @@ export default function ResultPage() {
   const [candidates, setCandidates] = useState<CandidateOut[]>([])
   const [verify, setVerify] = useState<VerifyResponse | null>(null)
   const [outcome, setOutcome] = useState<ComparisonResponse | null>(null)
+  const [staleCachedAt, setStaleCachedAt] = useState<string | null>(null)
+  const [showFullDiff, setShowFullDiff] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [verifying, setVerifying] = useState(false)
@@ -55,18 +37,18 @@ export default function ResultPage() {
     const seq = ++loadSeqRef.current
     setLoading(true)
     setError('')
+    setStaleCachedAt(null)
+    setShowFullDiff(false)
     setSubmission(null)
     setCandidates([])
     setVerify(null)
     setMatchedNoticeDetail(null)
+    setOutcome(null)
     if (!Number.isInteger(submissionId) || submissionId <= 0) {
-      setOutcome(null)
       setError('Invalid submission ID.')
       setLoading(false)
       return
     }
-    const cachedOutcome = loadResult(submissionId)
-    setOutcome(cachedOutcome)
     try {
       const [sub, cands] = await Promise.all([
         api.get<NoticeDetail>(`/notices/${submissionId}`),
@@ -75,7 +57,7 @@ export default function ResultPage() {
       if (seq !== loadSeqRef.current) return
       setSubmission(sub.data)
       setCandidates(cands.data)
-      let currentOutcome = cachedOutcome
+      let currentOutcome: ComparisonResponse | null = null
       try {
         const persisted = await api.get<ComparisonResponse>(
           `/ingest/submissions/${submissionId}/result`,
@@ -83,12 +65,22 @@ export default function ResultPage() {
         if (seq !== loadSeqRef.current) return
         currentOutcome = persisted.data
         setOutcome(currentOutcome)
-        saveResult(currentOutcome)
+        saveResult(currentOutcome, user?.id)
       } catch (err) {
         if (seq !== loadSeqRef.current) return
-        // Keep the immediate local result visible when the persisted-result
-        // endpoint is temporarily unavailable or an older backend is running.
-        if (!cachedOutcome) setError(errorMessage(err))
+        const status = (err as { response?: { status?: number } })?.response?.status
+        if (status === 401 || status === 403 || status === 404) {
+          setError(errorMessage(err))
+        } else {
+          const cached = loadResult(submissionId, user?.id)
+          if (cached) {
+            currentOutcome = cached.data
+            setOutcome(cached.data)
+            setStaleCachedAt(cached.cachedAt)
+          } else {
+            setError(errorMessage(err))
+          }
+        }
       }
       if (currentOutcome?.candidate_id) {
         try {
@@ -104,7 +96,7 @@ export default function ResultPage() {
     } finally {
       if (seq === loadSeqRef.current) setLoading(false)
     }
-  }, [submissionId])
+  }, [submissionId, user?.id])
 
   useEffect(() => {
     void load()
@@ -142,7 +134,8 @@ export default function ResultPage() {
     try {
       const refreshed = await api.post<ComparisonResponse>(`/compare/${submissionId}`)
       setOutcome(refreshed.data)
-      saveResult(refreshed.data)
+      setStaleCachedAt(null)
+      saveResult(refreshed.data, user?.id)
       const [ranked, official] = await Promise.all([
         api.get<CandidateOut[]>(`/notices/${submissionId}/candidates`),
         refreshed.data.candidate_id
@@ -323,14 +316,52 @@ export default function ResultPage() {
   const submittedComparisonText = (submission.redacted_text || '').trim()
   const sideBySideDiff =
     officialComparisonText && submittedComparisonText
-      ? computeDiffTokens(officialComparisonText.slice(0, 4000), submittedComparisonText.slice(0, 4000))
+      ? computeBoundedSequenceDiff(
+          officialComparisonText,
+          submittedComparisonText,
+          showFullDiff ? Math.max(officialComparisonText.length, submittedComparisonText.length) : 4000,
+        )
       : null
+  const candidateOutdatedOrModerated = Boolean(
+    outcome?.candidate_id &&
+      (outcome.candidate_is_current === false ||
+        outcome.candidate_source_state === 'removed' ||
+        (outcome.candidate_admin_status && outcome.candidate_admin_status !== 'active')),
+  )
 
   return (
     <div className="stack">
       <div className="card">
         <h1>Notice check</h1>
         <p className="muted result-submission-id">Submission #{submission.id}</p>
+        {staleCachedAt && (
+          <div className="banner" role="status">
+            <strong>Showing cached snapshot</strong> from {new Date(staleCachedAt).toLocaleString()} (live refresh failed).{' '}
+            <button type="button" className="btn-secondary no-print" onClick={() => void load()}>
+              Retry live refresh
+            </button>
+          </div>
+        )}
+        {candidateOutdatedOrModerated && (
+          <div className="banner banner-bad" role="status">
+            <strong>Historical match notice updated or moderated:</strong>{' '}
+            This verdict matched notice #{outcome?.candidate_id}
+            {outcome?.candidate_version_no ? ` (v${outcome.candidate_version_no})` : ''}, which is now marked{' '}
+            {outcome?.candidate_source_state === 'removed'
+              ? 'removed from portal'
+              : outcome?.candidate_admin_status && outcome.candidate_admin_status !== 'active'
+                ? outcome.candidate_admin_status
+                : 'superseded by a newer version'}.{' '}
+            <button
+              type="button"
+              className="btn-secondary no-print"
+              disabled={rechecking}
+              onClick={() => void recheckSubmission()}
+            >
+              Recheck against current notices
+            </button>
+          </div>
+        )}
         {outcome ? (
           <div className="stack-sm result-summary">
             <div className="result-head">
@@ -451,7 +482,11 @@ export default function ResultPage() {
                 <p className="eyebrow">Official notice</p>
                 <div className="diff-pane">
                   {sideBySideDiff.officialSpans.map((tok, i) =>
-                    tok.changed ? <span key={i} className="diff-mark-removed">{tok.text}</span> : <span key={i}>{tok.text}</span>
+                    tok.type === 'removed' ? (
+                      <del key={i} className="diff-mark-removed">{tok.text}</del>
+                    ) : (
+                      <span key={i}>{tok.text}</span>
+                    )
                   )}
                 </div>
               </div>
@@ -459,11 +494,27 @@ export default function ResultPage() {
                 <p className="eyebrow">Your submitted notice</p>
                 <div className="diff-pane">
                   {sideBySideDiff.submittedSpans.map((tok, i) =>
-                    tok.changed ? <span key={i} className="diff-mark-added">{tok.text}</span> : <span key={i}>{tok.text}</span>
+                    tok.type === 'added' ? (
+                      <ins key={i} className="diff-mark-added">{tok.text}</ins>
+                    ) : (
+                      <span key={i}>{tok.text}</span>
+                    )
                   )}
                 </div>
               </div>
             </div>
+            {sideBySideDiff.truncated && (
+              <div className="row no-print" style={{ marginTop: '8px' }}>
+                <span className="muted">Preview truncated at 4,000 characters.</span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setShowFullDiff(true)}
+                >
+                  Show remaining text
+                </button>
+              </div>
+            )}
           </section>
         )}
         {matchedCandidate && !isTypedClaim && (

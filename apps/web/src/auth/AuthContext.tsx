@@ -73,9 +73,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(null)
       setSessionNotice('Your session expired. Please log in again.')
     }
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== 'finalsay_token') return
+      clearResultCache()
+      if (!ev.newValue) {
+        setUser(null)
+        setSessionNotice('Signed out in another tab.')
+      } else {
+        void loadMe()
+      }
+    }
     window.addEventListener('finalsay-auth-expired', onExpired)
-    return () => window.removeEventListener('finalsay-auth-expired', onExpired)
-  }, [])
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('finalsay-auth-expired', onExpired)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [loadMe])
 
   const login = useCallback(async (email: string, password: string) => {
     setSessionNotice('')

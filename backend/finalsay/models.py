@@ -83,6 +83,7 @@ class ScrapeScheduleState(Base):
     status: Mapped[str] = mapped_column(String(20), default="idle", nullable=False)
     last_attempted_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime)
     next_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime)
     failure_streak: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[str | None] = mapped_column(Text)

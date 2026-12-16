@@ -8,6 +8,7 @@ import io
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -71,6 +72,14 @@ def _safe_csv_cell(value: object) -> str:
     return text
 
 
+def _apply_admin_notice_sort(query, sort: str):
+    if sort == "oldest":
+        return query.order_by(Notice.created_at.asc(), Notice.id.asc())
+    if sort == "title_asc":
+        return query.order_by(Notice.title.asc().nullslast(), Notice.id.desc())
+    return query.order_by(Notice.created_at.desc(), Notice.id.desc())
+
+
 @router.get("", response_model=AdminNoticePage)
 def list_admin_notices(
     institution_id: int | None = Query(default=None, ge=1),
@@ -83,12 +92,7 @@ def list_admin_notices(
 ) -> AdminNoticePage:
     query = _filtered_official_notices_query(institution_id, status, q)
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
-    if sort == "oldest":
-        ordered = query.order_by(Notice.created_at.asc(), Notice.id.asc())
-    elif sort == "title_asc":
-        ordered = query.order_by(Notice.title.asc().nullslast(), Notice.id.desc())
-    else:
-        ordered = query.order_by(Notice.created_at.desc(), Notice.id.desc())
+    ordered = _apply_admin_notice_sort(query, sort)
     notices = db.scalars(ordered.offset((page - 1) * page_size).limit(page_size)).all()
     return AdminNoticePage(
         items=[AdminNoticeOut.model_validate(notice) for notice in notices],
@@ -103,42 +107,59 @@ def export_admin_notices_csv(
     institution_id: int | None = Query(default=None, ge=1),
     status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
     q: str | None = Query(default=None, max_length=120),
+    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc)$"),
     db: Session = Depends(get_db),
-) -> Response:
-    """Export filtered official notices to sanitized CSV (formula-injection safe)."""
-    query = _filtered_official_notices_query(institution_id, status, q).order_by(
-        Notice.created_at.desc(), Notice.id.desc()
-    )
-    notices = db.scalars(query.limit(2000)).all()
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow([
-        "id",
-        "institution_id",
-        "title",
-        "admin_status",
-        "source_state",
-        "published_date",
-        "source_url",
-        "version_no",
-        "is_current",
-        "sha256",
-    ])
-    for n in notices:
+) -> StreamingResponse:
+    """Stream all filtered official notices to sanitized CSV (formula-injection safe)."""
+    ordered = _apply_admin_notice_sort(_filtered_official_notices_query(institution_id, status, q), sort)
+
+    def _generate():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
         writer.writerow([
-            n.id,
-            n.institution_id or "",
-            _safe_csv_cell(n.title),
-            _safe_csv_cell(n.admin_status),
-            _safe_csv_cell(n.source_state),
-            _safe_csv_cell(n.published_date),
-            _safe_csv_cell(n.source_url),
-            n.version_no,
-            n.is_current,
-            _safe_csv_cell(n.sha256),
+            "id",
+            "institution_id",
+            "title",
+            "admin_status",
+            "source_state",
+            "published_date",
+            "source_url",
+            "version_no",
+            "is_current",
+            "sha256",
         ])
-    return Response(
-        content=buf.getvalue(),
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+        offset = 0
+        batch_size = 500
+        while True:
+            batch = db.scalars(ordered.offset(offset).limit(batch_size)).all()
+            if not batch:
+                break
+            for n in batch:
+                writer.writerow([
+                    n.id,
+                    n.institution_id or "",
+                    _safe_csv_cell(n.title),
+                    _safe_csv_cell(n.admin_status),
+                    _safe_csv_cell(n.source_state),
+                    _safe_csv_cell(n.published_date),
+                    _safe_csv_cell(n.source_url),
+                    n.version_no,
+                    n.is_current,
+                    _safe_csv_cell(n.sha256),
+                ])
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+            if len(batch) < batch_size:
+                break
+            offset += batch_size
+
+    return StreamingResponse(
+        _generate(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="finalsay-official-notices.csv"'},
     )

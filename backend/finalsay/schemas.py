@@ -214,6 +214,11 @@ class ComparisonResponse(BaseModel):
     candidate_notice_date: str | None = None
     candidate_deadline: str | None = None
     candidate_source_url: str | None = None
+    candidate_version_no: int | None = None
+    candidate_sha256: str | None = None
+    candidate_is_current: bool | None = None
+    candidate_admin_status: str | None = None
+    candidate_source_state: str | None = None
     candidate_text: str | None = None
     candidate_supplemental_extractions: list["NoticeDocumentExtractionOut"] = []
     evidence: list[str] = []
@@ -375,6 +380,7 @@ class ScrapeScheduleOut(BaseModel):
     status: str = "idle"
     last_attempted_at: UtcDatetime | None = None
     last_completed_at: UtcDatetime | None = None
+    last_success_at: UtcDatetime | None = None
     next_scheduled_at: UtcDatetime | None = None
     last_error: str | None = None
 

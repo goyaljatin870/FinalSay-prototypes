@@ -329,14 +329,24 @@ def forgot_password(
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Issue a short-lived hashed reset token without leaking user existence."""
+    settings = get_settings()
     email = normalize_email_address(payload.email)
     user = db.scalar(
         select(User).where(func.lower(User.email) == email, User.active.is_(True))
     )
     if user is not None:
-        settings = get_settings()
         now = datetime.now(timezone.utc)
-        # Invalidate any prior unused reset tokens so only one live token exists per user.
+        raw_token = secrets.token_urlsafe(32)
+        smtp_configured = bool(settings.smtp_host and not settings.offline)
+        if smtp_configured:
+            if not _send_reset_email(user.email, raw_token):
+                logger.warning("Password reset delivery failed; preserving prior usable token for user_id=%s", user.id)
+                return {
+                    "message": (
+                        "If an active account matches that email, password reset instructions have been issued."
+                    )
+                }
+        # Only invalidate prior unused tokens after delivery succeeds (or in local offline dev when no active token exists).
         db.execute(
             update(PasswordResetToken)
             .where(
@@ -345,7 +355,6 @@ def forgot_password(
             )
             .values(used_at=now)
         )
-        raw_token = secrets.token_urlsafe(32)
         reset_row = PasswordResetToken(
             user_id=user.id,
             token_hash=_hash_reset_token(raw_token),
@@ -353,8 +362,14 @@ def forgot_password(
         )
         db.add(reset_row)
         db.commit()
-        _send_reset_email(user.email, raw_token)
         logger.info("Password reset token generated for user_id=%s", user.id)
+
+    if settings.offline or not settings.smtp_host:
+        return {
+            "message": (
+                "Email delivery is not configured on this server. Contact an administrator if you cannot sign in."
+            )
+        }
     return {
         "message": (
             "If an active account matches that email, password reset instructions have been issued."
