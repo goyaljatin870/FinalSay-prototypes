@@ -25,9 +25,21 @@ jobs:
           curl -fsS --retry 4 --retry-delay 5 --retry-all-errors --max-time 60 "$API_URL/health/ready"
           echo ""
           if [ -n "$CRON_SECRET" ]; then
-            echo "Triggering bounded /api/ingest/cron?wait=true..."
-            RESP=$(curl -fsS --max-time 360 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true")
-            echo "$RESP"
+            CRON_QUERY="wait=true"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              CRON_QUERY="wait=true&force=true"
+            fi
+            for attempt in 1 2 3 4; do
+              echo "Triggering bounded /api/ingest/cron?${CRON_QUERY} (attempt ${attempt})..."
+              RESP=$(curl -fsS --max-time 360 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?${CRON_QUERY}")
+              echo "$RESP"
+              STATUS_VAL=$(printf '%s\n' "$RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' || true)
+              if [ "$STATUS_VAL" != "busy" ] || [ "$attempt" -eq 4 ]; then
+                break
+              fi
+              echo "Backend poll currently busy; waiting 30s..."
+              sleep 30
+            done
             FAILED_SLUGS=$(printf '%s\n' "$RESP" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(d.get("failed_sources") or []))' || true)
             if [ -n "$FAILED_SLUGS" ]; then
               echo "Retrying failed sources via remote_sync fallback: $FAILED_SLUGS"

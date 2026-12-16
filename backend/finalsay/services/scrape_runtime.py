@@ -394,18 +394,8 @@ def record_schedule_result(
     return state
 
 
-def recompute_schedule_state_from_latest_runs(
-    db: Session,
-    interval_seconds: int,
-) -> dict[str, object]:
-    """Recompute ScrapeScheduleState after an external/partial institution sync."""
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    state = db.get(ScrapeScheduleState, 1)
-    if state is None:
-        state = ScrapeScheduleState(id=1, status="idle")
-        db.add(state)
-        db.flush()
-
+def _latest_failed_sources(db: Session) -> tuple[list[str], list[str]]:
+    """Return ``(failed_slugs, errors)`` from the latest run of each active source."""
     enabled_sources = list(
         db.scalars(
             select(Institution)
@@ -430,9 +420,34 @@ def recompute_schedule_state_from_latest_runs(
             failed_sources.append(source.slug)
             if latest is not None and latest.error:
                 errors.append(f"{source.name}: {latest.error}")
+    return failed_sources, errors
+
+
+def recompute_schedule_state_from_latest_runs(
+    db: Session,
+    interval_seconds: int,
+) -> dict[str, object]:
+    """Recompute ScrapeScheduleState after an external/partial institution sync."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    state = db.get(ScrapeScheduleState, 1)
+    if state is None:
+        state = ScrapeScheduleState(id=1, status="idle")
+        db.add(state)
+        db.flush()
+
+    has_enabled = db.scalar(
+        select(Institution.id)
+        .where(
+            Institution.active.is_(True),
+            Institution.scrape_enabled.is_(True),
+            Institution.scrape_type != "fixture",
+        )
+        .limit(1)
+    ) is not None
+    failed_sources, errors = _latest_failed_sources(db)
 
     state.last_completed_at = now
-    if enabled_sources and not failed_sources:
+    if has_enabled and not failed_sources:
         state.status = "ok"
         state.last_success_at = now
         state.failure_streak = 0
@@ -565,10 +580,12 @@ def run_scheduled_poll_cycle(
             if due.tzinfo is not None:
                 due = due.astimezone(timezone.utc).replace(tzinfo=None)
             if due > now:
+                failed_sources, _errors = _latest_failed_sources(db)
                 db.rollback()
                 return {
                     "status": "not_due",
                     "next_scheduled_at": state.next_scheduled_at,
+                    "failed_sources": failed_sources,
                     "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
                     "last_attempted_at": state.last_attempted_at.isoformat() if state.last_attempted_at else None,
                     "last_completed_at": state.last_completed_at.isoformat() if state.last_completed_at else None,
