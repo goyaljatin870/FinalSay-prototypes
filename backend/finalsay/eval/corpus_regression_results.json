@@ -1,0 +1,52 @@
+{
+  "model_mode": "mock",
+  "seed": 42,
+  "total_sampled": 200,
+  "per_institution": {
+    "thapar-institute": 33,
+    "university-of-delhi": 48,
+    "university-of-mumbai": 63,
+    "vtu": 56
+  },
+  "verbatim_total": 200,
+  "verbatim_top1_hits": 200,
+  "verbatim_top1_rate": 1.0,
+  "verbatim_confirmed": 200,
+  "verbatim_confirmed_rate": 1.0,
+  "verbatim_contradicted": 0,
+  "altered_total": 1000,
+  "altered_confirmed": 0,
+  "altered_counts_by_type": {
+    "altered_date": {
+      "total": 200,
+      "confirmed": 0
+    },
+    "altered_issuer": {
+      "total": 200,
+      "confirmed": 0
+    },
+    "altered_subject": {
+      "total": 200,
+      "confirmed": 0
+    },
+    "added_payment": {
+      "total": 200,
+      "confirmed": 0
+    },
+    "altered_amount": {
+      "total": 37,
+      "confirmed": 0
+    },
+    "altered_venue": {
+      "total": 136,
+      "confirmed": 0
+    },
+    "altered_time": {
+      "total": 27,
+      "confirmed": 0
+    }
+  },
+  "unrelated_total": 40,
+  "unrelated_confirmed": 0,
+  "elapsed_seconds": 347.41
+}
