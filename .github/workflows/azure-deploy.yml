@@ -261,14 +261,11 @@ jobs:
             exit 0
           fi
           DEPLOYED_LOC=""
-          DEPLOYED_RG=""
           for loc in centralindia southindia; do
-            POLLER_RG="rg-finalsay-poller-$loc"
-            echo "Deploying India poller job to Azure region: $loc ($POLLER_RG)"
-            if az group create --name "$POLLER_RG" --location "$loc" --output none && \
-               az deployment group create \
-                 --resource-group "$POLLER_RG" \
-                 --name "finalsay-in-poller" \
+            echo "Deploying India poller job to Azure region: $loc (resource group: $RG_NAME)"
+            if az deployment group create \
+                 --resource-group "$RG_NAME" \
+                 --name "finalsay-in-poller-$loc" \
                  --template-file infra/azure/india-poller.bicep \
                  --parameters location="$loc" \
                               containerImage="$IMAGE" \
@@ -276,21 +273,20 @@ jobs:
                               cronSecret="$CRON_SECRET" \
                  --output none; then
               DEPLOYED_LOC="$loc"
-              DEPLOYED_RG="$POLLER_RG"
               break
             fi
-            az group delete --name "$POLLER_RG" --yes --no-wait 2>/dev/null || true
+            az containerapp job delete --name finalsay-in-poller --resource-group "$RG_NAME" --yes 2>/dev/null || true
           done
           if [ -z "$DEPLOYED_LOC" ]; then
             echo "Could not provision India poller in centralindia or southindia."
             exit 1
           fi
-          echo "India poller deployed in $DEPLOYED_LOC ($DEPLOYED_RG); starting immediate execution..."
-          EXEC_NAME=$(az containerapp job start --name finalsay-in-poller --resource-group "$DEPLOYED_RG" --query name -o tsv)
+          echo "India poller deployed in $DEPLOYED_LOC ($RG_NAME); starting immediate execution..."
+          EXEC_NAME=$(az containerapp job start --name finalsay-in-poller --resource-group "$RG_NAME" --query name -o tsv)
           echo "Started job execution: $EXEC_NAME"
           JOB_STATUS="Running"
           for _ in $(seq 1 48); do
-            JOB_STATUS=$(az containerapp job execution show --name finalsay-in-poller --resource-group "$DEPLOYED_RG" --job-execution-name "$EXEC_NAME" --query properties.status -o tsv)
+            JOB_STATUS=$(az containerapp job execution show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" --query properties.status -o tsv)
             echo "India poller execution status: $JOB_STATUS"
             if [ "$JOB_STATUS" = "Succeeded" ] || [ "$JOB_STATUS" = "Failed" ]; then
               break
@@ -299,8 +295,8 @@ jobs:
           done
           if [ "$JOB_STATUS" != "Succeeded" ]; then
             echo "India poller execution finished with status=$JOB_STATUS"
-            az containerapp job execution show --name finalsay-in-poller --resource-group "$DEPLOYED_RG" --job-execution-name "$EXEC_NAME" -o json || true
-            az containerapp job logs show --name finalsay-in-poller --resource-group "$DEPLOYED_RG" --job-execution-name "$EXEC_NAME" --tail 200 || true
+            az containerapp job execution show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" -o json || true
+            az containerapp job logs show --name finalsay-in-poller --resource-group "$RG_NAME" --job-execution-name "$EXEC_NAME" --tail 200 || true
             exit 1
           fi
           az containerapp update \

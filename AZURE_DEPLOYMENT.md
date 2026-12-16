@@ -117,7 +117,7 @@ curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontaine
 1. **Scheduled Azure Container App Job in `centralindia`** (zero idle cost between runs):
 ```bash
 az deployment group create \
-  --resource-group rg-finalsay-india-poller \
+  --resource-group "$RG" \
   --template-file infra/azure/india-poller.bicep \
   --parameters containerImage="ghcr.io/<github-owner>/finalsay-prototypes:latest" \
                apiUrl="https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api" \
