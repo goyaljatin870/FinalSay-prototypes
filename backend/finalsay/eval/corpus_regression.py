@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import random
 import re
+import sys
 import time
 
 from sqlalchemy import create_engine
@@ -33,6 +34,11 @@ RESULTS_PATH = Path(__file__).resolve().parent / "corpus_regression_results.json
 class RegressionSummary:
     model_mode: str
     seed: int
+    split: str
+    group_count: int
+    group_overlap_count: int
+    empty_mutation_count: int
+    model_fallback_count: int
     total_sampled: int
     per_institution: dict[str, int]
     verbatim_total: int
@@ -86,11 +92,73 @@ def _make_altered_variants(text: str, title: str | None) -> list[tuple[str, str]
     return variants
 
 
+def _notice_family_key(slug: str, notice: Notice) -> str:
+    """Group near-duplicates/revisions/same-source notices together for disjoint splitting."""
+    if notice.source_key:
+        norm_sk = re.sub(r"\s+", " ", notice.source_key.casefold()).strip()
+        if norm_sk:
+            return f"{slug}:sk:{norm_sk}"
+    title_norm = re.sub(
+        r"\b(?:revised|revision|corrigendum|correction|amended|updated|notice)\b|\W+",
+        " ",
+        (notice.title or "").casefold(),
+    )
+    title_norm = re.sub(r"\s+", " ", title_norm).strip()
+    if len(title_norm) >= 12:
+        return f"{slug}:t:{title_norm[:80]}"
+    body_sig = re.sub(r"\s+", " ", (notice.redacted_text or "").casefold()).strip()[:120]
+    return f"{slug}:b:{hashlib.sha256(body_sig.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _partition_disjoint_groups(
+    corpus_by_slug: dict[str, list[Notice]],
+    *,
+    seed: int,
+    split: str,
+) -> tuple[dict[str, list[Notice]], int, int]:
+    """Return filtered corpus_by_slug, group_count for split, and cross-split overlap count."""
+    if split == "all":
+        all_groups = {
+            _notice_family_key(slug, n)
+            for slug, items in corpus_by_slug.items()
+            for n in items
+        }
+        return corpus_by_slug, len(all_groups), 0
+
+    rng = random.Random(seed)
+    grouped: dict[str, dict[str, list[Notice]]] = {}
+    for slug, items in sorted(corpus_by_slug.items()):
+        buckets: dict[str, list[Notice]] = defaultdict(list)
+        for n in items:
+            buckets[_notice_family_key(slug, n)].append(n)
+        grouped[slug] = buckets
+
+    dev_groups: set[str] = set()
+    holdout_groups: set[str] = set()
+    filtered: dict[str, list[Notice]] = defaultdict(list)
+    for slug, buckets in sorted(grouped.items()):
+        keys = sorted(buckets)
+        rng.shuffle(keys)
+        cut = max(1, len(keys) // 2) if len(keys) > 1 else len(keys)
+        dev_keys = set(keys[:cut])
+        holdout_keys = set(keys[cut:]) if len(keys) > 1 else set()
+        dev_groups |= dev_keys
+        holdout_groups |= holdout_keys
+        chosen_keys = dev_keys if split == "dev" else holdout_keys
+        for k in chosen_keys:
+            filtered[slug].extend(buckets[k])
+
+    overlap = len(dev_groups & holdout_groups)
+    chosen_count = len(dev_groups) if split == "dev" else len(holdout_groups)
+    return dict(filtered), chosen_count, overlap
+
+
 def run_corpus_regression(
     *,
     per_institution: int = 50,
     seed: int = 42,
     model_mode: str = "mock",
+    split: str = "all",
 ) -> RegressionSummary:
     t0 = time.monotonic()
     with gzip.open(CORPUS_PATH, "rt", encoding="utf-8") as fh:
@@ -162,12 +230,18 @@ def run_corpus_regression(
 
     db.commit()
 
+    eligible_pool, group_count, group_overlap_count = _partition_disjoint_groups(
+        corpus_by_slug,
+        seed=seed,
+        split=split,
+    )
+
     rng = random.Random(seed)
     sampled: list[tuple[str, Notice]] = []
     per_inst_counts: dict[str, int] = {}
     leftovers: list[tuple[str, Notice]] = []
-    for slug in sorted(corpus_by_slug):
-        pool = list(corpus_by_slug[slug])
+    for slug in sorted(eligible_pool):
+        pool = list(eligible_pool[slug])
         rng.shuffle(pool)
         chosen = pool[:per_institution]
         per_inst_counts[slug] = len(chosen)
@@ -175,7 +249,7 @@ def run_corpus_regression(
             sampled.append((slug, item))
         for item in pool[per_institution:]:
             leftovers.append((slug, item))
-    target_total = per_institution * len(corpus_by_slug)
+    target_total = per_institution * len(eligible_pool)
     if len(sampled) < target_total and leftovers:
         rng.shuffle(leftovers)
         for slug, item in leftovers[: target_total - len(sampled)]:
@@ -197,6 +271,8 @@ def run_corpus_regression(
     altered_by_type: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "confirmed": 0})
     unrelated_total = 0
     unrelated_confirmed = 0
+    empty_mutation_count = 0
+    model_fallback_count = 0
 
     all_slugs = sorted(corpus_by_slug)
     for idx, (slug, official) in enumerate(sampled):
@@ -212,6 +288,8 @@ def run_corpus_regression(
         db.add(v_sub)
         db.flush()
         v_out = comparison.classify_submission(db, v_sub, model=model, threshold=0.20)
+        if model_mode == "semantic" and (v_out.model_version or "") == "mock":
+            model_fallback_count += 1
         if v_out.candidate and v_out.candidate.id == official.id:
             verbatim_top1 += 1
         if v_out.student_verdict == "CONFIRMED":
@@ -220,7 +298,10 @@ def run_corpus_regression(
             verbatim_contradicted += 1
 
         # Altered variants (sampled deterministically so 200 notices -> 1,000 altered checks)
+        orig_norm = re.sub(r"\s+", " ", official.redacted_text or "").strip()
         for v_type, v_text in _make_altered_variants(official.redacted_text or "", official.title):
+            if re.sub(r"\s+", " ", v_text).strip() == orig_norm:
+                empty_mutation_count += 1
             altered_total += 1
             altered_by_type[v_type]["total"] += 1
             a_sub = Notice(
@@ -234,6 +315,8 @@ def run_corpus_regression(
             db.add(a_sub)
             db.flush()
             a_out = comparison.classify_submission(db, a_sub, model=model, threshold=0.20)
+            if model_mode == "semantic" and (a_out.model_version or "") == "mock":
+                model_fallback_count += 1
             if a_out.student_verdict == "CONFIRMED":
                 altered_confirmed += 1
                 altered_by_type[v_type]["confirmed"] += 1
@@ -260,17 +343,22 @@ def run_corpus_regression(
                     unrelated_confirmed += 1
 
     db.close()
-    n_ver = max(1, len(sampled))
+    n_ver = len(sampled)
     return RegressionSummary(
         model_mode=model_mode,
         seed=seed,
+        split=split,
+        group_count=group_count,
+        group_overlap_count=group_overlap_count,
+        empty_mutation_count=empty_mutation_count,
+        model_fallback_count=model_fallback_count,
         total_sampled=len(sampled),
         per_institution=per_inst_counts,
         verbatim_total=len(sampled),
         verbatim_top1_hits=verbatim_top1,
-        verbatim_top1_rate=round(verbatim_top1 / n_ver, 4),
+        verbatim_top1_rate=round(verbatim_top1 / max(1, n_ver), 4),
         verbatim_confirmed=verbatim_confirmed,
-        verbatim_confirmed_rate=round(verbatim_confirmed / n_ver, 4),
+        verbatim_confirmed_rate=round(verbatim_confirmed / max(1, n_ver), 4),
         verbatim_contradicted=verbatim_contradicted,
         altered_total=altered_total,
         altered_confirmed=altered_confirmed,
@@ -281,11 +369,37 @@ def run_corpus_regression(
     )
 
 
+def evaluate_gates(summary: RegressionSummary) -> list[str]:
+    failures: list[str] = []
+    if summary.verbatim_total <= 0:
+        failures.append("Empty verbatim sample (verbatim_total == 0)")
+    if summary.altered_total <= 0:
+        failures.append("Empty altered sample (altered_total == 0)")
+    if summary.group_overlap_count != 0:
+        failures.append(f"Split groups overlap across partitions: {summary.group_overlap_count}")
+    if summary.empty_mutation_count != 0:
+        failures.append(f"Empty/no-op mutations detected: {summary.empty_mutation_count}")
+    if summary.model_mode == "semantic" and summary.model_fallback_count != 0:
+        failures.append(f"Semantic run fell back to mock {summary.model_fallback_count} time(s)")
+    if summary.altered_confirmed != 0:
+        failures.append(f"Altered notices confirmed: {summary.altered_confirmed}")
+    if summary.unrelated_confirmed != 0:
+        failures.append(f"Unrelated notices confirmed: {summary.unrelated_confirmed}")
+    if summary.verbatim_top1_rate < 0.95:
+        failures.append(f"Top-1 < 95%: {summary.verbatim_top1_rate}")
+    if summary.verbatim_confirmed_rate < 0.95:
+        failures.append(f"Confirmed < 95%: {summary.verbatim_confirmed_rate}")
+    if summary.verbatim_contradicted != 0:
+        failures.append(f"Verbatim contradicted: {summary.verbatim_contradicted}")
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--per-institution", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--model", choices=["mock", "semantic"], default="mock")
+    parser.add_argument("--split", choices=["all", "dev", "holdout"], default="all")
     parser.add_argument("--out", default=str(RESULTS_PATH))
     args = parser.parse_args(argv)
 
@@ -293,15 +407,16 @@ def main(argv: list[str] | None = None) -> int:
         per_institution=args.per_institution,
         seed=args.seed,
         model_mode=args.model,
+        split=args.split,
     )
     out_path = Path(args.out)
     out_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
     print(json.dumps(asdict(summary), indent=2))
 
-    assert summary.altered_confirmed == 0, f"Altered notices confirmed: {summary.altered_confirmed}"
-    assert summary.verbatim_top1_rate >= 0.95, f"Top-1 < 95%: {summary.verbatim_top1_rate}"
-    assert summary.verbatim_confirmed_rate >= 0.95, f"Confirmed < 95%: {summary.verbatim_confirmed_rate}"
-    assert summary.verbatim_contradicted == 0, f"Verbatim contradicted: {summary.verbatim_contradicted}"
+    failures = evaluate_gates(summary)
+    if failures:
+        print("GATE FAILURES:\n- " + "\n- ".join(failures), file=sys.stderr)
+        return 1
     return 0
 
 

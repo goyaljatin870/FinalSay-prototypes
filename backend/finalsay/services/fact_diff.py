@@ -120,42 +120,79 @@ _STATUS_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
 
 _ADDED_POLICY_CUE_RE = re.compile(
     r"\b(?:fee|pay|payable|upi|suspend(?:ed)?|cancel(?:led|ed)?|postpon(?:ed)?|eligib(?:le|ility)|"
-    r"mandat(?:ory)?|compuls(?:ory)?|optional|exempt(?:ed)?|prohibited|forbidden|deadline|fine|penalt(?:y|ies)|hostel|portal|submit|barred)\b",
+    r"mandat(?:ory)?|compuls(?:ory)?|optional|exempt(?:ed)?|prohibited|forbidden|deadline|clos(?:es?|ing)|"
+    r"registration|tomorrow|today|tonight|fine|penalt(?:y|ies)|hostel|portal|submit|barred)\b",
     re.I,
 )
 _CONTACT_URL_EMAIL_RE = re.compile(
     r"(?:https?://[^\s<>\"']+|(?<!\[)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
     re.IGNORECASE,
 )
-_TEMPORAL_BEFORE_RE = re.compile(r"\b(?:before|by|until|till|up\s+to|prior\s+to)\b", re.IGNORECASE)
-_TEMPORAL_AFTER_RE = re.compile(r"\b(?:after|from|onwards|beyond)\b", re.IGNORECASE)
-_SCOPE_UNIVERSAL_RE = re.compile(r"\b(?:all\s+students|every\s+student|all\s+candidates|everyone)\b", re.IGNORECASE)
+_TEMPORAL_BEFORE_RE = re.compile(
+    r"\b(?:before|by|until|till|up\s+to|prior\s+to|no\s+later\s+than|latest\s+by|on\s+or\s+before)\b",
+    re.IGNORECASE,
+)
+_TEMPORAL_AFTER_RE = re.compile(
+    r"\b(?:after|from|onwards|beyond|starting\s+(?:at|from)|beginning\s+(?:at|from)|at\s+or\s+after)\b",
+    re.IGNORECASE,
+)
+_SCOPE_UNIVERSAL_RE = re.compile(
+    r"\b(?:all\s+students|every\s+student|all\s+candidates|everyone|all\s+applicants)\b",
+    re.IGNORECASE,
+)
+_SCOPE_COHORT_NOUN_RE = re.compile(
+    r"\b([a-z0-9-]+)\s+(?:students?|candidates?|applicants?)\b",
+    re.IGNORECASE,
+)
 _SCOPE_RESTRICTED_RE = re.compile(
     r"\b(?:only\s+[a-z0-9-]+|(?:first|second|third|fourth|final)[-\s]?year(?:\s+students)?\s+only|"
-    r"exclusively\s+for|except\s+for|excluding)\b",
+    r"postgraduate|undergraduate|international|foreign|doctoral|phd|b\.?tech|m\.?tech|mba|"
+    r"hostel(?:ler)?s?|day\s+scholars?|exclusively\s+for|except\s+for|excluding)\b",
+    re.IGNORECASE,
+)
+_ROLE_NOUN_RE = re.compile(
+    r"\b(students?|candidates?|applicants?|examinees?|invigilators?|supervisors?|proctors?|"
+    r"examiners?|faculty|staff|teachers?|instructors?|wardens?|guards?|parents?|guardians?|coordinators?|hod|dean|registrar)\b",
+    re.IGNORECASE,
+)
+_EVENT_START_RE = re.compile(r"\b(?:starts?|begins?|commences?|opens?)\b", re.IGNORECASE)
+_EVENT_END_RE = re.compile(
+    r"\b(?:ends?(?!\s+(?:sem(?:ester)?|term|year|of\b))|concludes?|terminates?|closes?|finishes?|expir(?:es?|ing))\b",
     re.IGNORECASE,
 )
 _GRAMMAR_FILLERS = {
     "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
     "that", "this", "these", "those", "it", "its", "of", "to", "in", "for",
-    "on", "with", "as", "at",
+    "on", "with", "as", "at", "hereby", "kindly", "please",
 }
 _MATERIAL_QUALIFIER_RE = re.compile(
     r"\b(?:digital|electronic|soft\s*copy|printed|hard\s*copy|physical|handwritten|"
     r"signed|unsigned|stamped|original|photocopy|xerox|instead|alternative|substitute|"
     r"id|card|slip|letter|certificate|receipt|pass|form|document|proof|medical|"
-    r"permission|campus|north|south|east|west|central|main|annexe|wing|hostel|"
-    r"only|exclusively|except|excluding|first|second|third|fourth|final)\b",
+    r"permission|passport|campus|north|south|east|west|central|main|building|annexe|wing|hostel|"
+    r"only|exclusively|except|excluding|first|second|third|fourth|final|"
+    r"postgraduate|undergraduate|international|invigilators?|supervisors?|proctors?)\b",
     re.IGNORECASE,
 )
 _OBLIGATION_CLAUSE_RE = re.compile(
-    r"\b(?:must|shall|should|required|mandatory|compulsory|bring|carry|submit|present|produce|hold|held)\b",
+    r"\b(?:must|shall|should|required|mandatory|compulsory|bring|carry|submit|present|produce|hold|held|arrive)\b",
     re.IGNORECASE,
 )
 
 
+def _canonicalize_clause(sentence: str) -> str:
+    text = sentence.casefold()
+    text = re.sub(r"\b(?:no\s+later\s+than|latest\s+by|on\s+or\s+before|prior\s+to)\b", " beforebound ", text)
+    text = re.sub(r"\b(?:before|until|till|up\s+to)\b", " beforebound ", text)
+    text = re.sub(r"\bby(?=\s+\d)", " beforebound ", text)
+    text = re.sub(r"\b(?:starting\s+(?:at|from)|beginning\s+(?:at|from)|at\s+or\s+after|onwards|beyond)\b", " afterbound ", text)
+    text = re.sub(r"\b(?:hard\s+copy(?:\s+of)?|printed\s+copy(?:\s+of)?|printed)\b", " physicalcopy ", text)
+    text = re.sub(r"\b(?:need\s+to|have\s+to|ought\s+to)\b", " must ", text)
+    return text
+
+
 def _clause_meaningful_tokens(sentence: str) -> list[str]:
-    tokens = UNICODE_TOKEN_RE.findall(sentence.casefold())
+    tokens = UNICODE_TOKEN_RE.findall(_canonicalize_clause(sentence))
     return [tok for tok in tokens if len(tok) >= 2 and tok not in _GRAMMAR_FILLERS]
 
 
@@ -687,7 +724,7 @@ def compare_structured_facts(
                 best_s_p = s_p
         if best_s_p is None or best_sim < 0.30:
             if (
-                len(h_toks) >= 6
+                len(h_toks) >= 3
                 and p_sents
                 and best_sim < 0.35
                 and _ADDED_POLICY_CUE_RE.search(s_h)
@@ -703,8 +740,8 @@ def compare_structured_facts(
                 )
                 break
             continue
-        p_neg = bool(_NEGATION_RE.search(best_s_p))
-        h_neg = bool(_NEGATION_RE.search(s_h))
+        p_neg = bool(_NEGATION_RE.search(re.sub(r"\bno\s+later\s+than\b", "before", best_s_p, flags=re.IGNORECASE)))
+        h_neg = bool(_NEGATION_RE.search(re.sub(r"\bno\s+later\s+than\b", "before", s_h, flags=re.IGNORECASE)))
         if p_neg != h_neg:
             diffs.append(
                 FactualDifference(
@@ -753,7 +790,7 @@ def compare_structured_facts(
             )
             break
 
-        # Temporal direction flip in aligned clause (e.g. "by 09:00 AM" vs "after 09:00 AM")
+        # Temporal direction flip in aligned clause (e.g. "by 09:00 AM" vs "after 09:00 AM" / "starting at 09:00 AM")
         p_t_before, p_t_after = bool(_TEMPORAL_BEFORE_RE.search(best_s_p)), bool(_TEMPORAL_AFTER_RE.search(best_s_p))
         h_t_before, h_t_after = bool(_TEMPORAL_BEFORE_RE.search(s_h)), bool(_TEMPORAL_AFTER_RE.search(s_h))
         if (p_t_before and h_t_after and not h_t_before) or (p_t_after and h_t_before and not h_t_after):
@@ -768,10 +805,27 @@ def compare_structured_facts(
             )
             break
 
-        # Audience / eligibility scope flip (e.g. "all students" vs "first-year students only")
+        # Event lifecycle direction flip (e.g. "examination starts" vs "examination ends")
+        p_start, p_end = bool(_EVENT_START_RE.search(best_s_p)), bool(_EVENT_END_RE.search(best_s_p))
+        h_start, h_end = bool(_EVENT_START_RE.search(s_h)), bool(_EVENT_END_RE.search(s_h))
+        if (p_start and not h_start and h_end) or (p_end and not h_end and h_start):
+            diffs.append(
+                FactualDifference(
+                    category="event_direction",
+                    label="Schedule Boundary / Event Action",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Conflicting event timing action in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+
+        # Audience / eligibility scope flip (e.g. "all students" vs "postgraduate students" / "first-year students only")
         p_univ, p_restr = bool(_SCOPE_UNIVERSAL_RE.search(best_s_p)), bool(_SCOPE_RESTRICTED_RE.search(best_s_p))
         h_univ, h_restr = bool(_SCOPE_UNIVERSAL_RE.search(s_h)), bool(_SCOPE_RESTRICTED_RE.search(s_h))
-        if (p_univ and h_restr) or (p_restr and h_univ):
+        p_cohorts = {m.group(1).lower() for m in _SCOPE_COHORT_NOUN_RE.finditer(best_s_p)} - {"the", "all", "every", "for", "of", "to"}
+        h_cohorts = {m.group(1).lower() for m in _SCOPE_COHORT_NOUN_RE.finditer(s_h)} - {"the", "all", "every", "for", "of", "to"}
+        if (p_univ and (h_restr or (not h_univ and h_cohorts))) or (p_restr and h_univ) or (p_cohorts != h_cohorts and (p_univ or h_univ or (p_cohorts and h_cohorts))):
             diffs.append(
                 FactualDifference(
                     category="scope",
@@ -779,6 +833,21 @@ def compare_structured_facts(
                     official_value=best_s_p[:140],
                     submitted_value=s_h[:140],
                     summary=f"Altered audience or scope in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+
+        # Responsible actor / subject role shift in obligation clause (e.g. "Students must bring" vs "Invigilators must bring")
+        p_roles = {r.lower().rstrip("s") for r in _ROLE_NOUN_RE.findall(best_s_p)}
+        h_roles = {r.lower().rstrip("s") for r in _ROLE_NOUN_RE.findall(s_h)}
+        if p_roles and h_roles and p_roles != h_roles and (_OBLIGATION_CLAUSE_RE.search(best_s_p) or _OBLIGATION_CLAUSE_RE.search(s_h)):
+            diffs.append(
+                FactualDifference(
+                    category="actor_role",
+                    label="Responsible Person / Role",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Altered responsible role in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
                 )
             )
             break
@@ -807,6 +876,40 @@ def compare_structured_facts(
                             f"Material wording change in matching clause: official '{best_s_p[:85]}' "
                             f"vs submitted '{s_h[:85]}'."
                         ),
+                    )
+                )
+                break
+
+    # 10b. Omitted material requirements when a full-length copy drops an official obligation/deadline sentence
+    p_toks_total = unicode_tokens(p_body)
+    h_toks_total = unicode_tokens(h_body)
+    if (
+        len(p_sents) >= 3
+        and len(h_sents) >= 2
+        and len(h_toks_total) >= 0.55 * max(1, len(p_toks_total))
+        and not diffs
+    ):
+        for s_p in p_sents:
+            if not (
+                _OBLIGATION_CLAUSE_RE.search(s_p)
+                or _TIME_RE.search(s_p)
+                or _AMOUNT_PERCENT_RE.search(s_p)
+                or _SCOPE_UNIVERSAL_RE.search(s_p)
+            ):
+                continue
+            p_toks = unicode_tokens(s_p)
+            best_rev_sim = max(
+                (len(p_toks & unicode_tokens(s_h)) / max(1, len(p_toks | unicode_tokens(s_h))) for s_h in h_sents),
+                default=0.0,
+            )
+            if best_rev_sim < 0.45:
+                diffs.append(
+                    FactualDifference(
+                        category="omitted_requirement",
+                        label="Omitted Official Requirement",
+                        official_value=s_p[:140],
+                        submitted_value="Omitted from submitted copy",
+                        summary=f"Submitted full copy omits an official requirement: '{s_p[:90]}'.",
                     )
                 )
                 break

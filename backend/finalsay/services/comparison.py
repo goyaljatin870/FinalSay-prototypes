@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -37,6 +38,30 @@ def _tokens(text: str | None) -> set[str]:
     if not text:
         return set()
     return {t for t in re.findall(r"[a-z0-9\u0900-\u097f\u0a00-\u0a7f]+", text.lower()) if len(t) > 2}
+
+
+def extraction_snapshot_sha256(
+    notice: Notice | None,
+    *,
+    extractions: list[NoticeDocumentExtraction] | None = None,
+) -> str | None:
+    """Compute a deterministic digest of usable document extractions for a candidate notice."""
+    if notice is None:
+        return None
+    items = extractions if extractions is not None else list(getattr(notice, "document_extractions", None) or ())
+    parts: list[str] = []
+    for ext in items:
+        if getattr(ext, "extraction_quality", "") == "unavailable":
+            continue
+        text = getattr(ext, "extracted_text", None) or ""
+        if not text:
+            continue
+        text_sha = getattr(ext, "extracted_text_sha256", None) or hashlib.sha256(text.encode("utf-8")).hexdigest()
+        parts.append(f"{getattr(ext, 'source_url', '') or ''}:{text_sha}")
+    if not parts:
+        return ""
+    parts.sort()
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 def _overlap(a: set[str], b: set[str]) -> float:
@@ -1297,11 +1322,25 @@ def classify_submission(
                     if diff.summary not in evidence:
                         evidence.append(diff.summary)
                 if structured_diffs and label == "consistent":
-                    label = "contradictory"
-                    confidence = max(confidence, 0.86)
-                    rationale = structured_diffs[0].summary
-                    student_verdict = "CONTRADICTED"
-                    gated = False
+                    non_conflict_cats = {"omitted_requirement", "added_clause", "incomplete_excerpt"}
+                    has_direct_conflict = any(
+                        diff.category not in non_conflict_cats for diff in structured_diffs
+                    )
+                    if has_direct_conflict:
+                        label = "contradictory"
+                        confidence = max(confidence, 0.86)
+                        rationale = structured_diffs[0].summary
+                        student_verdict = "CONTRADICTED"
+                        gated = False
+                    else:
+                        label = "unresolved"
+                        confidence = min(confidence, 0.65)
+                        rationale = (
+                            f"{structured_diffs[0].summary} "
+                            "Routed to manual verification instead of confirming or declaring fraud without a direct contradiction."
+                        )
+                        student_verdict = "NEEDS_MANUAL_VERIFICATION"
+                        gated = True
 
         if best is not None:
             sub_ref = _notice_reference_no(submission)
@@ -1443,6 +1482,9 @@ def classify_submission(
     edge.candidate_score = best_score
     edge.student_verdict = student_verdict
     edge.student_summary = student_summary
+    edge.candidate_sha256 = best.sha256 if best is not None else None
+    edge.extraction_sha256 = extraction_snapshot_sha256(best)
+    edge.detected_differences_json = json.dumps(locals().get("detected_differences", []))
     db.flush()
 
     limitations: list[str] = []

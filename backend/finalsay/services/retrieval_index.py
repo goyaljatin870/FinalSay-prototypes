@@ -156,7 +156,20 @@ def get_institution_index(
                 if supp_texts
                 else "0"
             )
-            sig_parts.append(f"{n.id}:{n.sha256 or ''}:{supp_hash}")
+            meta_hash = hashlib.sha256(
+                "\x1f".join(
+                    [
+                        n.title or "",
+                        n.issuer or "",
+                        str(n.published_date or ""),
+                        str(n.version_no or 1),
+                        "1" if getattr(n, "is_current", True) else "0",
+                        getattr(n, "admin_status", "") or "",
+                        getattr(n, "source_state", "") or "",
+                    ]
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            sig_parts.append(f"{n.id}:{n.sha256 or ''}:{supp_hash}:{meta_hash}")
         sig = hashlib.sha256(f"v{ver}|{'|'.join(sig_parts)}".encode("utf-8")).hexdigest()[:24]
         cache_key = (institution_id, sig)
         cached = _INDEX_CACHE.get(cache_key)

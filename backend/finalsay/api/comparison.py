@@ -117,7 +117,33 @@ def build_comparison_response(
                 submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
             )
         detected_differences = []
-        if resolved_candidate is not None and not comparison._has_listing_only_evidence(resolved_candidate):
+        persisted_diffs_raw = getattr(resolved_edge, "detected_differences_json", None)
+        used_persisted_diffs = False
+        if persisted_diffs_raw is not None:
+            try:
+                parsed_diffs = json.loads(persisted_diffs_raw)
+                if isinstance(parsed_diffs, list):
+                    detected_differences = [d for d in parsed_diffs if isinstance(d, dict)]
+                    used_persisted_diffs = True
+            except (TypeError, ValueError):
+                used_persisted_diffs = False
+
+        current_cand_sha = resolved_candidate.sha256 if resolved_candidate is not None else None
+        current_ext_sha = comparison.extraction_snapshot_sha256(
+            resolved_candidate,
+            extractions=candidate_extractions,
+        )
+        stored_cand_sha = getattr(resolved_edge, "candidate_sha256", None)
+        stored_ext_sha = getattr(resolved_edge, "extraction_sha256", None)
+        source_drifted = bool(
+            resolved_candidate is not None
+            and (
+                (stored_cand_sha and current_cand_sha and stored_cand_sha != current_cand_sha)
+                or (stored_ext_sha is not None and current_ext_sha is not None and stored_ext_sha != current_ext_sha)
+            )
+        )
+
+        if not used_persisted_diffs and resolved_candidate is not None and not comparison._has_listing_only_evidence(resolved_candidate):
             import re as _re
             from finalsay.services.fact_diff import compare_structured_facts, strip_scraper_wrappers
 
@@ -150,6 +176,21 @@ def build_comparison_response(
             limitations.append("No matching official notice was found in the synced institutional corpus.")
         elif comparison._has_listing_only_evidence(resolved_candidate):
             limitations.append("The matched official record is a portal listing without retrieved full-document text.")
+        if source_drifted:
+            drift_note = (
+                "The matched official notice or attachment extraction changed after this verification snapshot was recorded; "
+                "re-verify to compare against the latest official text."
+            )
+            limitations.append(drift_note)
+            if drift_note not in evidence:
+                evidence.append(drift_note)
+        if detected_differences and student_verdict == "CONFIRMED" and is_auto_state:
+            student_verdict = "NEEDS_MANUAL_VERIFICATION"
+            student_summary = (
+                "Factual differences were detected against the current source record; "
+                "this submission requires re-verification before confirmation."
+            )
+            limitations.append("Confirmation withheld because detected differences conflict with a confirmed verdict.")
         if model_version == "mock":
             limitations.append("Evaluated with the deterministic rule-based engine rather than the semantic NLI model.")
         else:

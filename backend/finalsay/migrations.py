@@ -119,6 +119,9 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "candidate_score": "FLOAT",
         "student_verdict": "VARCHAR(40)",
         "student_summary": "TEXT",
+        "candidate_sha256": "VARCHAR(64)",
+        "extraction_sha256": "VARCHAR(64)",
+        "detected_differences_json": "TEXT",
     },
 }
 
