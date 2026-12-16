@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
 import { useAuth } from '../../auth/AuthContext'
 import { saveResult } from '../../api/resultCache'
 import { useInstitutions } from '../../hooks/useInstitutions'
-import type { ComparisonResponse } from '../../api/types'
+import type { ComparisonResponse, ExtractPreviewResponse } from '../../api/types'
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -28,7 +28,21 @@ export default function SubmitPage() {
   const institution =
     institutions.find((item) => item.id === user?.institution_id) ?? null
   const [error, setError] = useState('')
+  const [extractInfo, setExtractInfo] = useState('')
   const [busy, setBusy] = useState(false)
+  const [extracting, setExtracting] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!file || !file.type.startsWith('image/')) {
+      setPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(file)
+    setPreviewUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [file])
 
   const clearSelectedFile = () => {
     setFile(null)
@@ -37,13 +51,49 @@ export default function SubmitPage() {
     }
   }
 
+  const onExtractPreview = async () => {
+    if (!file || extracting || busy) return
+    if (file.size > 20 * 1024 * 1024) {
+      setError('Uploaded file must be 20 MB or smaller.')
+      return
+    }
+    setError('')
+    setExtractInfo('')
+    setExtracting(true)
+    setUploadProgress(0)
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      const res = await api.post<ExtractPreviewResponse>('/ingest/extract-preview', form, {
+        onUploadProgress: (evt) => {
+          if (evt.total) setUploadProgress(Math.round((evt.loaded * 100) / evt.total))
+        },
+      })
+      setText(res.data.extracted_text)
+      setExtractInfo(
+        `Extracted ${res.data.character_count.toLocaleString()} characters via ${res.data.extraction_method}. You can edit the text below before comparing.`,
+      )
+      clearSelectedFile()
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setExtracting(false)
+      setUploadProgress(null)
+    }
+  }
+
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
-    if (busy) return
+    if (busy || extracting) return
     setError('')
+    setExtractInfo('')
     const trimmed = text.trim()
     if (!trimmed && !file) {
       setError('Provide pasted text or upload a PDF/image.')
+      return
+    }
+    if (trimmed && file) {
+      setError('Submit either pasted text OR an uploaded file (or click "Extract & review text" first).')
       return
     }
     if (file && file.size > 20 * 1024 * 1024) {
@@ -51,18 +101,24 @@ export default function SubmitPage() {
       return
     }
     setBusy(true)
+    setUploadProgress(file ? 0 : null)
     try {
       const form = new FormData()
       if (trimmed) form.append('text', trimmed)
       if (file) form.append('file', file)
       if (user?.institution_id) form.append('institution_id', String(user.institution_id))
-      const res = await api.post<ComparisonResponse>('/ingest/submit', form)
+      const res = await api.post<ComparisonResponse>('/ingest/submit', form, {
+        onUploadProgress: (evt) => {
+          if (file && evt.total) setUploadProgress(Math.round((evt.loaded * 100) / evt.total))
+        },
+      })
       saveResult(res.data)
       navigate(`/result/${res.data.submission_id}`)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
       setBusy(false)
+      setUploadProgress(null)
     }
   }
 
@@ -145,21 +201,51 @@ export default function SubmitPage() {
             />
           </label>
           {file && (
-            <div className="submit-file-preview" role="status">
-              <div className="submit-file-meta">
-                <span className="tag">
-                  {file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'IMAGE'}
-                </span>
-                <div>
-                  <strong>{file.name}</strong>
-                  <span className="muted"> · {formatFileSize(file.size)}</span>
+            <div className="stack-sm">
+              <div className="submit-file-preview" role="status">
+                <div className="submit-file-meta">
+                  <span className="tag">
+                    {file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf') ? 'PDF' : 'IMAGE'}
+                  </span>
+                  <div>
+                    <strong>{file.name}</strong>
+                    <span className="muted"> · {formatFileSize(file.size)}</span>
+                  </div>
+                </div>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={busy || extracting}
+                    onClick={() => void onExtractPreview()}
+                  >
+                    {extracting ? 'Extracting text…' : 'Extract & review text'}
+                  </button>
+                  <button type="button" className="btn-secondary" disabled={busy || extracting} onClick={clearSelectedFile}>
+                    Remove file
+                  </button>
                 </div>
               </div>
-              <button type="button" className="btn-secondary" disabled={busy} onClick={clearSelectedFile}>
-                Remove file
-              </button>
+              {previewUrl && (
+                <img
+                  src={previewUrl}
+                  alt={`Preview of ${file.name}`}
+                  className="doc-preview-frame"
+                />
+              )}
             </div>
           )}
+          {uploadProgress !== null && (
+            <div className="stack-sm" role="status" aria-label={`Upload progress ${uploadProgress}%`}>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${uploadProgress}%` }} />
+              </div>
+              <span className="muted">
+                {uploadProgress < 100 ? `Uploading (${uploadProgress}%)…` : 'Processing document…'}
+              </span>
+            </div>
+          )}
+          {extractInfo && <p className="banner banner-ok" role="status">{extractInfo}</p>}
           {(error || institutionLoadError) && (
             <p className="error" role="alert">{error || institutionLoadError}</p>
           )}

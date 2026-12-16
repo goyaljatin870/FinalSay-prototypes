@@ -227,8 +227,12 @@ def build_daily_merkle(db: Session, day: str) -> MerkleBuildResult:
         if root is None:
             root = MerkleRoot(day=day, root_hash=root_hash)
             db.add(root)
+        prev_kind = root.anchor_kind
         root.anchor_kind = anchor_ref.kind
-        root.anchor_ref = anchor_ref.ref or None
+        if anchor_ref.ref:
+            root.anchor_ref = anchor_ref.ref
+        elif prev_kind != anchor_ref.kind:
+            root.anchor_ref = None
         root.anchor_chain_id = anchor_ref.chain_id
         root.anchor_network = anchor_ref.network
         root.anchor_contract_address = anchor_ref.contract_address
@@ -253,13 +257,14 @@ def build_daily_merkle(db: Session, day: str) -> MerkleBuildResult:
     # Keep proofs for older roots so the audit trail remains append-only. Refresh
     # only this exact root's proof rows. Use the positional loop index rather
     # than ``leaves.index`` so duplicate notice hashes keep distinct positions.
+    existing_proofs = {
+        proof_row.notice_id: proof_row
+        for proof_row in db.scalars(
+            select(MerkleProof).where(MerkleProof.root_id == root.id)
+        ).all()
+    }
     for leaf_index, (notice, proof) in enumerate(zip(notices, proofs)):
-        proof_row = db.scalar(
-            select(MerkleProof).where(
-                MerkleProof.notice_id == notice.id,
-                MerkleProof.root_id == root.id,
-            )
-        )
+        proof_row = existing_proofs.get(notice.id)
         if proof_row is None:
             proof_row = MerkleProof(notice_id=notice.id, root_id=root.id)
             db.add(proof_row)
@@ -324,7 +329,7 @@ def retry_anchor(db: Session, root_id: int) -> MerkleBuildResult:
         root.anchor_kind = anchor_ref.kind
         if anchor_ref.ref:
             root.anchor_ref = anchor_ref.ref
-        elif anchor_ref.status in {"failed", "confirmed"}:
+        elif anchor_ref.status == "failed" and not root.anchor_ref:
             root.anchor_ref = None
         root.anchor_chain_id = anchor_ref.chain_id or root.anchor_chain_id
         root.anchor_network = anchor_ref.network or root.anchor_network
@@ -476,16 +481,28 @@ def verify_notice(db: Session, notice_id: int, tamper: bool = False) -> VerifyRe
                 if root.anchor_ref
                 else None
             )
-            if block is not None:
-                expected_hash = LocalHashChainAnchor._compute_hash(
-                    block.index, block.prev_hash, block.data_hash
+            if not root.anchor_ref or block is None:
+                chosen_proof, chosen_root = proof_row, root
+                integrity_status = "TAMPERED"
+                anchor_status = "missing"
+                anchor_error = "Local anchor hash-chain block is missing or unlinked."
+                continue
+            expected_hash = LocalHashChainAnchor._compute_hash(
+                block.index, block.prev_hash, block.data_hash
+            )
+            chain_broken = block.data_hash != root.root_hash or block.this_hash != expected_hash
+            if not chain_broken and block.index > 0:
+                prev_block = db.scalar(
+                    select(AnchorBlock).where(AnchorBlock.index == block.index - 1)
                 )
-                if block.data_hash != root.root_hash or block.this_hash != expected_hash:
-                    chosen_proof, chosen_root = proof_row, root
-                    integrity_status = "TAMPERED"
-                    anchor_status = root.anchor_status
-                    anchor_error = "Local anchor hash chain mismatch."
-                    continue
+                if prev_block is None or prev_block.this_hash != block.prev_hash:
+                    chain_broken = True
+            if chain_broken:
+                chosen_proof, chosen_root = proof_row, root
+                integrity_status = "TAMPERED"
+                anchor_status = root.anchor_status
+                anchor_error = "Local anchor hash chain mismatch."
+                continue
             if integrity_status == "NOT_ANCHORED":
                 chosen_proof, chosen_root = proof_row, root
                 integrity_status = "LOCAL_VERIFIED"

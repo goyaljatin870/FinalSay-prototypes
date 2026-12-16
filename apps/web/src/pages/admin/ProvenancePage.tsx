@@ -79,14 +79,14 @@ export default function ProvenancePage() {
             <dt>Batch ID</dt><dd className="mono">{result.anchor_batch_id ?? '—'}</dd>
             {result.anchor_error && <><dt>Detail</dt><dd>{result.anchor_error}</dd></>}
           </dl>
-          {result.anchor_kind === 'polygon' && result.anchor_ref && (
+          {result.anchor_kind === 'polygon' && result.anchor_ref && /^0x[a-fA-F0-9]{64}$/.test(result.anchor_ref) && (
             <p>
               <a href={`https://amoy.polygonscan.com/tx/${result.anchor_ref}`} target="_blank" rel="noreferrer">
                 Open transaction on Polygon Amoy
               </a>
             </p>
           )}
-          {result.anchor_kind === 'polygon' && result.anchor_contract_address && (
+          {result.anchor_kind === 'polygon' && result.anchor_contract_address && /^0x[a-fA-F0-9]{40}$/.test(result.anchor_contract_address) && (
             <p>
               <a href={`https://amoy.polygonscan.com/address/${result.anchor_contract_address}`} target="_blank" rel="noreferrer">
                 Open contract on Polygon Amoy

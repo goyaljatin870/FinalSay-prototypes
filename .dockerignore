@@ -31,3 +31,8 @@ backend/finalsay/adapters/inst_summit.py
 backend/finalsay-test-*
 backend/finalsay-e2e-*
 **/*.db-journal
+aws
+archive
+infra
+*.pdf
+*.docx

@@ -15,33 +15,32 @@ if not db_url or db_url.startswith("sqlite:"):
         print(f"==> Warning: Seed restore skipped: {exc}")
 
 from finalsay.db import Base, SessionLocal, engine
-from finalsay.migrations import run_migrations
+from finalsay.migrations import initialize_database, migration_lock
 from finalsay.models import Institution
 from finalsay.services.source_onboarding import onboard
-
-Base.metadata.create_all(bind=engine)
-run_migrations(engine)
-with SessionLocal() as db:
-    live_count = (
-        db.scalar(
-            select(func.count(Institution.id)).where(Institution.scrape_type != "fixture")
-        )
-        or 0
-    )
-if live_count == 0:
-    onboard(apply=True)
-
 from finalsay.services.restore_seed import seed_official_corpus_if_empty
-with SessionLocal() as db:
-    summary = seed_official_corpus_if_empty(db)
-    if summary["inserted"]:
-        print(f"==> Seeded {summary['inserted']} offline official notices into database.")
+
+with migration_lock(engine):
+    initialize_database(engine)
+    with SessionLocal() as db:
+        live_count = (
+            db.scalar(
+                select(func.count(Institution.id)).where(Institution.scrape_type != "fixture")
+            )
+            or 0
+        )
+    if live_count == 0:
+        onboard(apply=True)
+
+    with SessionLocal() as db:
+        summary = seed_official_corpus_if_empty(db)
+        if summary["inserted"]:
+            print(f"==> Seeded {summary['inserted']} offline official notices into database.")
 PY
 
+export FINALSAY_SKIP_STARTUP_MIGRATIONS=1
 PORT="${PORT:-8000}"
 echo "==> Starting FinalSay backend on port ${PORT}..."
 exec python -m uvicorn finalsay.main:app \
   --host 0.0.0.0 \
-  --port "${PORT}" \
-  --proxy-headers \
-  --forwarded-allow-ips='*'
+  --port "${PORT}"

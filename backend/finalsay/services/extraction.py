@@ -255,7 +255,13 @@ def _preprocess_image_for_ocr(image):  # noqa: ANN001
 
     width, height = img.size
     long_edge = max(width, height)
-    if 0 < long_edge < 2200:
+    if long_edge > 2400:
+        scale = 2400.0 / long_edge
+        img = img.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    elif 0 < long_edge < 2200:
         scale = min(3600.0 / long_edge, max(2200.0 / long_edge, 1800.0 / max(1, width)))
         if scale > 1.05:
             img = img.resize(
@@ -263,8 +269,32 @@ def _preprocess_image_for_ocr(image):  # noqa: ANN001
                 Image.Resampling.LANCZOS,
             )
 
+    img = img.filter(ImageFilter.MedianFilter(size=3))
     img = ImageOps.autocontrast(img, cutoff=1)
     img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=110, threshold=3))
+
+    # Fast mild deskew (+/- 8 degrees) using horizontal projection variance.
+    try:
+        import numpy as np
+
+        arr = np.asarray(img.resize((min(400, img.width), min(400, img.height))), dtype=np.float32)
+        if arr.size > 0 and arr.std() > 5.0:
+            best_angle = 0.0
+            best_var = float(np.var(np.mean(255.0 - arr, axis=1)))
+            for angle in (-6.0, -4.0, -2.0, 2.0, 4.0, 6.0):
+                rotated = img.resize((min(400, img.width), min(400, img.height))).rotate(
+                    angle, fillcolor=255
+                )
+                r_arr = np.asarray(rotated, dtype=np.float32)
+                var = float(np.var(np.mean(255.0 - r_arr, axis=1)))
+                if var > best_var * 1.08:
+                    best_var = var
+                    best_angle = angle
+            if best_angle != 0.0:
+                img = img.rotate(best_angle, expand=True, fillcolor=255)
+    except Exception:
+        pass
+
     return ImageOps.expand(img, border=24, fill=255)
 
 
@@ -307,12 +337,17 @@ def text_from_pdf(
         parts = [(page.extract_text() or "") for page in reader.pages[:30]]
     except InvalidDocumentError:
         raise
-    except (PyPdfError, OSError, ValueError) as exc:
+    except (PyPdfError, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise InvalidDocumentError(
             "The uploaded PDF could not be read. Upload a valid, unencrypted PDF or paste the notice text."
         ) from exc
     embedded = "\n".join(parts).strip()[:30_000]
     if not embedded or _pdf_text_needs_ocr(embedded):
+        if not embedded and _tesseract_available() is None:
+            raise OcrUnavailable(
+                "This PDF appears to be scanned and no Tesseract OCR engine is available. "
+                "Please paste the notice text instead."
+            )
         if max_ocr_pages == 10 and ocr_budget_seconds is None and not fast_ocr:
             scanned = _ocr_pdf(data)
         else:
@@ -430,7 +465,11 @@ def _ocr_pdf_page_map(
                     colorspace=fitz.csGRAY,
                     alpha=False,
                 )
-                image = Image.open(io.BytesIO(pixmap.tobytes("png")))
+                image = (
+                    Image.frombytes("L", [pixmap.width, pixmap.height], pixmap.samples)
+                    if hasattr(pixmap, "samples")
+                    else Image.open(io.BytesIO(pixmap.tobytes("png")))
+                )
                 per_page_timeout = 15
                 if deadline is not None:
                     rem = int(max(3.0, deadline - time.monotonic()))
@@ -497,7 +536,7 @@ def _run_ocr_data_pass(image, pytesseract, *, lang: str, psm: int, timeout: int 
             conf_val = -1
         if conf_val >= 0:
             valid_confs.append(conf_val)
-        if re.search(r"[A-Za-z]{3,}", tok):
+        if re.search(r"[^\W\d_]{2,}", tok, re.UNICODE):
             alpha_words += 1
 
     ordered_keys = sorted(line_tokens)
@@ -573,11 +612,18 @@ def text_from_image(data: bytes, *, timeout: int | None = None) -> str:
         Image.MAX_IMAGE_PIXELS = 40_000_000
     try:
         image = Image.open(io.BytesIO(data))
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
+        result = _tesseract_image_to_string(image, pytesseract, timeout=timeout)
+    except OcrUnavailable:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, RuntimeError) as exc:
         raise InvalidDocumentError(
             "The uploaded image could not be read. Upload a valid PNG, JPEG, GIF, or WebP image."
         ) from exc
-    return _tesseract_image_to_string(image, pytesseract, timeout=timeout)
+    if not re.search(r"[^\W\d_]{2,}", result, re.UNICODE):
+        raise InvalidDocumentError(
+            "No readable text could be extracted from this image. Upload a clearer image or paste the notice text."
+        )
+    return result
 
 
 def acquire_text(

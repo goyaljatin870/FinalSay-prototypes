@@ -7,6 +7,7 @@ hypothesis. Both models are lazy-loaded and run locally on CPU.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import re
 import hashlib
 import threading
@@ -18,6 +19,7 @@ import numpy as np
 
 from finalsay.config import get_settings
 from finalsay.models_iface.comparison_model import ComparisonModel
+from finalsay.services.fact_diff import compare_structured_facts, unicode_tokens as _tokens
 
 if TYPE_CHECKING:
     from finalsay.models import Notice
@@ -30,7 +32,8 @@ class SemanticModelUnavailable(RuntimeError):
 _MODEL_LOCK = threading.RLock()
 _EMBEDDING_CACHE_LOCK = threading.RLock()
 _PAIR_CACHE_LOCK = threading.RLock()
-_MAX_EMBEDDING_CACHE = 4096
+_MAX_EMBEDDING_CACHE = 16384
+_MAX_PAIR_CACHE = 2048
 _MONTHS = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3,
     "march": 3, "apr": 4, "april": 4, "may": 5, "jun": 6,
@@ -43,7 +46,7 @@ _MONTH_PATTERN = "|".join(
     for month in sorted(_MONTHS, key=len, reverse=True)
 )
 _SEMANTIC_RANK_WEIGHT = 0.8
-_MAX_CONTENT_CLAIMS = 64
+_MAX_CONTENT_CLAIMS = 128
 _DATE_RE = re.compile(
     rf"\b(?:(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PATTERN})\.?|({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?)"
     r"(?:,?\s+(\d{4}))?\b",
@@ -155,8 +158,8 @@ class SemanticComparisonModel(ComparisonModel):
         settings = get_settings()
         self.embedding_model = embedding_model or settings.semantic_embedding_model
         self.nli_model = nli_model or settings.semantic_nli_model
-        self._pair_score_cache: dict[tuple[str, str], dict[str, float]] = {}
-        self._official_embedding_cache: dict[str, np.ndarray] = {}
+        self._pair_score_cache: OrderedDict[tuple[str, str], dict[str, float]] = OrderedDict()
+        self._official_embedding_cache: OrderedDict[str, np.ndarray] = OrderedDict()
 
     def _models(self):
         with _MODEL_LOCK:
@@ -190,8 +193,11 @@ class SemanticComparisonModel(ComparisonModel):
     def rank_candidates(self, submission: "Notice", officials: list["Notice"]):
         if not officials:
             return []
-        texts = [self._notice_text(n)[:5000] for n in officials]
-        query = self._notice_text(submission)[:5000]
+        def _slice_for_embed(raw: str) -> str:
+            return (raw[:3500] + "\n" + raw[-1500:]) if len(raw) > 5000 else raw
+
+        texts = [_slice_for_embed(self._notice_text(n)) for n in officials]
+        query = _slice_for_embed(self._notice_text(submission))
         query_vector = self.embed([query])[0]
         semantic_scores = self._official_vectors(officials, texts) @ query_vector
         query_tokens = _tokens(query)
@@ -241,16 +247,18 @@ class SemanticComparisonModel(ComparisonModel):
     def _official_vectors(self, officials: list["Notice"], texts: list[str]) -> np.ndarray:
         keys = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
         with _EMBEDDING_CACHE_LOCK:
+            for key in keys:
+                if key in self._official_embedding_cache:
+                    self._official_embedding_cache.move_to_end(key)
             missing = list(dict.fromkeys(key for key in keys if key not in self._official_embedding_cache))
             if missing:
                 text_by_key = {key: text for key, text in zip(keys, texts)}
                 encoded = self.embed([text_by_key[key] for key in missing])
                 for cache_key, vector in zip(missing, encoded):
                     self._official_embedding_cache[cache_key] = vector
+                    self._official_embedding_cache.move_to_end(cache_key)
                 while len(self._official_embedding_cache) > _MAX_EMBEDDING_CACHE:
-                    self._official_embedding_cache.pop(
-                        next(iter(self._official_embedding_cache))
-                    )
+                    self._official_embedding_cache.popitem(last=False)
             return np.stack([self._official_embedding_cache[key] for key in keys])
 
     def _pair_probabilities(self, premise: str, hypothesis: str) -> dict[str, float]:
@@ -258,6 +266,7 @@ class SemanticComparisonModel(ComparisonModel):
         with _PAIR_CACHE_LOCK:
             cached = self._pair_score_cache.get(key)
             if cached is not None:
+                self._pair_score_cache.move_to_end(key)
                 return cached
         _embedding, cross_encoder = self._models()
         with _MODEL_LOCK:
@@ -271,8 +280,9 @@ class SemanticComparisonModel(ComparisonModel):
         result = {labels[i]: float(scores[i]) for i in range(len(scores))}
         with _PAIR_CACHE_LOCK:
             self._pair_score_cache[key] = result
-            if len(self._pair_score_cache) > 512:
-                self._pair_score_cache.pop(next(iter(self._pair_score_cache)))
+            self._pair_score_cache.move_to_end(key)
+            while len(self._pair_score_cache) > _MAX_PAIR_CACHE:
+                self._pair_score_cache.popitem(last=False)
         return result
 
     def classify(self, premise: str, hypothesis: str):
@@ -301,7 +311,7 @@ class SemanticComparisonModel(ComparisonModel):
         # breaker. This avoids letting an unrelated but lexically similar
         # header override a substantive matching claim.
         flat_order = np.argsort(similarities.reshape(-1))[::-1]
-        pair_count = min(5, len(flat_order))
+        pair_count = min(8, len(flat_order))
         evaluations = []
         for flat_index in flat_order[:pair_count]:
             official_index, forwarded_index = np.unravel_index(
@@ -361,10 +371,20 @@ class SemanticComparisonModel(ComparisonModel):
             None,
         )
 
+        structured_diffs = compare_structured_facts(premise, hypothesis)
         if claim_similarity < 0.30:
             label = "unresolved"
         elif top_nli == "entailment":
-            label = "consistent"
+            if structured_diffs or dates_conflict:
+                if special_relation in {"cancelled", "corrected", "extended"}:
+                    label = special_relation
+                elif update_language and (dates_conflict or official_revision):
+                    label = "superseded"
+                else:
+                    label = "contradictory"
+                confidence = max(confidence, 0.85)
+            else:
+                label = "consistent"
         elif top_nli == "contradiction":
             if special_relation in {"cancelled", "corrected", "extended"}:
                 label = special_relation
@@ -389,6 +409,15 @@ class SemanticComparisonModel(ComparisonModel):
                 f"{sorted(official_dates) if official_dates else 'none'}; forwarded "
                 f"{sorted(forwarded_dates) if forwarded_dates else 'none'}."
             )
+        for diff in structured_diffs[:5]:
+            if diff.summary not in evidence:
+                evidence.append(diff.summary)
+        if official_dates or forwarded_dates:
+            evidence.append(
+                "Dates found: official "
+                f"{sorted(official_dates) if official_dates else 'none'}; forwarded "
+                f"{sorted(forwarded_dates) if forwarded_dates else 'none'}."
+            )
         if update_language and (dates_conflict or official_revision):
             evidence.append("The official notice contains explicit revision or replacement language.")
         rationale = (
@@ -403,8 +432,35 @@ def get_semantic_model() -> SemanticComparisonModel:
     return SemanticComparisonModel()
 
 
-def _tokens(text: str) -> set[str]:
-    return {token for token in re.findall(r"[a-z0-9]+", text.lower()) if len(token) > 2}
+def semantic_model_status() -> dict[str, object]:
+    """Inspect local cache status for the semantic embedding and NLI models without loading them."""
+    settings = get_settings()
+    details: dict[str, object] = {
+        "embedding_model": settings.semantic_embedding_model,
+        "nli_model": settings.semantic_nli_model,
+        "cached": False,
+    }
+    try:
+        from huggingface_hub import snapshot_download
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        def _is_cached(name: str) -> bool:
+            if Path(name).expanduser().is_dir():
+                return True
+            try:
+                snapshot_download(repo_id=name, local_files_only=True)
+                return True
+            except LocalEntryNotFoundError:
+                return False
+
+        emb_ok = _is_cached(settings.semantic_embedding_model)
+        nli_ok = _is_cached(settings.semantic_nli_model)
+        details["embedding_cached"] = emb_ok
+        details["nli_cached"] = nli_ok
+        details["cached"] = emb_ok and nli_ok
+    except Exception as exc:  # noqa: BLE001
+        details["error"] = str(exc)
+    return details
 
 
 def _normalized_title(title: str | None) -> str:

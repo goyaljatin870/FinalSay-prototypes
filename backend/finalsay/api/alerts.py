@@ -119,6 +119,8 @@ def list_follows(
         notice = follow.notice
         if notice.source_key:
             notice = latest_by_key.get((notice.institution_id, notice.source_key), notice)
+        if notice.admin_status != "active" or notice.source_state != "active":
+            continue
         if notice.id in seen_notice_ids:
             continue
         seen_notice_ids.add(notice.id)
@@ -191,15 +193,15 @@ def follow_notice(
 def unfollow_notice(
     notice_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_role("student")),
+    current_user: User = Depends(get_current_user) if False else Depends(require_role("student")),
 ) -> dict[str, bool]:
     target = db.get(Notice, notice_id)
-    if target is None or target.institution_id != current_user.institution_id:
+    if target is None:
         return {"followed": False}
-    if target.source_key:
+    if target.source_key and target.institution_id is not None:
         matching_notice_ids = select(Notice.id).where(
             Notice.kind == "official",
-            Notice.institution_id == current_user.institution_id,
+            Notice.institution_id == target.institution_id,
             Notice.source_key == target.source_key,
         )
         condition = or_(

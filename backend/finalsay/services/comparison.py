@@ -517,9 +517,16 @@ def _dated_schedule_facts(notice: Notice) -> dict[str, set[tuple[int, int, int |
             if adjacent and not metadata_line.match(adjacent)
         )
         lowered = context.casefold()
-        if re.search(r"\b(?:last date|deadline|due date|extended|extension|late fee)\b", lowered):
+        if re.search(
+            r"\b(?:last date|deadline|due date|extended|extension|late fee|fee submission|closing date)\b",
+            lowered,
+        ):
             key = "deadline"
-        elif re.search(r"\b(?:commence|commencing|begins?|starts?|scheduled|will be held|take place)\b", lowered):
+        elif re.search(
+            r"\b(?:commence|commencing|begins?|starts?|scheduled|will be held|take place|"
+            r"examination|exam|test|registration|admission|counselling|counseling|convocation|revaluation)\b",
+            lowered,
+        ):
             key = "event"
         else:
             continue
@@ -533,12 +540,14 @@ def _schedule_date_conflicts(
     left: Notice, right: Notice
 ) -> dict[str, tuple[set[tuple[int, int, int | None]], set[tuple[int, int, int | None]]]]:
     """Return category-specific schedule dates when both notices disagree."""
+    from finalsay.services.fact_diff import dates_conflict
+
     left_facts = _dated_schedule_facts(left)
     right_facts = _dated_schedule_facts(right)
     return {
         key: (left_facts[key], right_facts[key])
         for key in left_facts.keys() & right_facts.keys()
-        if left_facts[key] != right_facts[key]
+        if dates_conflict(list(left_facts[key]), list(right_facts[key]))
     }
 
 
@@ -854,6 +863,9 @@ class ComparisonOutcome:
     suspicious_signals: list[str] = field(default_factory=list)
     missing_elements: list[str] = field(default_factory=list)
     duplicate_submission_id: int | None = None
+    detected_differences: list[dict[str, str]] = field(default_factory=list)
+    model_version: str | None = None
+    limitations: list[str] = field(default_factory=list)
 
 
 def verification_audit_for(
@@ -1108,6 +1120,7 @@ def classify_submission(
             gated = True
         else:
             from finalsay.models_iface.comparison_model import _strip_posted_headers
+            from finalsay.services.fact_diff import compare_structured_facts
 
             sub_body_raw = _strip_posted_headers(submission.redacted_text or "")
             best_source_text = best.redacted_text or ""
@@ -1119,7 +1132,7 @@ def classify_submission(
             best_norm = re.sub(r"\s+", " ", best_body_raw).strip()
             has_contradict_words = bool(re.search(r"\b(cancel|postpon|reschedul|delay|extend|fake|rumou?r)", sub_norm.lower()))
 
-            if sub_norm and best_norm and sub_norm == best_norm and not has_contradict_words:
+            if sub_norm and best_norm and sub_norm == best_norm:
                 label, confidence, rationale = (
                     "consistent",
                     0.99,
@@ -1129,6 +1142,10 @@ def classify_submission(
                 student_verdict = "CONFIRMED"
                 student_summary = "The physical text in your copy matches the readable official notice."
                 evidence.append("Physical match: submitted notice body is identical to the official notice (portal header/posted metadata excluded).")
+                if has_contradict_words:
+                    evidence.append(
+                        "Note: the official notice itself announces a cancellation, postponement, or schedule change; verify the latest version on the institutional portal."
+                    )
             else:
                 detailed = getattr(model, "classify_with_evidence", None)
                 try:
@@ -1150,6 +1167,8 @@ def classify_submission(
                         "could not be loaded. Routed to reviewer without asserting a label.",
                     )
                     evidence.append(str(exc))
+
+        detected_differences: list[dict[str, str]] = []
         if not claim_summary:
             # Confidence gating (GC-4): never force a guess below the threshold.
             gated = confidence < threshold or label == "unresolved"
@@ -1191,6 +1210,29 @@ def classify_submission(
                     gated = True
                     student_verdict = "NEEDS_MANUAL_VERIFICATION"
 
+            if not _has_listing_only_evidence(best):
+                best_source_text = best.redacted_text or ""
+                supplemental = getattr(best, "supplemental_extracted_text", "") or ""
+                if supplemental and len(best_source_text) < len(supplemental):
+                    best_source_text = supplemental
+                structured_diffs = compare_structured_facts(
+                    best_source_text,
+                    submission.redacted_text or "",
+                    official_issuer=best.issuer,
+                    submitted_issuer=submission.issuer,
+                )
+                detected_differences = [diff.as_dict() for diff in structured_diffs]
+                for diff in structured_diffs:
+                    if diff.summary not in evidence:
+                        evidence.append(diff.summary)
+                if structured_diffs and label == "consistent":
+                    label = "contradictory"
+                    confidence = max(confidence, 0.86)
+                    rationale = structured_diffs[0].summary
+                    student_verdict = "CONTRADICTED"
+                    gated = False
+
+        if best is not None:
             sub_ref = _notice_reference_no(submission)
             cand_ref = _notice_reference_no(best)
             if (
@@ -1199,26 +1241,40 @@ def classify_submission(
                 and _normalize_ref_token(sub_ref) != _normalize_ref_token(cand_ref)
             ):
                 ref_msg = f"Reference number mismatch: submitted copy cites '{sub_ref}', official record cites '{cand_ref}'."
-                evidence.append(ref_msg)
-                if label == "consistent":
+                if ref_msg not in evidence:
+                    evidence.append(ref_msg)
+                if not claim_summary and label == "consistent":
                     label = "contradictory"
                     confidence = max(confidence, 0.88)
                     rationale = ref_msg
                     student_verdict = "CONTRADICTED"
                     gated = False
+            elif (
+                sub_ref
+                and not cand_ref
+                and not _has_listing_only_evidence(best)
+                and (submission.redacted_text or "").strip() != (best.redacted_text or "").strip()
+            ):
+                ref_note = (
+                    f"Reference number check: submitted copy cites '{sub_ref}', "
+                    "which does not appear in the matched official notice."
+                )
+                if ref_note not in evidence:
+                    evidence.append(ref_note)
 
-            manipulation_cues = _detect_suspicious_manipulation_cues(
-                submission.redacted_text or ""
-            )
-            if manipulation_cues:
-                for cue in manipulation_cues:
+        manipulation_cues = _detect_suspicious_manipulation_cues(
+            submission.redacted_text or ""
+        )
+        if manipulation_cues:
+            for cue in manipulation_cues:
+                if cue not in evidence:
                     evidence.append(cue)
-                if label == "consistent":
-                    label = "contradictory"
-                    confidence = max(confidence, 0.82)
-                    rationale = manipulation_cues[0]
-                    student_verdict = "CONTRADICTED"
-                    gated = False
+            if not claim_summary and label == "consistent":
+                label = "contradictory"
+                confidence = max(confidence, 0.82)
+                rationale = manipulation_cues[0]
+                student_verdict = "CONTRADICTED"
+                gated = False
 
         if _has_listing_only_evidence(best):
             evidence.append(
@@ -1315,6 +1371,18 @@ def classify_submission(
     edge.student_summary = student_summary
     db.flush()
 
+    limitations: list[str] = []
+    if best is None:
+        limitations.append("No matching official notice was found in the synced institutional corpus.")
+    elif _has_listing_only_evidence(best):
+        limitations.append("The matched official record is a portal listing without retrieved full-document text.")
+    if outcome_model_name == "mock":
+        limitations.append("Evaluated with the deterministic rule-based engine rather than the semantic NLI model.")
+    else:
+        limitations.append("Similarity and NLI scores are model ranking evidence, not calibrated authenticity probabilities.")
+    if gated:
+        limitations.append("Confidence or evidence ambiguity triggered manual reviewer gating.")
+
     return ComparisonOutcome(
         edge=edge,
         candidate=best,
@@ -1332,4 +1400,7 @@ def classify_submission(
         suspicious_signals=suspicious_signals,
         missing_elements=missing_elements,
         duplicate_submission_id=duplicate_submission_id,
+        detected_differences=locals().get("detected_differences", []),
+        model_version=outcome_model_name,
+        limitations=limitations,
     )

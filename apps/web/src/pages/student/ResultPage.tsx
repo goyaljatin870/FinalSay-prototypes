@@ -11,6 +11,27 @@ import { loadResult, saveResult } from '../../api/resultCache'
 import { useNoticeFollows } from '../../hooks/useNoticeFollows'
 import { useAuth } from '../../auth/AuthContext'
 
+// Lightweight word-level diff highlighter for side-by-side notice comparison.
+function computeDiffTokens(officialText: string, submittedText: string): {
+  officialSpans: { text: string; changed: boolean }[]
+  submittedSpans: { text: string; changed: boolean }[]
+} {
+  const oWords = officialText.split(/(\s+)/)
+  const sWords = submittedText.split(/(\s+)/)
+  const oSet = new Set(oWords.map((w) => w.trim().toLowerCase()).filter(Boolean))
+  const sSet = new Set(sWords.map((w) => w.trim().toLowerCase()).filter(Boolean))
+  return {
+    officialSpans: oWords.map((w) => ({
+      text: w,
+      changed: Boolean(w.trim()) && !sSet.has(w.trim().toLowerCase()),
+    })),
+    submittedSpans: sWords.map((w) => ({
+      text: w,
+      changed: Boolean(w.trim()) && !oSet.has(w.trim().toLowerCase()),
+    })),
+  }
+}
+
 // Keep the first screen readable for students; evidence and machine details
 // remain available in collapsed sections for reviewers and technical users.
 export default function ResultPage() {
@@ -231,7 +252,7 @@ export default function ResultPage() {
       }[outcome.student_verdict]
       const documentBody = listingOnlyMatch
         ? 'A related portal listing was found, but FinalSay could not read the official document. Its details need manual checking.'
-        : outcome.label === 'consistent' || exactTextMatch || allComparedSame || !hasDifferentField
+        : outcome.label === 'consistent' || exactTextMatch || allComparedSame
           ? exactTextMatch
             ? 'The text in your copy is the same as the readable official notice.'
             : 'No important difference was found in the readable official notice.'
@@ -291,7 +312,19 @@ export default function ResultPage() {
         : 'neutral'
   const suspiciousSignals = outcome?.suspicious_signals ?? []
   const missingElements = outcome?.missing_elements ?? []
+  const detectedDifferences = outcome?.detected_differences ?? []
   const duplicateSubmissionId = outcome?.duplicate_submission_id ?? null
+  const officialComparisonText = (
+    supplementalExtractions.find((item) => item.extraction_quality === 'extracted' && item.extracted_text.trim())?.extracted_text ||
+    matchedNoticeDetail?.redacted_text ||
+    outcome?.candidate_text ||
+    ''
+  ).trim()
+  const submittedComparisonText = (submission.redacted_text || '').trim()
+  const sideBySideDiff =
+    officialComparisonText && submittedComparisonText
+      ? computeDiffTokens(officialComparisonText.slice(0, 4000), submittedComparisonText.slice(0, 4000))
+      : null
 
   return (
     <div className="stack">
@@ -322,10 +355,18 @@ export default function ResultPage() {
                 <Link to={`/result/${duplicateSubmissionId}`}>View earlier check</Link>
               </div>
             )}
-            <div>
+            <div className="row no-print">
               <button type="button" className="btn-secondary" disabled={rechecking} onClick={() => void recheckSubmission()}>
                 {rechecking ? 'Checking current notices…' : 'Recheck against current notices'}
               </button>
+              <button type="button" className="btn-secondary" onClick={() => window.print()}>
+                Download / Print report (PDF)
+              </button>
+              {user?.role === 'student' && (
+                <Link to="/submit">
+                  <button type="button" className="btn-secondary">Verify another notice</button>
+                </Link>
+              )}
             </div>
           </div>
         ) : (
@@ -377,6 +418,52 @@ export default function ResultPage() {
           <section className="result-differences">
             <p className="eyebrow">YOUR CLAIM</p>
             <blockquote>{submission.redacted_text}</blockquote>
+          </section>
+        )}
+        {detectedDifferences.length > 0 && (
+          <section className="result-differences" aria-label="Detected factual differences">
+            <h3>Detected factual differences</h3>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr><th>Category</th><th>Official notice</th><th>Your copy</th><th>Finding</th></tr>
+                </thead>
+                <tbody>
+                  {detectedDifferences.map((diff, index) => (
+                    <tr key={`${diff.category}-${index}`}>
+                      <th>{diff.label}</th>
+                      <td>{diff.official}</td>
+                      <td>{diff.submitted}</td>
+                      <td>{diff.summary}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+        {sideBySideDiff && !isTypedClaim && (
+          <section className="result-differences" aria-label="Side-by-side text comparison">
+            <h3>Side-by-side text comparison</h3>
+            <p className="muted">Words differing between the official record and your submitted copy are highlighted.</p>
+            <div className="diff-grid">
+              <div>
+                <p className="eyebrow">Official notice</p>
+                <div className="diff-pane">
+                  {sideBySideDiff.officialSpans.map((tok, i) =>
+                    tok.changed ? <span key={i} className="diff-mark-removed">{tok.text}</span> : <span key={i}>{tok.text}</span>
+                  )}
+                </div>
+              </div>
+              <div>
+                <p className="eyebrow">Your submitted notice</p>
+                <div className="diff-pane">
+                  {sideBySideDiff.submittedSpans.map((tok, i) =>
+                    tok.changed ? <span key={i} className="diff-mark-added">{tok.text}</span> : <span key={i}>{tok.text}</span>
+                  )}
+                </div>
+              </div>
+            </div>
           </section>
         )}
         {matchedCandidate && !isTypedClaim && (
@@ -441,7 +528,15 @@ export default function ResultPage() {
         ) : outcome?.confidence != null && outcome.model !== 'claim-manual-review' ? (
           <p className="muted">Technical model score: {outcome.confidence.toFixed(3)} (not a probability).</p>
         ) : null}
-        <p className="muted">Comparison model: {outcome?.model || 'not available'}</p>
+        <p className="muted">Comparison model: {outcome?.model_version || outcome?.model || 'not available'}</p>
+        {outcome?.submitted_at && <p className="muted">Submitted at: {new Date(outcome.submitted_at).toLocaleString()}</p>}
+        {outcome?.verified_at && <p className="muted">Verified at: {new Date(outcome.verified_at).toLocaleString()}</p>}
+        {outcome?.limitations && outcome.limitations.length > 0 && (
+          <div>
+            <strong>Limitations &amp; uncertainty</strong>
+            <ul>{outcome.limitations.map((lim, idx) => <li key={idx}>{lim}</li>)}</ul>
+          </div>
+        )}
       </details>
 
       <details className="card result-details">

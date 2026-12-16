@@ -147,6 +147,20 @@ export interface CandidateOut {
   semantic_similarity?: number | null
 }
 
+export interface DetectedDifference {
+  category: string
+  label: string
+  official: string
+  submitted: string
+  summary: string
+}
+
+export interface ExtractPreviewResponse {
+  extracted_text: string
+  extraction_method: string
+  character_count: number
+}
+
 export interface ComparisonResponse {
   submission_id: number
   candidate_id: number | null
@@ -178,6 +192,11 @@ export interface ComparisonResponse {
   suspicious_signals?: string[]
   missing_elements?: string[]
   duplicate_submission_id?: number | null
+  detected_differences?: DetectedDifference[]
+  model_version?: string | null
+  submitted_at?: string | null
+  verified_at?: string | null
+  limitations?: string[]
 }
 
 export interface VerifyResponse {
@@ -381,6 +400,22 @@ export interface AdminStats {
   active_sources: number
   poll_enabled_sources: number
   total_merkle_roots: number
+  consistent_submissions?: number
+  suspicious_submissions?: number
+  unresolved_submissions?: number
+}
+
+export interface AdminActivitySubmission {
+  id: number
+  title: string | null
+  institution_id: number | null
+  label: string | null
+  status: string | null
+  created_at: string | null
+}
+
+export interface AdminActivityResponse {
+  recent_submissions: AdminActivitySubmission[]
 }
 
 export interface AdminUser {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import os
 import sys
 from threading import Event
 import time
@@ -31,9 +32,9 @@ from finalsay.api import notices as notices_api
 from finalsay.api import provenance as provenance_api
 from finalsay.api import reviewer as reviewer_api
 from finalsay.config import get_settings
-from finalsay.db import Base, engine, get_db
+from finalsay.db import engine, get_db
 from finalsay.logging_conf import configure_logging
-from finalsay.migrations import run_migrations
+from finalsay.migrations import initialize_database
 from finalsay.schemas import HealthResponse
 
 # Import models so their tables register on Base.metadata before create_all.
@@ -78,7 +79,15 @@ def create_app() -> FastAPI:
             if worker is not None:
                 worker.join(timeout=2)
 
-    app = FastAPI(title="FinalSay", version=__version__, lifespan=lifespan)
+    docs_enabled = settings.environment != "production" or settings.debug
+    app = FastAPI(
+        title="FinalSay",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
 
     @app.middleware("http")
     async def request_logging_middleware(request: Request, call_next):
@@ -127,9 +136,9 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Create tables on startup (fine for SQLite demo; Postgres uses same models).
-    Base.metadata.create_all(bind=engine)
-    run_migrations(engine)
+    # Create tables & run forward migrations once unless entrypoint already ran them under lock.
+    if os.environ.get("FINALSAY_SKIP_STARTUP_MIGRATIONS") != "1":
+        initialize_database(engine)
 
     from finalsay.db import SessionLocal
     from finalsay.auth import hash_password
@@ -214,6 +223,52 @@ def create_app() -> FastAPI:
             logger.warning("Readiness check failed: %s", exc)
             return JSONResponse(status_code=503, content={"status": "unavailable"})
         return HealthResponse(status="ok")
+
+    @app.get("/api/health/ml", tags=["health"])
+    def health_ml() -> dict[str, object]:
+        """Report configured comparison model & whether semantic weights are warm/cached locally."""
+        model_name = settings.comparison_model
+        loaded = False
+        available = True
+        detail = f"Configured model '{model_name}'."
+        if model_name == "semantic":
+            try:
+                from finalsay.models_iface.semantic_model import semantic_model_status
+
+                return semantic_model_status()
+            except Exception as exc:  # noqa: BLE001
+                available = False
+                detail = f"Semantic model unavailable ({type(exc).__name__})."
+        return {
+            "status": "ok" if available else "unavailable",
+            "model": model_name,
+            "loaded": loaded,
+            "available": available,
+            "detail": detail,
+        }
+
+    @app.get("/api/health/details", tags=["health"])
+    def health_details(db: Session = Depends(get_db)) -> dict[str, object]:
+        """Non-sensitive service status across database, ML engine, OCR, anchor, and scheduler."""
+        from finalsay.services.extraction import _tesseract_available
+        from finalsay.services.scrape_runtime import is_scrape_running
+
+        db_ok = True
+        try:
+            db.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            db_ok = False
+        ml_info = health_ml()
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "environment": settings.environment,
+            "database": "ok" if db_ok else "unavailable",
+            "ml": ml_info,
+            "ocr_tesseract_available": _tesseract_available(),
+            "anchor_mode": settings.anchor,
+            "scheduler_enabled": bool(settings.enable_background_scheduler and settings.scrape_interval_seconds > 0),
+            "scrape_running": is_scrape_running(),
+        }
 
     app.include_router(auth_api.router)
     app.include_router(alerts_api.router)

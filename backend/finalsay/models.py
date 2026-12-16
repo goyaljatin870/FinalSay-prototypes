@@ -213,6 +213,8 @@ class Notice(Base):
             "id",
         ),
         Index("ix_notice_kind", "kind"),
+        Index("ix_notice_submitted_by", "submitted_by"),
+        Index("ix_notice_previous_version_id", "previous_version_id"),
         Index(
             "uq_notice_current_official_source_key",
             "institution_id",
@@ -298,6 +300,8 @@ class NoticeField(Base):
 
     notice: Mapped["Notice"] = relationship(back_populates="fields")
 
+    __table_args__ = (Index("ix_notice_field_notice_id", "notice_id"),)
+
 
 class NoticeDocumentExtraction(Base):
     """Redacted source-document text stored without rewriting a notice version."""
@@ -343,7 +347,11 @@ class RelationEdge(Base):
     status: Mapped[str] = mapped_column(String(20), default="auto", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
-    __table_args__ = (Index("ix_relation_edge_status", "status"),)
+    __table_args__ = (
+        Index("ix_relation_edge_status", "status"),
+        Index("ix_relation_edge_src_notice", "src_notice_id"),
+        Index("ix_relation_edge_dst_notice", "dst_notice_id"),
+    )
 
 
 class MerkleRoot(Base):
@@ -367,6 +375,8 @@ class MerkleRoot(Base):
     anchor_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
 
+    __table_args__ = (Index("ix_merkle_root_day_hash", "day", "root_hash"),)
+
 
 class MerkleProof(Base):
     __tablename__ = "merkle_proof"
@@ -377,7 +387,10 @@ class MerkleProof(Base):
     proof_json: Mapped[str] = mapped_column(Text, nullable=False)
     leaf_index: Mapped[int] = mapped_column(Integer, nullable=False)
 
-    __table_args__ = (Index("ix_merkle_proof_notice_id", "notice_id"),)
+    __table_args__ = (
+        Index("ix_merkle_proof_notice_id", "notice_id"),
+        Index("ix_merkle_proof_root_id", "root_id"),
+    )
 
 
 class AnchorBlock(Base):
@@ -386,7 +399,7 @@ class AnchorBlock(Base):
     __tablename__ = "anchor_block"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    index: Mapped[int] = mapped_column(Integer, nullable=False)
+    index: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
     prev_hash: Mapped[str | None] = mapped_column(String(64))
     data_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     this_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -436,6 +449,25 @@ class ReviewCase(Base):
     resolved_by: Mapped[int | None] = mapped_column(ForeignKey("user.id"))
     resolved_label: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("ix_review_case_edge_id", "edge_id"),
+        Index("ix_review_case_status", "status"),
+    )
+
+
+class AuthRateLimitEvent(Base):
+    """Shared sliding-window rate-limit timestamps for multi-replica PostgreSQL deployments."""
+
+    __tablename__ = "auth_rate_limit_event"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bucket_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, nullable=False)
+
+    __table_args__ = (
+        Index("ix_auth_rate_limit_bucket_time", "bucket_key", "created_at"),
+    )
 
 
 class BenchmarkPair(Base):

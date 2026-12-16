@@ -58,7 +58,7 @@ def grant_membership(
     if user.role != "issuer":
         raise HTTPException(status_code=422, detail="account must have the issuer role")
     institution = db.get(Institution, payload.institution_id)
-    if institution is None or not institution.active:
+    if institution is None or not institution.active or institution.scrape_type == "fixture":
         raise HTTPException(status_code=404, detail="active institution not found")
 
     grant = db.scalar(

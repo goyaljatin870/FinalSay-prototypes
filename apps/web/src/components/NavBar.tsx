@@ -36,6 +36,11 @@ export default function NavBar() {
   const [campusBusy, setCampusBusy] = useState(false)
   const [campusError, setCampusError] = useState('')
   const [unreadAlerts, setUnreadAlerts] = useState(0)
+  const [navOpen, setNavOpen] = useState(false)
+
+  useEffect(() => {
+    setNavOpen(false)
+  }, [location.pathname])
 
   useEffect(() => {
     setCampusError('')
@@ -86,13 +91,25 @@ export default function NavBar() {
 
   return (
     <header className="navbar">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <div className="nav-inner">
         <Link to="/" className="brand">
           <span className="brand-mark" aria-hidden="true">F</span>
           <span className="brand-wordmark">FinalSay</span>
           <span className="brand-caption">Notice intelligence</span>
         </Link>
-        <nav className="nav-links">
+        {user && (
+          <button
+            type="button"
+            className="nav-toggle"
+            aria-expanded={navOpen}
+            aria-controls="primary-nav"
+            onClick={() => setNavOpen((prev) => !prev)}
+          >
+            {navOpen ? 'Close menu' : 'Menu'}
+          </button>
+        )}
+        <nav id="primary-nav" aria-label="Primary" className={`nav-links${navOpen ? '' : ' is-collapsed'}`}>
           {user &&
             NAV.filter((item) => item.roles.includes(user.role)).map((item) => (
               <NavLink key={item.to} to={item.to} className="nav-link">

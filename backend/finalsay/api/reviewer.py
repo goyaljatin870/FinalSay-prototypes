@@ -456,6 +456,7 @@ def compute_benchmark_kappa(db: Session) -> KappaResponse:
         .join(User, User.id == BenchmarkCompletion.user_id)
         .where(
             User.role == "reviewer",
+            User.active.is_(True),
             BenchmarkCompletion.pair_count == len(pairs),
             BenchmarkCompletion.pair_fingerprint == fingerprint,
         )

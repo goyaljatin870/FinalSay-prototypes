@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { api, errorMessage, warmBackend } from '../api/client'
 
 export default function ResetPasswordPage() {
+  const location = useLocation()
   const [searchParams] = useSearchParams()
   const initialToken = searchParams.get('token') ?? ''
+  const isResetView = location.pathname === '/reset-password' || Boolean(initialToken)
   const [email, setEmail] = useState('')
   const [token, setToken] = useState(initialToken)
   const [newPassword, setNewPassword] = useState('')
@@ -46,8 +48,8 @@ export default function ResetPasswordPage() {
       setError('Enter the password reset token.')
       return
     }
-    if (newPassword.length < 6 || !newPassword.trim()) {
-      setError('New password must be at least 6 non-whitespace characters.')
+    if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      setError('New password must be at least 8 characters and include letters and numbers.')
       return
     }
     if (newPassword !== confirmPassword) {
@@ -74,74 +76,85 @@ export default function ResetPasswordPage() {
   }
 
   return (
-    <div className="narrow">
-      <section className="card">
-        <h1>Reset password</h1>
-        <p className="muted">
-          Request a single-use password reset token or apply an existing token below.
-        </p>
-        <form onSubmit={(ev) => void requestReset(ev)}>
-          <label>
-            Registered email
-            <input
-              type="email"
-              value={email}
-              onChange={(ev) => setEmail(ev.target.value)}
-              autoComplete="email"
-              required
-            />
-          </label>
-          <button type="submit" disabled={busy !== null}>
-            {busy === 'request' ? 'Requesting…' : 'Request reset'}
-          </button>
-        </form>
-        {requestMsg && <p className="banner banner-ok" role="status">{requestMsg}</p>}
-      </section>
-
-      <section className="card">
-        <h2>Apply reset token</h2>
-        <form onSubmit={(ev) => void submitReset(ev)}>
-          <label>
-            Reset token
-            <input
-              value={token}
-              onChange={(ev) => setToken(ev.target.value)}
-              placeholder="Paste reset token"
-              required
-            />
-          </label>
-          <label>
-            New password (min 8 characters, letters & numbers)
-            <input
-              type="password"
-              value={newPassword}
-              minLength={8}
-              onChange={(ev) => setNewPassword(ev.target.value)}
-              autoComplete="new-password"
-              required
-            />
-          </label>
-          <label>
-            Confirm new password
-            <input
-              type="password"
-              value={confirmPassword}
-              minLength={6}
-              onChange={(ev) => setConfirmPassword(ev.target.value)}
-              autoComplete="new-password"
-              required
-            />
-          </label>
-          <button type="submit" disabled={busy !== null}>
-            {busy === 'reset' ? 'Updating…' : 'Set new password'}
-          </button>
-        </form>
-        {resetMsg && <p className="banner banner-ok" role="status">{resetMsg}</p>}
-        {error && <p className="error" role="alert">{error}</p>}
-        <p className="muted">
-          Back to <Link to="/login">Log in</Link>
-        </p>
-      </section>
+    <div className="narrow stack">
+      {!isResetView ? (
+        <section className="card">
+          <h1>Reset password</h1>
+          <p className="muted">
+            Enter your registered email to receive a single-use password reset link.
+          </p>
+          <form onSubmit={(ev) => void requestReset(ev)}>
+            <label>
+              Registered email
+              <input
+                type="email"
+                value={email}
+                onChange={(ev) => setEmail(ev.target.value)}
+                autoComplete="email"
+                required
+              />
+            </label>
+            <button type="submit" disabled={busy !== null}>
+              {busy === 'request' ? 'Requesting…' : 'Request reset'}
+            </button>
+          </form>
+          {requestMsg && <p className="banner banner-ok" role="status">{requestMsg}</p>}
+          {error && <p className="error" role="alert">{error}</p>}
+          <p className="muted">
+            Already have a reset token? <Link to="/reset-password">Apply reset token</Link> ·{' '}
+            <Link to="/login">Log in</Link>
+          </p>
+        </section>
+      ) : (
+        <section className="card">
+          <h1>Reset password</h1>
+          <p className="muted">
+            Paste your single-use reset token and choose a new password.
+          </p>
+          <form onSubmit={(ev) => void submitReset(ev)}>
+            <label>
+              Reset token
+              <input
+                value={token}
+                onChange={(ev) => setToken(ev.target.value)}
+                placeholder="Paste reset token"
+                required
+              />
+            </label>
+            <label>
+              New password (min 8 characters, letters &amp; numbers)
+              <input
+                type="password"
+                value={newPassword}
+                minLength={8}
+                onChange={(ev) => setNewPassword(ev.target.value)}
+                autoComplete="new-password"
+                required
+              />
+            </label>
+            <label>
+              Confirm new password
+              <input
+                type="password"
+                value={confirmPassword}
+                minLength={8}
+                onChange={(ev) => setConfirmPassword(ev.target.value)}
+                autoComplete="new-password"
+                required
+              />
+            </label>
+            <button type="submit" disabled={busy !== null}>
+              {busy === 'reset' ? 'Updating…' : 'Set new password'}
+            </button>
+          </form>
+          {resetMsg && <p className="banner banner-ok" role="status">{resetMsg}</p>}
+          {error && <p className="error" role="alert">{error}</p>}
+          <p className="muted">
+            Need a new token? <Link to="/forgot-password">Request reset</Link> ·{' '}
+            <Link to="/login">Log in</Link>
+          </p>
+        </section>
+      )}
     </div>
   )
 }

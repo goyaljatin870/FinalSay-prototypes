@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, errorMessage } from '../../api/client'
-import type { AdminStats } from '../../api/types'
+import type { AdminActivityResponse, AdminActivitySubmission, AdminStats } from '../../api/types'
 
 export default function AdminDashboardPage() {
   const [stats, setStats] = useState<AdminStats | null>(null)
+  const [activity, setActivity] = useState<AdminActivitySubmission[]>([])
   const [dbReady, setDbReady] = useState<'checking' | 'ok' | 'unavailable'>('checking')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -13,11 +14,15 @@ export default function AdminDashboardPage() {
     setLoading(true)
     setError('')
     try {
-      const [statsRes, readyRes] = await Promise.all([
+      const [statsRes, readyRes, activityRes] = await Promise.all([
         api.get<AdminStats>('/admin/stats'),
         api.get<{ status: string }>('/health/ready'),
+        api.get<AdminActivityResponse>('/admin/activity').catch(() => ({
+          data: { recent_submissions: [] as AdminActivitySubmission[] },
+        })),
       ])
       setStats(statsRes.data)
+      setActivity(activityRes.data.recent_submissions ?? [])
       setDbReady(readyRes.data.status === 'ok' ? 'ok' : 'unavailable')
     } catch (err) {
       setError(errorMessage(err))
@@ -48,6 +53,18 @@ export default function AdminDashboardPage() {
 
       {error && <p className="error" role="alert">{error}</p>}
 
+      {loading && !stats && (
+        <section className="feed-stats" aria-label="Loading statistics" role="status">
+          {[1, 2, 3, 4].map((item) => (
+            <div key={item} className="feed-stat">
+              <div className="skeleton" style={{ width: '55%' }} />
+              <div className="skeleton" style={{ width: '35%', height: '28px', marginTop: '8px' }} />
+              <div className="skeleton" style={{ width: '80%', marginTop: '8px' }} />
+            </div>
+          ))}
+        </section>
+      )}
+
       {stats && (
         <section className="feed-stats" aria-label="System statistics">
           <div className="feed-stat">
@@ -65,7 +82,9 @@ export default function AdminDashboardPage() {
           <div className="feed-stat">
             <span>Student checks</span>
             <strong>{stats.total_submissions.toLocaleString()}</strong>
-            <small>{stats.open_review_cases.toLocaleString()} open reviewer queue cases</small>
+            <small>
+              {(stats.consistent_submissions ?? 0).toLocaleString()} consistent · {(stats.suspicious_submissions ?? 0).toLocaleString()} modified/conflicting · {stats.open_review_cases.toLocaleString()} open queue
+            </small>
           </div>
           <div className="feed-stat">
             <span>Official sources</span>
@@ -73,6 +92,40 @@ export default function AdminDashboardPage() {
             <small>
               {stats.poll_enabled_sources.toLocaleString()} polling · {stats.total_merkle_roots.toLocaleString()} integrity roots · DB {dbReady}
             </small>
+          </div>
+        </section>
+      )}
+
+      {activity.length > 0 && (
+        <section className="card">
+          <h2>Recent verification activity</h2>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Submission</th>
+                  <th>Institution</th>
+                  <th>Verdict</th>
+                  <th>Status</th>
+                  <th>Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activity.map((item) => (
+                  <tr key={item.id}>
+                    <td>
+                      <Link to={`/result/${item.id}`}>
+                        {item.title || `Submission #${item.id}`}
+                      </Link>
+                    </td>
+                    <td>{item.institution_id ? `Institution #${item.institution_id}` : '—'}</td>
+                    <td>{(item.label || 'pending').replace(/_/g, ' ')}</td>
+                    <td>{item.status || '—'}</td>
+                    <td>{item.created_at ? new Date(item.created_at).toLocaleString() : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </section>
       )}

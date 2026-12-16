@@ -44,14 +44,17 @@ def upload_submission_artifact(
     if settings.offline or not conn_str:
         return None
 
+    normalized_ct = content_type.split(";", 1)[0].strip().lower()
     ext = {
+        "text/plain": "txt",
+        "application/json": "json",
         "application/pdf": "pdf",
         "image/png": "png",
         "image/jpeg": "jpg",
         "image/jpg": "jpg",
         "image/gif": "gif",
         "image/webp": "webp",
-    }.get(content_type.lower(), "bin")
+    }.get(normalized_ct, "bin")
     blob_name = f"submissions/{submission_id}/{sha256_hex}.{ext}"
 
     try:

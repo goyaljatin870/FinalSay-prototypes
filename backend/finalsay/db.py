@@ -25,6 +25,9 @@ def _make_engine(database_url: str):
         connect_args["timeout"] = 30.0
     else:
         engine_kwargs["pool_pre_ping"] = True
+        engine_kwargs["pool_size"] = 10
+        engine_kwargs["max_overflow"] = 20
+        engine_kwargs["pool_recycle"] = 1800
         parsed = urlsplit(database_url)
         host = (parsed.hostname or "").lower()
         query_lower = parsed.query.lower()

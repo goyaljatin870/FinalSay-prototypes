@@ -252,12 +252,13 @@ def bulk_review_notices(
     if not notices:
         raise HTTPException(status_code=404, detail="no matching official notices found")
     now = datetime.now(timezone.utc)
+    note_set = "note" in payload.model_fields_set
     note_val = payload.note.strip() if payload.note else None
     updated = 0
     for notice in notices:
         prev = notice.admin_status
         notice.admin_status = payload.status
-        if note_val is not None:
+        if note_set:
             notice.admin_review_note = note_val
         notice.admin_reviewed_at = now
         notice.admin_reviewed_by = current_user.id
@@ -275,7 +276,11 @@ def import_offline_official_corpus(
     """Idempotently load bundled offline official notices without modifying existing rows or users."""
     from finalsay.services.restore_seed import import_official_corpus
 
-    return import_official_corpus(db)
+    result = import_official_corpus(db)
+    if result.get("inserted", 0) > 0:
+        provenance.build_all_missing_roots(db)
+        db.commit()
+    return result
 
 
 @router.delete("/{notice_id}")
@@ -314,6 +319,10 @@ def delete_admin_notice(
             status_code=status.HTTP_409_CONFLICT,
             detail="Notice is referenced by comparison audit edges, versions, or Merkle provenance; archive or reject it instead.",
         )
+    if notice.is_current and notice.previous_version_id is not None:
+        prev_notice = db.get(Notice, notice.previous_version_id)
+        if prev_notice is not None:
+            prev_notice.is_current = True
     db.query(NoticeFollow).filter(NoticeFollow.notice_id == notice_id).delete()
     db.query(StudentNotification).filter(
         or_(

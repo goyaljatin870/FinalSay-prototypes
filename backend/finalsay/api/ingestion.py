@@ -21,6 +21,7 @@ from PIL import Image, UnidentifiedImageError
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -33,7 +34,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from finalsay.auth import get_current_user, require_role
+from finalsay.auth import enforce_heavy_rate_limit, get_current_user, require_role
 from finalsay.config import get_settings
 from finalsay.db import get_db
 from finalsay.models import (
@@ -42,6 +43,7 @@ from finalsay.models import (
     Institution,
     IssuerMembership,
     Notice,
+    NoticeDocumentExtraction,
     RelationEdge,
     ReviewCase,
     ScrapeProgress,
@@ -51,6 +53,7 @@ from finalsay.models import (
 )
 from finalsay.schemas import (
     ComparisonResponse,
+    ExtractPreviewResponse,
     FetchResponse,
     InstitutionCreate,
     InstitutionOut,
@@ -59,8 +62,7 @@ from finalsay.schemas import (
     ScrapeScheduleUpdate,
     ScrapeRunOut,
 )
-from finalsay.services import comparison
-from finalsay.services import ingestion
+from finalsay.services import comparison, extraction, ingestion
 from finalsay.services.extraction import InvalidDocumentError, OcrUnavailable
 
 router = APIRouter(prefix="/api/ingest", tags=["ingestion"])
@@ -129,11 +131,101 @@ def _schedule_state(db: Session) -> ScrapeScheduleState:
     return state
 
 
+_ALLOWED_PILLOW_FORMATS = {"PNG", "JPEG", "GIF", "WEBP"}
+
+
+def _parse_upload_document(file: UploadFile) -> tuple[bytes | None, bytes | None, str]:
+    """Read, size-cap, extension-validate, and magic-check an uploaded PDF/image."""
+    data = file.file.read(MAX_SUBMISSION_UPLOAD_BYTES + 1)
+    if len(data) > MAX_SUBMISSION_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Uploaded file exceeds the 20 MB limit.",
+        )
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    safe_filename = _validate_upload_filename(file.filename, content_type)
+    filename_lower = safe_filename.lower()
+    generic_mime = content_type in {"", "application/octet-stream"}
+    if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
+        if not data.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Uploaded file does not appear to be a valid PDF document.",
+            )
+        return data, None, "application/pdf"
+    if content_type in _IMAGE_TYPES or (
+        generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+    ):
+        try:
+            if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > 40_000_000:
+                Image.MAX_IMAGE_PIXELS = 40_000_000
+            with Image.open(io.BytesIO(data)) as img:
+                img_format = (img.format or "").upper()
+                if img_format not in _ALLOWED_PILLOW_FORMATS:
+                    raise HTTPException(
+                        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                        detail="Unsupported image format; upload PNG, JPEG, GIF, or WEBP.",
+                    )
+                img.verify()
+        except HTTPException:
+            raise
+        except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Uploaded file is not a valid image document.",
+            ) from exc
+        normalized_mime = content_type if content_type in _IMAGE_TYPES else f"image/{img_format.lower()}"
+        return None, data, normalized_mime
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail="Unsupported file type; upload a PDF or image, or paste text.",
+    )
+
+
+@router.post(
+    "/extract-preview",
+    response_model=ExtractPreviewResponse,
+    dependencies=[Depends(enforce_heavy_rate_limit)],
+)
+def extract_preview(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_role("student", "admin")),
+) -> ExtractPreviewResponse:
+    """Run text extraction/OCR + GC-5 redaction for preview/editing without saving to DB."""
+    _ = current_user
+    pdf_bytes, image_bytes, _mime = _parse_upload_document(file)
+    try:
+        res = extraction.extract(pdf_bytes=pdf_bytes, image_bytes=image_bytes)
+    except OcrUnavailable as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
+    except (InvalidDocumentError, OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc) or "Could not read text from the uploaded document.",
+        ) from exc
+    cleaned = (res.redacted_text or "").strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="No readable text was extracted from this document. Try a clearer image or paste text directly.",
+        )
+    return ExtractPreviewResponse(
+        redacted_text=cleaned,
+        fields={k: v[0] for k, v in res.fields.items() if v and v[0]},
+        char_count=len(cleaned),
+        source_mode="pdf" if pdf_bytes is not None else "ocr_image",
+    )
+
+
 # Submitting a notice for verification is a Student action in the scope note.
 # We gate it to ``student`` (the primary actor) plus ``admin`` (operational
 # override / demo convenience) rather than any authenticated role, keeping the
 # per-actor route model consistent. Reviewers and issuers have their own routes.
-@router.post("/submit", response_model=ComparisonResponse)
+@router.post(
+    "/submit",
+    response_model=ComparisonResponse,
+    dependencies=[Depends(enforce_heavy_rate_limit)],
+)
 def submit(
     text: str | None = Form(default=None),
     institution_id: int | None = Form(default=None),
@@ -147,6 +239,11 @@ def submit(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Provide either a file (pdf/image) or pasted text.",
+        )
+    if file is not None and has_text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Submit either pasted notice text or an uploaded file, not both.",
         )
     if text is not None and len(text) > 100_000:
         raise HTTPException(
@@ -213,45 +310,7 @@ def submit(
     image_bytes: bytes | None = None
 
     if file is not None:
-        # Read at most one byte beyond the cap. UploadFile is backed by a
-        # spooled temporary file, but an unbounded read would still copy an
-        # arbitrarily large upload into application memory.
-        data = file.file.read(MAX_SUBMISSION_UPLOAD_BYTES + 1)
-        if len(data) > MAX_SUBMISSION_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Uploaded file exceeds the 20 MB limit.",
-            )
-        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-        safe_filename = _validate_upload_filename(file.filename, content_type)
-        filename_lower = safe_filename.lower()
-        generic_mime = content_type in {"", "application/octet-stream"}
-        if content_type in _PDF_TYPES or (generic_mime and filename_lower.endswith(".pdf")):
-            if not data.lstrip().startswith(b"%PDF-"):
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Uploaded file does not appear to be a valid PDF document.",
-                )
-            pdf_bytes = data
-        elif content_type in _IMAGE_TYPES or (
-            generic_mime and filename_lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
-        ):
-            try:
-                if Image.MAX_IMAGE_PIXELS is None or Image.MAX_IMAGE_PIXELS > 40_000_000:
-                    Image.MAX_IMAGE_PIXELS = 40_000_000
-                with Image.open(io.BytesIO(data)) as img:
-                    img.verify()
-            except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Uploaded file is not a valid image document.",
-                ) from exc
-            image_bytes = data
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Unsupported file type; upload a PDF or image, or paste text.",
-            )
+        pdf_bytes, image_bytes, _upload_mime = _parse_upload_document(file)
     try:
         submission = ingestion.create_submission(
             db,
@@ -273,23 +332,24 @@ def submit(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
+            detail=str(exc) or "Uploaded document could not be processed.",
         ) from exc
     except Exception:
         db.rollback()
         raise
 
-    if file is not None and (pdf_bytes is not None or image_bytes is not None):
+    # Archive ONLY the GC-5 redacted UTF-8 text artifact in Azure Blob Storage,
+    # never raw uploaded documents that may contain unredacted PII.
+    if file is not None and (pdf_bytes is not None or image_bytes is not None) and submission.redacted_text:
         from finalsay.services.azure_storage import upload_submission_artifact
 
-        blob_payload = pdf_bytes if pdf_bytes is not None else image_bytes
-        if blob_payload is not None:
-            upload_submission_artifact(
-                submission_id=submission.id,
-                sha256_hex=hashlib.sha256(blob_payload).hexdigest(),
-                content_type=(file.content_type or "application/octet-stream").split(";", 1)[0].strip(),
-                payload=blob_payload,
-            )
+        redacted_bytes = submission.redacted_text.encode("utf-8")
+        upload_submission_artifact(
+            submission_id=submission.id,
+            sha256_hex=submission.sha256 or hashlib.sha256(redacted_bytes).hexdigest(),
+            content_type="text/plain; charset=utf-8",
+            payload=redacted_bytes,
+        )
 
     from finalsay.api.comparison import build_comparison_response
 
@@ -323,6 +383,13 @@ def get_submission_result(
     candidate = db.get(Notice, edge.dst_notice_id)
     if candidate is not None and candidate.id == submission.id:
         candidate = None
+    if candidate is not None:
+        supplemental = db.scalars(
+            select(NoticeDocumentExtraction.extracted_text)
+            .where(NoticeDocumentExtraction.notice_id == candidate.id)
+            .order_by(NoticeDocumentExtraction.extracted_at.desc())
+        ).all()
+        candidate.supplemental_extracted_text = "\n\n".join(t for t in supplemental if t) or None
     review_case = db.scalar(
         select(ReviewCase)
         .where(ReviewCase.edge_id == edge.id)
@@ -506,7 +573,9 @@ def set_scrape_schedule(
 @router.post("/cron")
 def trigger_scheduled_cron_poll(
     request: Request,
+    background_tasks: BackgroundTasks,
     force: bool = False,
+    wait: bool = True,
     db: Session = Depends(get_db),
 ) -> dict:
     """Run one due scheduled poll synchronously for external cron triggers (e.g. GitHub Actions)."""
@@ -550,10 +619,86 @@ def trigger_scheduled_cron_poll(
         return {"status": "paused", "interval_seconds": 0}
     effective_interval = interval if interval > 0 else 3600
 
-    from finalsay.services.scrape_runtime import run_scheduled_poll_cycle
+    from finalsay.services.scrape_runtime import is_scrape_running, run_scheduled_poll_cycle
 
     app_logger = getattr(request.app.state, "scrape_logger", logger)
-    return run_scheduled_poll_cycle(effective_interval, app_logger, force=force)
+    if not wait:
+        if is_scrape_running():
+            return {"status": "busy", "interval_seconds": effective_interval}
+        background_tasks.add_task(
+            run_scheduled_poll_cycle,
+            effective_interval,
+            app_logger,
+            force=force,
+        )
+        return {"status": "accepted", "interval_seconds": effective_interval}
+    try:
+        return run_scheduled_poll_cycle(effective_interval, app_logger, force=force)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Cron poll cycle failed cleanly: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Scheduled source poll could not run right now.",
+        ) from exc
+
+
+def build_institution_outputs(db: Session, sources: list[Institution]) -> list[dict]:
+    quality_rows = db.execute(
+        select(
+            Notice.institution_id,
+            Notice.extraction_quality,
+            func.count(),
+            func.max(Notice.created_at),
+        )
+        .where(
+            Notice.kind == "official",
+            Notice.is_current.is_(True),
+            Notice.institution_id.is_not(None),
+        )
+        .group_by(Notice.institution_id, Notice.extraction_quality)
+    ).all()
+    quality_counts: dict[int, dict[str, int]] = {}
+    latest_notice_dates: dict[int, object] = {}
+    for inst_id, quality, count, max_created_at in quality_rows:
+        counts = quality_counts.setdefault(inst_id, {})
+        counts[quality or "unknown"] = int(count)
+        if max_created_at is not None:
+            previous = latest_notice_dates.get(inst_id)
+            if previous is None or max_created_at > previous:
+                latest_notice_dates[inst_id] = max_created_at
+
+    source_ids = [source.id for source in sources]
+    progress_map: dict[int, ScrapeProgress] = {}
+    latest_success_map: dict[int, ScrapeRun] = {}
+    if source_ids:
+        for row in db.scalars(
+            select(ScrapeProgress).where(ScrapeProgress.institution_id.in_(source_ids))
+        ):
+            progress_map[row.institution_id] = row
+        for run in db.scalars(
+            select(ScrapeRun)
+            .where(
+                ScrapeRun.institution_id.in_(source_ids),
+                ScrapeRun.status.in_(("ok", "partial")),
+                ScrapeRun.completed_at.is_not(None),
+            )
+            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
+        ):
+            if run.institution_id not in latest_success_map:
+                latest_success_map[run.institution_id] = run
+
+    return [
+        _institution_out(
+            db,
+            source,
+            quality_counts=quality_counts.get(source.id, {}),
+            latest_notice_created_at=latest_notice_dates.get(source.id),
+            progress=progress_map.get(source.id),
+            latest_success=latest_success_map.get(source.id),
+            prefetched=True,
+        )
+        for source in sources
+    ]
 
 
 def _institution_out(
@@ -621,73 +766,22 @@ def _institution_out(
     }
 
 
-@router.get("/sources", response_model=list[InstitutionOut])
+@router.get(
+    "/sources",
+    response_model=list[InstitutionOut],
+    dependencies=[Depends(require_role("admin"))],
+)
 def list_sources(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ) -> list[dict]:
-    query = select(Institution).where(
-        Institution.scrape_type != "fixture"
-    ).order_by(Institution.id)
-    if current_user.role != "admin":
-        query = query.where(Institution.active.is_(True))
-    sources = list(db.scalars(query).all())
-    quality_rows = db.execute(
-        select(
-            Notice.institution_id,
-            Notice.extraction_quality,
-            func.count(),
-            func.max(Notice.created_at),
-        )
-        .where(
-            Notice.kind == "official",
-            Notice.is_current.is_(True),
-            Notice.institution_id.is_not(None),
-        )
-        .group_by(Notice.institution_id, Notice.extraction_quality)
-    ).all()
-    quality_counts: dict[int, dict[str, int]] = {}
-    latest_notice_dates: dict[int, object] = {}
-    for institution_id, quality, count, max_created_at in quality_rows:
-        counts = quality_counts.setdefault(institution_id, {})
-        counts[quality or "unknown"] = int(count)
-        if max_created_at is not None:
-            previous = latest_notice_dates.get(institution_id)
-            if previous is None or max_created_at > previous:
-                latest_notice_dates[institution_id] = max_created_at
-
-    source_ids = [source.id for source in sources]
-    progress_map: dict[int, ScrapeProgress] = {}
-    latest_success_map: dict[int, ScrapeRun] = {}
-    if source_ids:
-        for row in db.scalars(
-            select(ScrapeProgress).where(ScrapeProgress.institution_id.in_(source_ids))
-        ):
-            progress_map[row.institution_id] = row
-        for run in db.scalars(
-            select(ScrapeRun)
-            .where(
-                ScrapeRun.institution_id.in_(source_ids),
-                ScrapeRun.status.in_(("ok", "partial")),
-                ScrapeRun.completed_at.is_not(None),
-            )
-            .order_by(ScrapeRun.completed_at.desc(), ScrapeRun.id.desc())
-        ):
-            if run.institution_id not in latest_success_map:
-                latest_success_map[run.institution_id] = run
-
-    return [
-        _institution_out(
-            db,
-            source,
-            quality_counts=quality_counts.get(source.id, {}),
-            latest_notice_created_at=latest_notice_dates.get(source.id),
-            progress=progress_map.get(source.id),
-            latest_success=latest_success_map.get(source.id),
-            prefetched=True,
-        )
-        for source in sources
-    ]
+    sources = list(
+        db.scalars(
+            select(Institution)
+            .where(Institution.scrape_type != "fixture")
+            .order_by(Institution.id)
+        ).all()
+    )
+    return build_institution_outputs(db, sources)
 
 
 @router.post(

@@ -193,6 +193,13 @@ def import_official_corpus(
             )
 
     db.commit()
+    try:
+        from finalsay.services.provenance import build_all_missing_roots
+
+        build_all_missing_roots(db)
+        db.commit()
+    except Exception:
+        db.rollback()
     return {"inserted": inserted, "skipped": skipped}
 
 
@@ -255,25 +262,20 @@ def restore_if_needed(*, force: bool = False) -> None:
                 os.remove(tmp_path)
             print(f"==> Warning: Could not restore seed database: {exc}")
 
-    # Ensure Thapar source records are consolidated and active
-    try:
-        if os.path.exists(target_path):
+    # Only reset scrape schedule state when restoring a full seed snapshot;
+    # never mutate custom institution IDs or user records on existing databases.
+    if should_restore and os.path.exists(target_path):
+        try:
             conn = sqlite3.connect(target_path)
             cur = conn.cursor()
-            cur.execute("UPDATE user SET institution_id = 4 WHERE institution_id = 10")
-            cur.execute("UPDATE notice SET institution_id = 4 WHERE institution_id = 10")
-            cur.execute("UPDATE scrape_run SET institution_id = 4 WHERE institution_id = 10")
-            cur.execute("UPDATE institution SET active = 0, scrape_enabled = 0 WHERE id = 10")
-            cur.execute("UPDATE institution SET active = 1, scrape_enabled = 1 WHERE id = 4")
-            if should_restore:
-                cur.execute(
-                    "UPDATE scrape_schedule_state SET status = 'idle', failure_streak = 0, last_error = NULL "
-                    "WHERE id = 1"
-                )
+            cur.execute(
+                "UPDATE scrape_schedule_state SET status = 'idle', failure_streak = 0, last_error = NULL "
+                "WHERE id = 1"
+            )
             conn.commit()
             conn.close()
-    except Exception:
-        pass
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

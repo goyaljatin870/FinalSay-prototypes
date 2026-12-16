@@ -21,7 +21,12 @@ from finalsay.db import Base, SessionLocal, engine
 from finalsay.migrations import run_migrations
 from finalsay.models import Institution, IssuerMembership, User
 
-ALLOWED_ISSUER_SLUGS = {"vtu", "university-of-delhi", "university-of-mumbai"}
+ALLOWED_ISSUER_SLUGS = {
+    "vtu",
+    "university-of-delhi",
+    "university-of-mumbai",
+    "thapar-institute",
+}
 
 
 def create_issuer(
@@ -32,8 +37,8 @@ def create_issuer(
     display_name: str | None = None,
 ) -> tuple[User, IssuerMembership]:
     normalized_email = normalize_email_address(email)
-    if len(password) < 16:
-        raise ValueError("issuer passwords must contain at least 16 characters")
+    if len(password) < 16 or len(password.encode("utf-8")) > 72:
+        raise ValueError("issuer passwords must contain between 16 and 72 UTF-8 bytes")
     if institution_slug not in ALLOWED_ISSUER_SLUGS:
         raise ValueError("issuer grants are restricted to the selected official sources")
     if db.scalar(select(User).where(func.lower(User.email) == normalized_email)) is not None:
@@ -45,7 +50,7 @@ def create_issuer(
         )
     )
     if institution is None:
-        raise ValueError("selected institution source is missing or inactive")
+        raise ValueError("selected official sources must be active")
     user = User(
         email=normalized_email,
         hashed_password=hash_password(password),

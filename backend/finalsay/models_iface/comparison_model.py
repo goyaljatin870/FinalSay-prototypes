@@ -13,45 +13,25 @@ is drawn from the relationship taxonomy and confidence is in [0, 1].
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from abc import ABC, abstractmethod
 
 from finalsay.config import get_settings
 from finalsay.models import RELATIONSHIP_LABELS
+from finalsay.services.fact_diff import (
+    _NEGATION_RE,
+    compare_structured_facts,
+    dates_conflict as _dates_conflict,
+    extract_full_dates as _extract_full_dates,
+    strip_posted_headers as _strip_posted_headers,
+    strip_scraper_wrappers as _strip_scraper_wrappers,
+    unicode_tokens as _tokens,
+)
 
 # Classification result type.
 Classification = tuple[str, float, str]
 
-_MONTHS = {
-    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
-    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
-    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
-    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
-}
-
-_DATE_TOKEN_RE = re.compile(
-    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:,?\s+(20\d{2}))?\b"
-    r"|\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?\b",
-    re.IGNORECASE,
-)
-_NUMERIC_DMY_RE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?!\d)")
-_NUMERIC_YMD_RE = re.compile(r"(?<!\d)(20\d{2})-(\d{1,2})-(\d{1,2})(?!\d)")
-_NEGATION_RE = re.compile(
-    r"\b(?:not|no\s+longer|never|neither|nor|cannot|can't|will\s+not|won't|"
-    r"is\s+not|isn't|are\s+not|aren't|shall\s+not|must\s+not|should\s+not|"
-    r"do\s+not|don't|does\s+not|doesn't|did\s+not|didn't)\b"
-)
-_SCRAPER_HEADER_LINE_RE = re.compile(
-    r"^\s*(?:issued\s+by|subject|title|department|circular\s+code|"
-    r"publication\s+date|published(?:\s+date|\s+on)?|official\s+listing)\s*:",
-    re.IGNORECASE,
-)
-_POSTED_HEADER_LINE_RE = re.compile(
-    r"^\s*(?:issued\s+by\s*:|subject\s*:|title\s*:|department\s*:|circular\s+code\s*:|"
-    r"publication\s+date\s*:|published(?:\s+date|\s+on)?\s*:|official\s+listing\s*:|"
-    r"ref(?:erence)?\s*(?:no\.?|number)?\s*[:.]|dated?\s*:)",
-    re.IGNORECASE,
-)
 _AMOUNT_PERCENT_RE = re.compile(
     r"(?:(?:₹|\bINR\b|\bRs\.?)\s*\d[\d,]*(?:\.\d{1,2})?|\b\d+(?:\.\d+)?%)",
     re.IGNORECASE,
@@ -64,20 +44,6 @@ _MODALITY_NEGATIVE_RE = re.compile(
     r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|ineligible|no\s+refund|not\s+permitted)\b",
     re.IGNORECASE,
 )
-
-
-def _strip_scraper_wrappers(text: str) -> str:
-    """Remove portal-prepended header lines while keeping full text if empty."""
-    kept = [line for line in text.splitlines() if not _SCRAPER_HEADER_LINE_RE.match(line)]
-    cleaned = "\n".join(kept).strip()
-    return cleaned if cleaned else text
-
-
-def _strip_posted_headers(text: str) -> str:
-    """Strip portal wrapper and top posted-date/ref lines for physical body checks."""
-    kept = [line for line in text.splitlines() if not _POSTED_HEADER_LINE_RE.match(line)]
-    cleaned = "\n".join(kept).strip()
-    return cleaned if len(_tokens(cleaned)) >= 3 else _strip_scraper_wrappers(text)
 
 
 def _normalize_amount_token(raw: str) -> str:
@@ -170,58 +136,9 @@ class ComparisonModel(ABC):
         raise NotImplementedError
 
 
-def _extract_full_dates(text: str) -> list[tuple[int, int, int | None]]:
-    """Return a list of ``(month, day, year)`` tuples parsed from ``text``."""
-    dates: list[tuple[int, int, int | None]] = []
-    for m in _DATE_TOKEN_RE.finditer(text):
-        if m.group(1) and m.group(2):
-            day, month_name = int(m.group(1)), m.group(2).lower()
-            year = int(m.group(3)) if m.group(3) else None
-        elif m.group(4) and m.group(5):
-            month_name, day = m.group(4).lower(), int(m.group(5))
-            year = int(m.group(6)) if m.group(6) else None
-        else:
-            continue
-        month = _MONTHS.get(month_name)
-        if month is not None and 1 <= day <= 31:
-            dates.append((month, day, year))
-    for m in _NUMERIC_YMD_RE.finditer(text):
-        year, month, day = (int(p) for p in m.groups())
-        if 1 <= month <= 12 and 1 <= day <= 31:
-            dates.append((month, day, year))
-    for m in _NUMERIC_DMY_RE.finditer(text):
-        day, month, raw_year = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        year = 2000 + raw_year if raw_year < 100 else raw_year
-        if 1 <= month <= 12 and 1 <= day <= 31:
-            dates.append((month, day, year))
-    return dates
-
-
 def _extract_dates(text: str) -> list[tuple[int, int]]:
     """Return a list of ``(month, day)`` tuples parsed from ``text``."""
     return [(month, day) for month, day, _year in _extract_full_dates(text)]
-
-
-def _dates_conflict(
-    premise_dates: list[tuple[int, int, int | None]],
-    hypothesis_dates: list[tuple[int, int, int | None]],
-) -> bool:
-    if not premise_dates or not hypothesis_dates:
-        return False
-    p_md = {(m, d) for m, d, _y in premise_dates}
-    h_md = {(m, d) for m, d, _y in hypothesis_dates}
-    if p_md != h_md:
-        return True
-    p_years = {(m, d): y for m, d, y in premise_dates if y is not None}
-    h_years = {(m, d): y for m, d, y in hypothesis_dates if y is not None}
-    return any(
-        md in h_years and p_years[md] != h_years[md]
-        for md in p_years
-    )
-
-
-def _tokens(text: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 2}
 
 
 def _overlap(premise: str, hypothesis: str) -> float:
@@ -244,6 +161,15 @@ class MockComparisonModel(ComparisonModel):
     def classify(self, premise: str, hypothesis: str) -> Classification:
         p_body = _strip_posted_headers(premise)
         h_body = _strip_posted_headers(hypothesis)
+        p_norm = re.sub(r"\s+", " ", p_body).strip()
+        h_norm = re.sub(r"\s+", " ", h_body).strip()
+        if p_norm and h_norm and p_norm == h_norm:
+            return (
+                "consistent",
+                0.95,
+                "Physical notice content matches verbatim with no conflicting dates or clauses.",
+            )
+
         p_low, h_low = p_body.lower(), h_body.lower()
         combined = f"{p_low} {h_low}"
 
@@ -316,6 +242,13 @@ class MockComparisonModel(ComparisonModel):
             physical_mismatch = _find_physical_body_mismatch(p_body, h_body)
             if physical_mismatch:
                 return ("contradictory", 0.84, physical_mismatch)
+            diffs = compare_structured_facts(premise, hypothesis)
+            if diffs:
+                return (
+                    "contradictory",
+                    0.86,
+                    "; ".join(diff.summary for diff in diffs[:3]),
+                )
 
         # Symmetric negation reasoning.
         has_neg_premise = bool(_NEGATION_RE.search(p_low))
@@ -346,6 +279,13 @@ class MockComparisonModel(ComparisonModel):
         )
 
 
+@lru_cache(maxsize=2)
+def _load_hf_pipeline(model_name: str):
+    from transformers import pipeline  # lazy import (opt-in only)
+
+    return pipeline("zero-shot-classification", model=model_name)
+
+
 class HFComparisonModel(ComparisonModel):
     """Zero-shot NLI over the taxonomy via transformers (opt-in).
 
@@ -365,11 +305,7 @@ class HFComparisonModel(ComparisonModel):
 
     def _ensure_pipeline(self):
         if self._pipeline is None:
-            from transformers import pipeline  # lazy import (opt-in only)
-
-            self._pipeline = pipeline(
-                "zero-shot-classification", model=self._model_name
-            )
+            self._pipeline = _load_hf_pipeline(self._model_name)
         return self._pipeline
 
     def classify(self, premise: str, hypothesis: str) -> Classification:

@@ -1,0 +1,14 @@
+# Final Improvement Report — FinalSay
+
+## 1. Summary of Improvements
+1. **Configuration & Startup Safety**: Added `FINALSAY_SMTP_USE_SSL`, production validation of `FINALSAY_PUBLIC_APP_URL`, `comparison_model`, and `anchor`, PostgreSQL advisory-locked initialization (`88421001`) in `docker-entrypoint.sh` + `FINALSAY_SKIP_STARTUP_MIGRATIONS=1`, and `/api/health/ml` + `/api/health/details`.
+2. **Authentication & Security**: Added PostgreSQL-shared `auth_rate_limit_event` rate limiting, per-account login throttling, atomic single-use password reset token consumption, strict role verification in `get_current_user`, PII-redacted-only Azure Blob uploads, and split `requirements-dev.txt`.
+3. **ML Verification & Structured Factual Diff**: Created `backend/finalsay/services/fact_diff.py` (`compare_structured_facts`) and wired it into `SemanticComparisonModel`, `MockComparisonModel`, and `services/comparison.py` so boilerplate similarity can never mask altered dates, fees, times, venues, course codes, academic terms, reference numbers, negations, or status flips. Fixed false contradiction on verbatim official cancellation notices, bounded LRU caches, and populated `detected_differences`, `model_version`, `submitted_at`, `verified_at`, and `limitations` in `ComparisonResponse`.
+4. **OCR Resilience**: Added `POST /api/ingest/extract-preview`, `OcrUnavailable` 422 on unscannable scanned PDFs without Tesseract, >2400px downscaling, `MedianFilter`, mild deskew, `Image.frombytes` rendering, and Unicode `alpha_words` checks.
+5. **Scraping & Database Performance**: Added PostgreSQL advisory lock probing in `is_scrape_running()`, async `wait=false` support on `/api/ingest/cron` (used by `scheduled-poll.yml`), and SQLAlchemy indexes + pool tuning.
+6. **Frontend UI/UX & Accessibility**: Added `/` landing overview, `NotFoundPage` (`*`), distinct `/forgot-password` and `/reset-password` flows, `SubmitPage` document preview + OCR `Extract & review text` + upload progress bar, `ResultPage` factual difference table + side-by-side highlighted diff + `@media print` PDF report, `AdminDashboardPage` verdict counts + recent activity + skeletons, `PublishPage` recent history, WCAG AA `--muted` contrast, mobile hamburger nav, and checkbox CSS fix.
+7. **Azure CI/CD & Repository Cleanup**: Optimized CPU-only PyTorch in `Dockerfile`, added `infra/azure/main.bicep`, archived legacy AWS scripts/docs under `archive/aws/`, cleaned temporary `finalsay-e2e-*` directories, and completed all 18 SE documents + `DEMO_GUIDE.md` + `VIVA_QUESTIONS.md`.
+
+## 2. Production Readiness
+- **Code & Automated Tests**: Ready (`357` backend tests passing, `5` Vitest passing, `tsc -b` + `vite build` clean, `3` Playwright E2E passing).
+- **Remaining External / Local Steps**: Start Docker Desktop to run `docker compose up --build` if local container testing is desired; configure Azure Portal / GitHub secrets before pushing/deploying to `main`.

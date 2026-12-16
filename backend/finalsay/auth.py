@@ -11,12 +11,12 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from finalsay.config import get_settings
-from finalsay.db import get_db
-from finalsay.models import Notice, User
+from finalsay.db import SessionLocal, engine, get_db
+from finalsay.models import AuthRateLimitEvent, Notice, User
 from finalsay.schemas import normalize_email_address
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -28,6 +28,8 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=True
 class SlidingWindowRateLimiter:
     """Thread-safe in-memory sliding-window rate limiter keyed by client+route."""
 
+    _MAX_KEYS = 4096
+
     def __init__(self) -> None:
         self._lock = Lock()
         self._events: dict[str, deque[float]] = defaultdict(deque)
@@ -36,6 +38,18 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window_seconds
         with self._lock:
+            if len(self._events) > 2048:
+                stale = [k for k, q in self._events.items() if not q or q[-1] <= cutoff]
+                for k in stale:
+                    del self._events[k]
+                if len(self._events) >= self._MAX_KEYS:
+                    # Evict oldest least-recent keys to cap memory under distributed floods.
+                    oldest = sorted(
+                        self._events.items(),
+                        key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+                    )[: len(self._events) - self._MAX_KEYS + 64]
+                    for k, _q in oldest:
+                        self._events.pop(k, None)
             bucket = self._events[key]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
@@ -43,11 +57,6 @@ class SlidingWindowRateLimiter:
                 retry_after = max(1, int(window_seconds - (now - bucket[0])) + 1)
                 return False, retry_after
             bucket.append(now)
-            # Prune expired keys opportunistically to keep memory bounded.
-            if len(self._events) > 2048:
-                stale = [k for k, q in self._events.items() if not q or q[-1] <= cutoff]
-                for k in stale:
-                    del self._events[k]
             return True, 0
 
     def clear(self) -> None:
@@ -58,13 +67,41 @@ class SlidingWindowRateLimiter:
 auth_rate_limiter = SlidingWindowRateLimiter()
 
 
-def enforce_auth_rate_limit(request: Request) -> None:
-    """Enforce bounded auth request rates per client IP and endpoint."""
+def _check_shared_postgres_rate_limit(
+    key: str, max_requests: int, window_seconds: int
+) -> tuple[bool, int] | None:
+    """Use PostgreSQL sliding-window table on Postgres deployments so multiple replicas share limits."""
+    if engine.dialect.name != "postgresql":
+        return None
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(seconds=window_seconds)
+    try:
+        with SessionLocal() as db:
+            db.execute(delete(AuthRateLimitEvent).where(AuthRateLimitEvent.created_at <= cutoff))
+            recent = db.scalars(
+                select(AuthRateLimitEvent.created_at)
+                .where(
+                    AuthRateLimitEvent.bucket_key == key,
+                    AuthRateLimitEvent.created_at > cutoff,
+                )
+                .order_by(AuthRateLimitEvent.created_at.asc())
+            ).all()
+            if len(recent) >= max_requests:
+                oldest = recent[0]
+                if oldest.tzinfo is None:
+                    oldest = oldest.replace(tzinfo=timezone.utc)
+                retry_after = max(1, int(window_seconds - (now - oldest).total_seconds()) + 1)
+                db.commit()
+                return False, retry_after
+            db.add(AuthRateLimitEvent(bucket_key=key, created_at=now))
+            db.commit()
+            return True, 0
+    except Exception:
+        return None
+
+
+def _client_ip_from_request(request: Request) -> str:
     settings = get_settings()
-    if not settings.rate_limit_enabled:
-        return
-    # Only trust X-Forwarded-For when explicitly configured behind a reverse proxy.
-    # Picking the Nth-from-right hop ignores attacker-prepended spoofed headers.
     client_host = request.client.host if request.client else "local"
     if settings.trust_proxy_headers:
         forwarded_chain = [
@@ -75,18 +112,54 @@ def enforce_auth_rate_limit(request: Request) -> None:
         if forwarded_chain:
             idx = max(0, len(forwarded_chain) - settings.trusted_proxy_hops)
             client_host = forwarded_chain[idx]
-    key = f"{client_host}:{request.url.path}"
-    allowed, retry_after = auth_rate_limiter.check(
-        key,
-        settings.auth_rate_limit_max,
-        settings.auth_rate_limit_window_seconds,
+    return client_host
+
+
+def enforce_rate_limit_key(key: str, max_requests: int, window_seconds: int, detail: str) -> None:
+    shared = _check_shared_postgres_rate_limit(key, max_requests, window_seconds)
+    allowed, retry_after = (
+        shared
+        if shared is not None
+        else auth_rate_limiter.check(key, max_requests, window_seconds)
     )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many authentication attempts. Please wait and try again.",
+            detail=detail,
             headers={"Retry-After": str(retry_after)},
         )
+
+
+def enforce_auth_rate_limit(request: Request) -> None:
+    """Enforce bounded auth request rates per client IP and endpoint."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return
+    client_host = _client_ip_from_request(request)
+    key = f"{client_host}:{request.url.path}"
+    enforce_rate_limit_key(
+        key,
+        settings.auth_rate_limit_max,
+        settings.auth_rate_limit_window_seconds,
+        "Too many authentication attempts. Please wait and try again.",
+    )
+
+
+def enforce_login_account_rate_limit(email: str) -> None:
+    """Enforce per-account brute-force ceiling independent of source IP."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return
+    try:
+        normalized = normalize_email_address(email)
+    except ValueError:
+        return
+    enforce_rate_limit_key(
+        f"acct:{normalized}",
+        max(settings.auth_rate_limit_max, 20),
+        settings.auth_rate_limit_window_seconds,
+        "Too many authentication attempts for this account. Please wait and try again.",
+    )
 
 
 def hash_password(password: str) -> str:
@@ -151,10 +224,26 @@ def get_current_user(
         user is None
         or not user.active
         or expected_tv != user.token_version
-        or (payload.get("role") is not None and payload.get("role") != user.role)
+        or payload.get("role") != user.role
     ):
         raise credentials_error
     return user
+
+
+def enforce_heavy_rate_limit(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """Bound expensive OCR / ML inference requests per authenticated user."""
+    settings = get_settings()
+    if not settings.rate_limit_enabled:
+        return
+    enforce_rate_limit_key(
+        f"heavy:u{current_user.id}:{request.url.path}",
+        max(settings.auth_rate_limit_max, 30),
+        settings.auth_rate_limit_window_seconds,
+        "Too many verification requests submitted in a short window. Please wait a moment and try again.",
+    )
 
 
 def require_role(*roles: str):

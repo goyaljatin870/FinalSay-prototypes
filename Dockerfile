@@ -16,7 +16,7 @@ COPY backend/requirements-ml.txt ./requirements-ml.txt
 # Install CPU-only PyTorch (~180 MB instead of ~2.95 GB CUDA wheels) when ML is enabled.
 RUN if [ "$INSTALL_ML" = "true" ]; then \
       pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.0" \
-      && pip install --no-cache-dir -r requirements-ml.txt; \
+      && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r requirements-ml.txt; \
     fi
 
 ENV HF_HOME=/opt/finalsay/hf-cache
@@ -43,7 +43,7 @@ ENV FINALSAY_SCRAPE_INTERVAL_SECONDS=3600
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
   CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health/ready', timeout=4)"
 
 ENTRYPOINT ["/entrypoint.sh"]

@@ -124,6 +124,7 @@ class Settings(BaseSettings):
     smtp_password: str | None = Field(default=None, repr=False)
     smtp_from: str | None = None
     smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
 
     # OCR: path to the tesseract binary, if present ("auto" -> autodetect).
     tesseract_cmd: str = "auto"
@@ -131,7 +132,19 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_safe_production_configuration(self) -> "Settings":
-        """Refuse production startup with local-only authentication or storage."""
+        """Validate comparison/anchor values and refuse unsafe production defaults."""
+        self.comparison_model = self.comparison_model.strip().lower()
+        self.anchor = self.anchor.strip().lower()
+
+        if self.comparison_model not in {"mock", "semantic", "hf"}:
+            raise ValueError(
+                f"unsupported FINALSAY_COMPARISON_MODEL={self.comparison_model!r}; expected semantic, hf, or mock"
+            )
+        if self.anchor not in {"local", "polygon"}:
+            raise ValueError(
+                f"unsupported FINALSAY_ANCHOR={self.anchor!r}; expected local or polygon"
+            )
+
         if self.environment != "production":
             return self
 
@@ -170,11 +183,29 @@ class Settings(BaseSettings):
                 "production requires explicit HTTPS origins in FINALSAY_CORS_ORIGINS"
             )
 
-        self.comparison_model = self.comparison_model.strip().lower()
-        self.anchor = self.anchor.strip().lower()
+        if "public_app_url" not in self.model_fields_set and self.public_app_url == "http://localhost:5173":
+            self.public_app_url = origins[0]
+        app_parsed = urlsplit(self.public_app_url.strip())
+        if (
+            app_parsed.scheme != "https"
+            or not app_parsed.hostname
+            or app_parsed.hostname.lower() in {"localhost", "127.0.0.1", "0.0.0.0"}
+            or "*" in app_parsed.netloc
+        ):
+            raise ValueError(
+                "production requires explicit non-local HTTPS FINALSAY_PUBLIC_APP_URL"
+            )
+        self.public_app_url = self.public_app_url.strip().rstrip("/")
 
         if self.comparison_model == "mock":
             raise ValueError("production cannot use the mock comparison model")
+
+        if self.anchor == "polygon" and not (
+            self.polygon_rpc_url and self.polygon_private_key and self.polygon_contract
+        ):
+            raise ValueError(
+                "production with FINALSAY_ANCHOR=polygon requires POLYGON_AMOY_RPC_URL, POLYGON_AMOY_PRIVATE_KEY, and FINALSAY_ANCHOR_CONTRACT_ADDRESS"
+            )
 
         if self.scrape_interval_seconds == 0:
             raise ValueError("production requires scheduled official-source polling")

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import { api, errorMessage } from '../../api/client'
-import type { InstitutionOut, NoticeDetail } from '../../api/types'
+import { useCallback, useEffect, useState } from 'react'
+import { api, errorMessage, safeHttpUrl } from '../../api/client'
+import type { InstitutionOut, NoticeDetail, NoticeSummary } from '../../api/types'
 
 // Issuers can publish only for institutions explicitly granted by an admin.
 export default function PublishPage() {
@@ -9,9 +9,19 @@ export default function PublishPage() {
   const [institutionId, setInstitutionId] = useState('')
   const [sourceUrl, setSourceUrl] = useState('')
   const [published, setPublished] = useState<NoticeDetail | null>(null)
+  const [recentPublished, setRecentPublished] = useState<NoticeSummary[]>([])
   const [loadingInstitutions, setLoadingInstitutions] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+
+  const loadRecent = useCallback(async () => {
+    try {
+      const res = await api.get<NoticeSummary[]>('/issuer/published')
+      setRecentPublished(res.data)
+    } catch {
+      // Non-critical list; keep publish form usable.
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -30,10 +40,11 @@ export default function PublishPage() {
       .finally(() => {
         if (!cancelled) setLoadingInstitutions(false)
       })
+    void loadRecent()
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [loadRecent])
 
   const onSubmit = async (ev: React.FormEvent) => {
     ev.preventDefault()
@@ -55,6 +66,7 @@ export default function PublishPage() {
       setPublished(res.data)
       setText('')
       setSourceUrl('')
+      void loadRecent()
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -121,6 +133,33 @@ export default function PublishPage() {
           </dl>
           {published.redacted_text && <pre className="pre">{published.redacted_text}</pre>}
         </div>
+      )}
+
+      {recentPublished.length > 0 && (
+        <section className="card">
+          <h2>Recently published notices</h2>
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Title / Issuer</th><th>Version</th><th>Published</th><th>Source</th></tr>
+              </thead>
+              <tbody>
+                {recentPublished.map((item) => {
+                  const href = safeHttpUrl(item.source_url)
+                  return (
+                    <tr key={item.id}>
+                      <td>#{item.id}</td>
+                      <td>{item.title || item.issuer || 'Official notice'}</td>
+                      <td>v{item.version_no}</td>
+                      <td>{item.retrieved_at ? new Date(item.retrieved_at).toLocaleString() : '—'}</td>
+                      <td>{href ? <a href={href} target="_blank" rel="noreferrer">Open ↗</a> : '—'}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
     </div>
   )

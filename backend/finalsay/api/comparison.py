@@ -58,6 +58,9 @@ def build_comparison_response(
         suspicious_signals = outcome.suspicious_signals
         missing_elements = outcome.missing_elements
         duplicate_submission_id = outcome.duplicate_submission_id
+        detected_differences = outcome.detected_differences
+        model_version = outcome.model_version or resolved_edge.model or ""
+        limitations = outcome.limitations
         candidate_score = outcome.candidate_score
         gated = outcome.gated
         review_case_id = outcome.review_case.id if outcome.review_case else None
@@ -89,10 +92,46 @@ def build_comparison_response(
             )
         if is_auto_state and getattr(resolved_edge, "student_verdict", None):
             student_verdict = resolved_edge.student_verdict
+        elif resolved_edge.status == "reviewed":
+            if resolved_edge.label == "consistent":
+                student_verdict = "CONFIRMED"
+            elif resolved_edge.label in {"contradictory", "superseded", "corrected", "extended", "cancelled"}:
+                student_verdict = "CONTRADICTED"
+            else:
+                student_verdict = "NEEDS_MANUAL_VERIFICATION"
         else:
             student_verdict = comparison.student_verdict_for(
                 submission, resolved_candidate, resolved_edge.label, resolved_edge.rationale
             )
+        detected_differences = []
+        if resolved_candidate is not None and not comparison._has_listing_only_evidence(resolved_candidate):
+            from finalsay.services.fact_diff import compare_structured_facts
+
+            best_source_text = resolved_candidate.redacted_text or ""
+            supplemental = getattr(resolved_candidate, "supplemental_extracted_text", "") or ""
+            if supplemental and len(best_source_text) < len(supplemental):
+                best_source_text = supplemental
+            detected_differences = [
+                d.as_dict()
+                for d in compare_structured_facts(
+                    best_source_text,
+                    submission.redacted_text or "",
+                    official_issuer=resolved_candidate.issuer,
+                    submitted_issuer=submission.issuer,
+                )
+            ]
+        model_version = resolved_edge.model or ""
+        limitations = []
+        if resolved_candidate is None:
+            limitations.append("No matching official notice was found in the synced institutional corpus.")
+        elif comparison._has_listing_only_evidence(resolved_candidate):
+            limitations.append("The matched official record is a portal listing without retrieved full-document text.")
+        if model_version == "mock":
+            limitations.append("Evaluated with the deterministic rule-based engine rather than the semantic NLI model.")
+        else:
+            limitations.append("Similarity and NLI scores are model ranking evidence, not calibrated authenticity probabilities.")
+        if resolved_edge.status == "unresolved":
+            limitations.append("Confidence or evidence ambiguity triggered manual reviewer gating.")
         verification_status, authenticity_tier, suspicious_signals, missing_elements, duplicate_submission_id = (
             comparison.verification_audit_for(
                 db,
@@ -143,6 +182,11 @@ def build_comparison_response(
         suspicious_signals=suspicious_signals,
         missing_elements=missing_elements,
         duplicate_submission_id=duplicate_submission_id,
+        detected_differences=detected_differences,
+        model_version=model_version,
+        submitted_at=getattr(submission, "created_at", None),
+        verified_at=getattr(resolved_edge, "created_at", None),
+        limitations=limitations,
     )
 
 

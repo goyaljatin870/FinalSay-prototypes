@@ -6,10 +6,11 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import secrets
+import ssl
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -17,6 +18,7 @@ from finalsay.auth import (
     authenticate_user,
     create_access_token,
     enforce_auth_rate_limit,
+    enforce_login_account_rate_limit,
     get_current_user,
     hash_password,
     normalize_email_address,
@@ -24,7 +26,14 @@ from finalsay.auth import (
 )
 from finalsay.config import get_settings
 from finalsay.db import get_db
-from finalsay.models import Institution, PasswordResetToken, User
+from finalsay.models import (
+    CategoryFollow,
+    Institution,
+    Notice,
+    NoticeFollow,
+    PasswordResetToken,
+    User,
+)
 from finalsay.schemas import (
     ChangePasswordRequest,
     ForgotPasswordRequest,
@@ -125,6 +134,7 @@ def login(
             detail="Incorrect email or password",
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+    enforce_login_account_rate_limit(email)
     user = authenticate_user(db, email, form_data.password)
     if user is None:
         raise HTTPException(
@@ -176,7 +186,10 @@ def update_student_institution(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Select an active supported college.",
         )
+    prev_institution_id = current_user.institution_id
     current_user.institution_id = institution.id
+    if prev_institution_id is not None and prev_institution_id != institution.id:
+        _clear_other_institution_follows(db, current_user.id, institution.id)
     db.commit()
     db.refresh(current_user)
     return current_user
@@ -208,13 +221,38 @@ def update_profile(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Select an active supported college.",
             )
+        prev_institution_id = current_user.institution_id
         current_user.institution_id = institution.id
+        if prev_institution_id is not None and prev_institution_id != institution.id:
+            _clear_other_institution_follows(db, current_user.id, institution.id)
     db.commit()
     db.refresh(current_user)
     return current_user
 
 
-@router.post("/change-password")
+def _clear_other_institution_follows(
+    db: Session, user_id: int, new_institution_id: int
+) -> None:
+    """Remove stale notice/category subscriptions tied to previously selected colleges."""
+    other_notice_ids = select(Notice.id).where(
+        Notice.institution_id.is_not(None),
+        Notice.institution_id != new_institution_id,
+    )
+    db.execute(
+        delete(NoticeFollow).where(
+            NoticeFollow.user_id == user_id,
+            NoticeFollow.notice_id.in_(other_notice_ids),
+        )
+    )
+    db.execute(
+        delete(CategoryFollow).where(
+            CategoryFollow.user_id == user_id,
+            CategoryFollow.institution_id != new_institution_id,
+        )
+    )
+
+
+@router.post("/change-password", dependencies=[Depends(enforce_auth_rate_limit)])
 def change_password(
     payload: ChangePasswordRequest,
     db: Session = Depends(get_db),
@@ -249,10 +287,7 @@ def _send_reset_email(recipient: str, raw_token: str) -> bool:
     """Send password reset instructions via SMTP when configured."""
     settings = get_settings()
     if settings.offline or not settings.smtp_host:
-        logger.warning(
-            "Password reset requested for %s, but email delivery is disabled.",
-            recipient,
-        )
+        logger.warning("Password reset requested, but email delivery is not configured.")
         return False
 
     import smtplib
@@ -269,16 +304,19 @@ def _send_reset_email(recipient: str, raw_token: str) -> bool:
         f"(expires in {settings.password_reset_ttl_minutes} minutes):\n\n"
         f"{reset_link}\n\nToken: {raw_token}\n"
     )
+    tls_context = ssl.create_default_context()
     try:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
-            if settings.smtp_use_tls:
-                client.starttls()
+        smtp_cls = smtplib.SMTP_SSL if (settings.smtp_use_ssl or settings.smtp_port == 465) else smtplib.SMTP
+        extra = {"context": tls_context} if smtp_cls is smtplib.SMTP_SSL else {}
+        with smtp_cls(settings.smtp_host, settings.smtp_port, timeout=10, **extra) as client:
+            if smtp_cls is smtplib.SMTP and settings.smtp_use_tls:
+                client.starttls(context=tls_context)
             if settings.smtp_user and settings.smtp_password:
                 client.login(settings.smtp_user, settings.smtp_password)
             client.send_message(msg)
         return True
-    except Exception:  # noqa: BLE001
-        logger.exception("Failed to send password reset email")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to send password reset email (%s)", type(exc).__name__)
         return False
 
 
@@ -297,12 +335,21 @@ def forgot_password(
     )
     if user is not None:
         settings = get_settings()
+        now = datetime.now(timezone.utc)
+        # Invalidate any prior unused reset tokens so only one live token exists per user.
+        db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.used_at.is_(None),
+            )
+            .values(used_at=now)
+        )
         raw_token = secrets.token_urlsafe(32)
         reset_row = PasswordResetToken(
             user_id=user.id,
             token_hash=_hash_reset_token(raw_token),
-            expires_at=datetime.now(timezone.utc)
-            + timedelta(minutes=settings.password_reset_ttl_minutes),
+            expires_at=now + timedelta(minutes=settings.password_reset_ttl_minutes),
         )
         db.add(reset_row)
         db.commit()
@@ -348,8 +395,21 @@ def reset_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Account is unavailable for password reset.",
         )
+    claimed = db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.id == reset_row.id,
+            PasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    if (claimed.rowcount or 0) != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or already used password reset token.",
+        )
     user.hashed_password = hash_password(payload.new_password)
     user.token_version += 1
-    reset_row.used_at = now
     db.commit()
     return {"message": "Password has been reset. You can now log in."}

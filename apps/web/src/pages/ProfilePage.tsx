@@ -54,8 +54,8 @@ export default function ProfilePage() {
       setPwError('Enter your current password.')
       return
     }
-    if (newPassword.length < 6 || !newPassword.trim()) {
-      setPwError('New password must be at least 6 characters.')
+    if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      setPwError('New password must be at least 8 characters and include letters and numbers.')
       return
     }
     if (newPassword !== confirmPassword) {

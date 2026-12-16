@@ -74,6 +74,7 @@ AppEmail = Annotated[str, AfterValidator(normalize_email_address)]
 CleanStr = Annotated[str, BeforeValidator(_strip_string)]
 CleanOptionalStr = Annotated[str | None, BeforeValidator(_strip_optional_string)]
 PasswordStr = Annotated[str, AfterValidator(_validate_password_value)]
+NonBlankOptionalStr = Annotated[str | None, BeforeValidator(_strip_string)]
 HttpUrlStr = Annotated[
     str | None,
     BeforeValidator(_strip_optional_string),
@@ -83,6 +84,13 @@ HttpUrlStr = Annotated[
 
 class HealthResponse(BaseModel):
     status: str = "ok"
+
+
+class ExtractPreviewResponse(BaseModel):
+    redacted_text: str
+    fields: dict[str, str] = Field(default_factory=dict)
+    char_count: int
+    source_mode: Literal["pdf", "ocr_image"]
 
 
 # --- Auth ---
@@ -101,7 +109,7 @@ class StudentInstitutionUpdate(BaseModel):
 
 
 class ProfileUpdate(BaseModel):
-    display_name: CleanOptionalStr = Field(default=None, min_length=1, max_length=120)
+    display_name: NonBlankOptionalStr = Field(default=None, min_length=1, max_length=120)
     institution_id: int | None = None
 
 
@@ -145,7 +153,9 @@ class InstitutionChoiceOut(BaseModel):
 # --- Provenance ---
 
 class MerkleBuildRequest(BaseModel):
-    day: str = Field(description="Day to build the Merkle root for (YYYY-MM-DD).")
+    day: str | None = Field(
+        default=None, description="Day to build the Merkle root for (YYYY-MM-DD)."
+    )
 
 
 class MerkleBuildResponse(BaseModel):
@@ -222,6 +232,11 @@ class ComparisonResponse(BaseModel):
     suspicious_signals: list[str] = []
     missing_elements: list[str] = []
     duplicate_submission_id: int | None = None
+    detected_differences: list[dict[str, str]] = []
+    model_version: str | None = None
+    submitted_at: UtcDatetime | None = None
+    verified_at: UtcDatetime | None = None
+    limitations: list[str] = []
 
 
 # --- Notices ---
@@ -428,6 +443,9 @@ class AdminStatsOut(BaseModel):
     archived_official_notices: int
     rejected_official_notices: int
     total_submissions: int
+    consistent_submissions: int = 0
+    suspicious_submissions: int = 0
+    unresolved_submissions: int = 0
     open_review_cases: int
     active_sources: int
     poll_enabled_sources: int
@@ -473,7 +491,11 @@ class AdminOfficialNoticeRevision(BaseModel):
 
 class InstitutionCreate(BaseModel):
     name: CleanStr = Field(min_length=1, max_length=255)
-    slug: CleanStr = Field(min_length=1, max_length=100)
+    slug: CleanStr = Field(
+        min_length=1,
+        max_length=100,
+        pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    )
     source_url: HttpUrlStr = Field(default=None, max_length=500)
     scrape_type: CleanStr = Field(default="generic_html", min_length=1, max_length=50)
     scrape_enabled: bool = False
@@ -548,6 +570,8 @@ class IssuerPublishRequest(BaseModel):
     text: CleanStr = Field(min_length=1, max_length=100_000)
     institution_id: int | None = None
     institution_slug: CleanOptionalStr = Field(default=None, max_length=100)
+    title: CleanOptionalStr = Field(default=None, max_length=500)
+    source_key: CleanOptionalStr = Field(default=None, max_length=500)
     source_url: HttpUrlStr = Field(default=None, max_length=500)
 
 

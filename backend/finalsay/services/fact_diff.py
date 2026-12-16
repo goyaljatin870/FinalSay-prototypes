@@ -1,0 +1,515 @@
+"""Shared structured factual extraction and comparison for FinalSay notices.
+
+Used by both ``SemanticComparisonModel``, ``MockComparisonModel``, and
+``services/comparison.py`` so high semantic cosine/NLI similarity on boilerplate
+clauses can never mask altered dates, fees, times, rooms, course codes,
+reference numbers, departments, negations, or status flips.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+
+UNICODE_TOKEN_RE = re.compile(r"[a-z0-9\u0900-\u097f\u0a00-\u0a7f\u0c80-\u0cff]+")
+
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_MONTH_PAT = "|".join(re.escape(m) for m in sorted(_MONTHS, key=len, reverse=True))
+
+_DATE_TOKEN_RE = re.compile(
+    rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PAT})\.?(?:,?\s+(20\d{{2}}))?\b"
+    rf"|\b({_MONTH_PAT})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(20\d{{2}}))?\b",
+    re.IGNORECASE,
+)
+_NUMERIC_DMY_RE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?!\d)")
+_NUMERIC_YMD_RE = re.compile(r"(?<!\d)(20\d{2})-(\d{1,2})-(\d{1,2})(?!\d)")
+
+_SCRAPER_HEADER_LINE_RE = re.compile(
+    r"^\s*(?:issued\s+by|subject|title|department|circular\s+code|"
+    r"publication\s+date|published(?:\s+date|\s+on)?|official\s+listing)\s*:",
+    re.IGNORECASE,
+)
+_POSTED_HEADER_LINE_RE = re.compile(
+    r"^\s*(?:issued\s+by\s*:|subject\s*:|title\s*:|department\s*:|circular\s+code\s*:|"
+    r"publication\s+date\s*:|published(?:\s+date|\s+on)?\s*:|official\s+listing\s*:|"
+    r"ref(?:erence)?\s*(?:no\.?|number)?\s*[:.]|dated?\s*:)",
+    re.IGNORECASE,
+)
+
+_AMOUNT_PERCENT_RE = re.compile(
+    r"(?:(?:₹|\bINR\b|\bRs\.?|\$)\s*\d[\d,]*(?:\.\d{1,2})?|\b\d+(?:\.\d+)?%)",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(
+    r"\b(?:(\d{1,2})(?::(\d{2}))?\s*([ap]\.?m\.?)|(\d{1,2}):(\d{2})\s*(?:hrs?|hours?))\b",
+    re.IGNORECASE,
+)
+_VENUE_RE = re.compile(
+    r"\b(room(?:\s+no\.?)?|hall|auditorium|block|lt|lecture\s+theatre|lab(?:oratory)?|wing|floor|building)\s*[:#\-]?\s*([a-z0-9]{1,6}(?:-[a-z0-9]{1,4})?)\b",
+    re.IGNORECASE,
+)
+_COURSE_CODE_RE = re.compile(
+    r"\b([A-Z]{2,5}[-\s]?\d{3,4}[A-Z]?)\b"
+)
+_ACADEMIC_YEAR_RE = re.compile(r"\b(20\d{2})\s*[-–/]\s*(20\d{2}|\d{2})\b")
+_SEMESTER_RE = re.compile(
+    r"\b(?:sem(?:ester)?\s*[-\s:]?\s*([ivx]{1,4}|\d{1,2})|(odd|even)\s+semester)\b",
+    re.IGNORECASE,
+)
+_REF_LINE_RE = re.compile(
+    r"\b(?:ref(?:erence)?|order|notice|circular|memo|f|letter)\s*(?:no\.?|number)?\s*[:.\-#]?\s*([A-Z0-9][A-Z0-9/.\-_]{2,40}\d[A-Z0-9/.\-_]*)",
+    re.IGNORECASE,
+)
+_DEPT_RE = re.compile(
+    r"\b((?:department|dept\.?|school|centre|center|faculty)\s+of\s+[a-z][a-z\s&,\-]{2,48}?)(?=[.;,\n]|$|\s+(?:for|on|at|in|will|has|is|are|dated)\b)",
+    re.IGNORECASE,
+)
+
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no\s+longer|never|neither|nor|cannot|can't|will\s+not|won't|"
+    r"is\s+not|isn't|are\s+not|aren't|shall\s+not|must\s+not|should\s+not|"
+    r"do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|waived|no\s+fee)\b",
+    re.IGNORECASE,
+)
+_MODALITY_POS_RE = re.compile(
+    r"\b(?:mandatory|compulsory|must|required|allowed|permitted|eligible|refund(?:ed|able)?)\b",
+    re.IGNORECASE,
+)
+_MODALITY_NEG_RE = re.compile(
+    r"\b(?:optional|exempt(?:ed)?|prohibited|forbidden|barred|ineligible|no\s+refund|not\s+permitted)\b",
+    re.IGNORECASE,
+)
+_STATUS_PAIRS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "registration_status",
+        re.compile(r"\b(?:registration|portal|window|application|allotment)\s+(?:is\s+|are\s+)?(?:now\s+)?open\b", re.I),
+        re.compile(r"\b(?:registration|portal|window|application|allotment)\s+(?:is\s+|are\s+)?(?:now\s+)?closed\b", re.I),
+    ),
+    (
+        "schedule_action",
+        re.compile(r"\b(?:postponed|rescheduled|deferred)\b", re.I),
+        re.compile(r"\b(?:cancelled|canceled|withdrawn)\b", re.I),
+    ),
+    (
+        "delivery_mode",
+        re.compile(r"\b(?:online|virtual|remote)\s+(?:mode|exam|examination|classes?|test)\b", re.I),
+        re.compile(r"\b(?:offline|in-person|physical)\s+(?:mode|exam|examination|classes?|test)\b", re.I),
+    ),
+)
+
+_VENUE_NON_CODES = {"is", "are", "was", "will", "the", "for", "and", "of", "in", "on", "at", "no", "to"}
+
+
+@dataclass(frozen=True)
+class FactualDifference:
+    category: str
+    label: str
+    official_value: str
+    submitted_value: str
+    summary: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "category": self.category,
+            "label": self.label,
+            "official_value": self.official_value,
+            "submitted_value": self.submitted_value,
+            "summary": self.summary,
+        }
+
+
+def unicode_tokens(text: str | None) -> set[str]:
+    if not text:
+        return set()
+    return {t for t in UNICODE_TOKEN_RE.findall(text.lower()) if len(t) > 2}
+
+
+def strip_scraper_wrappers(text: str) -> str:
+    kept = [line for line in text.splitlines() if not _SCRAPER_HEADER_LINE_RE.match(line)]
+    cleaned = "\n".join(kept).strip()
+    return cleaned if cleaned else text
+
+
+def strip_posted_headers(text: str) -> str:
+    kept = [line for line in text.splitlines() if not _POSTED_HEADER_LINE_RE.match(line)]
+    cleaned = "\n".join(kept).strip()
+    return cleaned if len(unicode_tokens(cleaned)) >= 3 else strip_scraper_wrappers(text)
+
+
+def extract_full_dates(text: str) -> list[tuple[int, int, int | None]]:
+    """Return ``(month, day, year)`` tuples parsed from ``text``."""
+    dates: list[tuple[int, int, int | None]] = []
+    for m in _DATE_TOKEN_RE.finditer(text):
+        if m.group(1) and m.group(2):
+            day, month_name = int(m.group(1)), m.group(2).lower()
+            year = int(m.group(3)) if m.group(3) else None
+        elif m.group(4) and m.group(5):
+            month_name, day = m.group(4).lower(), int(m.group(5))
+            year = int(m.group(6)) if m.group(6) else None
+        else:
+            continue
+        month = _MONTHS.get(month_name)
+        if month is not None and 1 <= day <= 31:
+            dates.append((month, day, year))
+    for m in _NUMERIC_YMD_RE.finditer(text):
+        year, month, day = (int(p) for p in m.groups())
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            dates.append((month, day, year))
+    for m in _NUMERIC_DMY_RE.finditer(text):
+        day, month, raw_year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        year = 2000 + raw_year if raw_year < 100 else raw_year
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            dates.append((month, day, year))
+    return dates
+
+
+def dates_conflict(
+    premise_dates: list[tuple[int, int, int | None]] | set[tuple[int, int, int | None]],
+    hypothesis_dates: list[tuple[int, int, int | None]] | set[tuple[int, int, int | None]],
+) -> bool:
+    if not premise_dates or not hypothesis_dates:
+        return False
+    p_md = {(m, d) for m, d, _y in premise_dates}
+    h_md = {(m, d) for m, d, _y in hypothesis_dates}
+    if p_md != h_md:
+        return True
+    p_years = {(m, d): y for m, d, y in premise_dates if y is not None}
+    h_years = {(m, d): y for m, d, y in hypothesis_dates if y is not None}
+    return any(
+        md in h_years and p_years[md] != h_years[md]
+        for md in p_years
+    )
+
+
+def _format_dates(dates: list[tuple[int, int, int | None]]) -> str:
+    seen: list[str] = []
+    for m, d, y in dates:
+        s = f"{d:02d}/{m:02d}/{y}" if y else f"{d:02d}/{m:02d}"
+        if s not in seen:
+            seen.append(s)
+    return ", ".join(seen)
+
+
+def _normalize_amount_token(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw.casefold())
+    cleaned = cleaned.replace("rs.", "rs").replace("₹", "rs").replace("inr", "rs")
+    return cleaned.replace(",", "")
+
+
+def extract_times(text: str) -> set[str]:
+    times: set[str] = set()
+    for m in _TIME_RE.finditer(text):
+        if m.group(1):
+            hr = int(m.group(1))
+            mn = int(m.group(2) or 0)
+            ampm = m.group(3).replace(".", "").lower()
+            if 1 <= hr <= 12 and 0 <= mn < 60:
+                if ampm == "pm" and hr != 12:
+                    hr += 12
+                elif ampm == "am" and hr == 12:
+                    hr = 0
+                times.add(f"{hr:02d}:{mn:02d}")
+        elif m.group(4):
+            hr = int(m.group(4))
+            mn = int(m.group(5))
+            if 0 <= hr <= 23 and 0 <= mn < 60:
+                times.add(f"{hr:02d}:{mn:02d}")
+    return times
+
+
+def extract_venues(text: str) -> set[str]:
+    venues: set[str] = set()
+    for m in _VENUE_RE.finditer(text):
+        kind = re.sub(r"\s+", " ", m.group(1).lower()).replace("room no.", "room").replace("room no", "room").strip()
+        code = m.group(2).upper()
+        if code.lower() in _VENUE_NON_CODES:
+            continue
+        venues.add(f"{kind} {code}")
+    return venues
+
+
+def extract_course_codes(text: str) -> set[str]:
+    codes: set[str] = set()
+    for m in _COURSE_CODE_RE.finditer(text):
+        raw = re.sub(r"[\s\-]+", "", m.group(1).upper())
+        prefix = re.match(r"^[A-Z]+", raw)
+        if not prefix:
+            continue
+        p = prefix.group(0)
+        if p.lower() in _MONTHS or p in {"REF", "ORD", "MEM", "NOT", "SEM", "INR", "RS", "EXT", "YEAR", "DATE", "ROOM", "HALL"}:
+            continue
+        codes.add(raw)
+    return codes
+
+
+def extract_academic_terms(text: str) -> set[str]:
+    terms: set[str] = set()
+    for m in _ACADEMIC_YEAR_RE.finditer(text):
+        y1, y2 = m.group(1), m.group(2)
+        if len(y2) == 2:
+            y2 = f"{y1[:2]}{y2}"
+        terms.add(f"{y1}-{y2}")
+    for m in _SEMESTER_RE.finditer(text):
+        if m.group(1):
+            terms.add(f"sem-{m.group(1).lower()}")
+        elif m.group(2):
+            terms.add(f"sem-{m.group(2).lower()}")
+    return terms
+
+
+def extract_reference_numbers(text: str) -> set[str]:
+    refs: set[str] = set()
+    for m in _REF_LINE_RE.finditer(text):
+        norm = re.sub(r"[^A-Z0-9]", "", m.group(1).upper())
+        if len(norm) >= 4:
+            refs.add(norm)
+    return refs
+
+
+def extract_departments(text: str) -> set[str]:
+    depts: set[str] = set()
+    for m in _DEPT_RE.finditer(text):
+        val = re.sub(r"\s+", " ", m.group(1).strip(" .,:;-")).lower()
+        if len(val) >= 8:
+            depts.add(val)
+    return depts
+
+
+def _sentence_split(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?\n])\s+", text.strip())
+    return [re.sub(r"\s+", " ", part).strip() for part in parts if len(unicode_tokens(part)) >= 3]
+
+
+def compare_structured_facts(
+    official_text: str,
+    submitted_text: str,
+    *,
+    official_issuer: str | None = None,
+    submitted_issuer: str | None = None,
+) -> list[FactualDifference]:
+    """Extract and compare critical notice facts across two notices.
+
+    Only compares fields present on both sides (or fabricated reference numbers)
+    to avoid false-positive mismatches on partial summaries.
+    """
+    p_body = strip_posted_headers(official_text or "")
+    h_body = strip_posted_headers(submitted_text or "")
+    diffs: list[FactualDifference] = []
+
+    # 1. Dates in body
+    p_dates = extract_full_dates(p_body)
+    h_dates = extract_full_dates(h_body)
+    if p_dates and h_dates and dates_conflict(p_dates, h_dates):
+        p_s, h_s = _format_dates(p_dates), _format_dates(h_dates)
+        diffs.append(
+            FactualDifference(
+                category="dates",
+                label="Dates / Deadlines",
+                official_value=p_s,
+                submitted_value=h_s,
+                summary=f"Date conflict: official lists {p_s}, whereas submitted copy states {h_s}.",
+            )
+        )
+
+    # 2. Fees / monetary amounts / percentages
+    p_amounts = {_normalize_amount_token(m.group(0)) for m in _AMOUNT_PERCENT_RE.finditer(p_body)}
+    h_amounts = {_normalize_amount_token(m.group(0)) for m in _AMOUNT_PERCENT_RE.finditer(h_body)}
+    if p_amounts and h_amounts and p_amounts != h_amounts:
+        p_pct = {a for a in p_amounts if a.endswith("%")}
+        h_pct = {a for a in h_amounts if a.endswith("%")}
+        p_money = p_amounts - p_pct
+        h_money = h_amounts - h_pct
+        if (p_pct and h_pct and p_pct != h_pct) or (p_money and h_money and p_money != h_money):
+            diffs.append(
+                FactualDifference(
+                    category="fees",
+                    label="Fee / Monetary / Percentage",
+                    official_value=", ".join(sorted(p_amounts)),
+                    submitted_value=", ".join(sorted(h_amounts)),
+                    summary=f"Fee/percentage mismatch: official {sorted(p_amounts)} vs submitted {sorted(h_amounts)}.",
+                )
+            )
+
+    # 3. Examination / event times
+    p_times = extract_times(p_body)
+    h_times = extract_times(h_body)
+    if p_times and h_times and p_times != h_times:
+        diffs.append(
+            FactualDifference(
+                category="times",
+                label="Examination / Event Time",
+                official_value=", ".join(sorted(p_times)),
+                submitted_value=", ".join(sorted(h_times)),
+                summary=f"Time mismatch: official {sorted(p_times)} vs submitted {sorted(h_times)}.",
+            )
+        )
+
+    # 4. Rooms / halls / venues
+    p_venues = extract_venues(p_body)
+    h_venues = extract_venues(h_body)
+    if p_venues and h_venues and p_venues != h_venues:
+        diffs.append(
+            FactualDifference(
+                category="venues",
+                label="Room / Venue",
+                official_value=", ".join(sorted(p_venues)),
+                submitted_value=", ".join(sorted(h_venues)),
+                summary=f"Venue/room mismatch: official {sorted(p_venues)} vs submitted {sorted(h_venues)}.",
+            )
+        )
+
+    # 5. Course codes
+    p_codes = extract_course_codes(p_body)
+    h_codes = extract_course_codes(h_body)
+    if p_codes and h_codes and p_codes != h_codes:
+        diffs.append(
+            FactualDifference(
+                category="course_codes",
+                label="Course Code",
+                official_value=", ".join(sorted(p_codes)),
+                submitted_value=", ".join(sorted(h_codes)),
+                summary=f"Course code mismatch: official {sorted(p_codes)} vs submitted {sorted(h_codes)}.",
+            )
+        )
+
+    # 6. Academic year / semester
+    p_terms = extract_academic_terms(official_text or "")
+    h_terms = extract_academic_terms(submitted_text or "")
+    if p_terms and h_terms and p_terms != h_terms:
+        diffs.append(
+            FactualDifference(
+                category="academic_term",
+                label="Academic Year / Semester",
+                official_value=", ".join(sorted(p_terms)),
+                submitted_value=", ".join(sorted(h_terms)),
+                summary=f"Academic year/semester mismatch: official {sorted(p_terms)} vs submitted {sorted(h_terms)}.",
+            )
+        )
+
+    # 7. Reference / circular / order numbers
+    p_refs = extract_reference_numbers(official_text or "")
+    h_refs = extract_reference_numbers(submitted_text or "")
+    if p_refs and h_refs and p_refs != h_refs:
+        diffs.append(
+            FactualDifference(
+                category="reference_no",
+                label="Reference / Order No.",
+                official_value=", ".join(sorted(p_refs)),
+                submitted_value=", ".join(sorted(h_refs)),
+                summary=f"Reference number mismatch: official {sorted(p_refs)} vs submitted {sorted(h_refs)}.",
+            )
+        )
+
+    # 8. Departments / issuer mismatch
+    p_depts = extract_departments(p_body)
+    h_depts = extract_departments(h_body)
+    if p_depts and h_depts and p_depts != h_depts:
+        diffs.append(
+            FactualDifference(
+                category="department",
+                label="Department",
+                official_value=", ".join(sorted(p_depts)),
+                submitted_value=", ".join(sorted(h_depts)),
+                summary=f"Department mismatch: official {sorted(p_depts)} vs submitted {sorted(h_depts)}.",
+            )
+        )
+    if official_issuer and submitted_issuer:
+        oi = " ".join(official_issuer.lower().split())
+        si = " ".join(submitted_issuer.lower().split())
+        if oi != si and oi not in si and si not in oi:
+            diffs.append(
+                FactualDifference(
+                    category="issuer",
+                    label="Issuing Authority",
+                    official_value=official_issuer,
+                    submitted_value=submitted_issuer,
+                    summary=f"Issuer mismatch: official '{official_issuer}' vs submitted '{submitted_issuer}'.",
+                )
+            )
+
+    # 9. Status flips (open vs closed, postponed vs cancelled, online vs offline)
+    for status_name, pat_a, pat_b in _STATUS_PAIRS:
+        p_a, p_b = bool(pat_a.search(p_body)), bool(pat_b.search(p_body))
+        h_a, h_b = bool(pat_a.search(h_body)), bool(pat_b.search(h_body))
+        if (p_a and h_b and not p_b) or (p_b and h_a and not p_a):
+            diffs.append(
+                FactualDifference(
+                    category=status_name,
+                    label="Notice Status / Action",
+                    official_value="Postponed/Open/Online" if p_a else "Cancelled/Closed/Offline",
+                    submitted_value="Cancelled/Closed/Offline" if h_b else "Postponed/Open/Online",
+                    summary=f"Conflicting {status_name.replace('_', ' ')} between official notice and submitted copy.",
+                )
+            )
+
+    # 10. Per-clause negation, modality, and numeric edits on aligned sentences
+    p_sents = _sentence_split(p_body)
+    h_sents = _sentence_split(h_body)
+    for s_h in h_sents:
+        h_toks = unicode_tokens(s_h)
+        best_s_p = None
+        best_sim = 0.0
+        for s_p in p_sents:
+            p_toks = unicode_tokens(s_p)
+            sim = len(p_toks & h_toks) / max(1, len(p_toks | h_toks))
+            if sim > best_sim:
+                best_sim = sim
+                best_s_p = s_p
+        if best_s_p is None or best_sim < 0.55:
+            continue
+        p_neg = bool(_NEGATION_RE.search(best_s_p))
+        h_neg = bool(_NEGATION_RE.search(s_h))
+        if p_neg != h_neg:
+            diffs.append(
+                FactualDifference(
+                    category="negation",
+                    label="Negation / Policy Flip",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Altered negation in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+        p_pos_mod = bool(_MODALITY_POS_RE.search(best_s_p))
+        p_neg_mod = bool(_MODALITY_NEG_RE.search(best_s_p))
+        h_pos_mod = bool(_MODALITY_POS_RE.search(s_h))
+        h_neg_mod = bool(_MODALITY_NEG_RE.search(s_h))
+        if (p_pos_mod != h_pos_mod or p_neg_mod != h_neg_mod) and (
+            (p_pos_mod and h_neg_mod) or (p_neg_mod and h_pos_mod)
+        ):
+            diffs.append(
+                FactualDifference(
+                    category="modality",
+                    label="Mandatory vs Optional / Eligibility",
+                    official_value=best_s_p[:140],
+                    submitted_value=s_h[:140],
+                    summary=f"Altered requirement in matching clause: official '{best_s_p[:90]}' vs submitted '{s_h[:90]}'.",
+                )
+            )
+            break
+        p_nums = {
+            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", best_s_p)
+            if not re.fullmatch(r"20\d{2}", tok)
+        }
+        h_nums = {
+            tok for tok in re.findall(r"\b\d{2,}(?:\.\d+)?%?\b", s_h)
+            if not re.fullmatch(r"20\d{2}", tok)
+        }
+        if p_nums and h_nums and p_nums != h_nums:
+            diffs.append(
+                FactualDifference(
+                    category="numeric",
+                    label="Numeric Value",
+                    official_value=", ".join(sorted(p_nums)),
+                    submitted_value=", ".join(sorted(h_nums)),
+                    summary=f"Altered numeric values ({sorted(p_nums)} vs {sorted(h_nums)}) in matching clause.",
+                )
+            )
+            break
+
+    return diffs

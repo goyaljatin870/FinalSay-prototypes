@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Link, Navigate, Route, Routes } from 'react-router-dom'
 import NavBar from './components/NavBar'
 import ProtectedRoute from './components/ProtectedRoute'
 import { useAuth } from './auth/AuthContext'
@@ -70,10 +70,62 @@ const AdminNoticesPage = lazy(() => import('./pages/admin/NoticesPage'))
 const ProvenancePage = lazy(() => import('./pages/admin/ProvenancePage'))
 const PublishPage = lazy(() => import('./pages/issuer/PublishPage'))
 
-// The landing route sends each role to its natural home screen.
+function LandingOverview() {
+  return (
+    <div className="stack">
+      <section className="card landing-hero">
+        <p className="eyebrow">University Notice Verification Portal</p>
+        <h1>Verify campus notices against official institutional records.</h1>
+        <p className="muted">
+          FinalSay compares forwarded PDFs, images, and announcements against synced university portals
+          using OCR, structured fact checks, and semantic NLI — highlighting changed dates, fees,
+          deadlines, and reference numbers before you act.
+        </p>
+        <div className="row">
+          <Link to="/login" className="btn-link">
+            <button type="button">Log in</button>
+          </Link>
+          <Link to="/register" className="btn-link">
+            <button type="button" className="btn-secondary">Create student account</button>
+          </Link>
+        </div>
+        <div className="landing-features">
+          <div className="landing-feature-card">
+            <h3>Official Source Sync</h3>
+            <p className="muted">Continuously tracks verified university portals and official PDF circulars.</p>
+          </div>
+          <div className="landing-feature-card">
+            <h3>Factual &amp; Semantic Checks</h3>
+            <p className="muted">Detects altered dates, fees, times, rooms, course codes, and status flips.</p>
+          </div>
+          <div className="landing-feature-card">
+            <h3>Tamper-Evident Audit</h3>
+            <p className="muted">Anchors SHA-256 notice hashes with daily Merkle proofs for integrity checks.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function NotFoundPage() {
+  return (
+    <div className="narrow">
+      <section className="card">
+        <p className="eyebrow">404</p>
+        <h1>Page not found</h1>
+        <p className="muted">The page you requested does not exist or has been moved.</p>
+        <Link to="/"><button type="button">Return home</button></Link>
+      </section>
+    </div>
+  )
+}
+
+// The landing route sends each authenticated role to its natural home screen.
 function Home() {
-  const { user } = useAuth()
-  if (!user) return <Navigate to="/login" replace />
+  const { user, loading } = useAuth()
+  if (loading) return <p className="muted" role="status">Loading session…</p>
+  if (!user) return <LandingOverview />
   switch (user.role) {
     case 'reviewer':
       return <Navigate to="/reviewer/queue" replace />
@@ -89,9 +141,9 @@ function Home() {
 export default function App() {
   return (
     <div className="app">
-      <NavBar />
-      <main className="content">
-        <RouteErrorBoundary>
+      <RouteErrorBoundary>
+        <NavBar />
+        <main id="main-content" tabIndex={-1} className="content">
           <Suspense fallback={<p className="muted" role="status">Loading page…</p>}>
             <Routes>
             <Route path="/" element={<Home />} />
@@ -236,11 +288,11 @@ export default function App() {
             }
           />
 
-          <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <Route path="*" element={<NotFoundPage />} />
+            </Routes>
           </Suspense>
-        </RouteErrorBoundary>
-      </main>
+        </main>
+      </RouteErrorBoundary>
     </div>
   )
 }

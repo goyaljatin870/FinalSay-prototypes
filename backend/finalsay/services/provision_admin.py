@@ -25,8 +25,8 @@ def create_first_admin(
     db: Session, email: str, password: str, display_name: str | None = None
 ) -> User:
     normalized_email = normalize_email_address(email)
-    if len(password) < 16:
-        raise ValueError("administrator passwords must contain at least 16 characters")
+    if len(password) < 16 or len(password.encode("utf-8")) > 72:
+        raise ValueError("administrator passwords must be at least 16 characters and at most 72 UTF-8 bytes")
     if db.scalar(select(User).where(func.lower(User.email) == normalized_email)) is not None:
         raise ValueError("an account with this email already exists; no role was changed")
     admins = db.scalar(select(func.count(User.id)).where(User.role == "admin")) or 0

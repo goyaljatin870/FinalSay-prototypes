@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from finalsay.config import get_settings
@@ -109,21 +110,33 @@ class LocalHashChainAnchor(Anchor):
         self._db = db
 
     def anchor(self, root_hash: str, batch_id: str | None = None, issuer_id: str | None = None) -> AnchorRef:
-        last = self._db.scalar(
-            select(AnchorBlock).order_by(AnchorBlock.index.desc()).limit(1)
+        is_pg = bool(
+            getattr(self._db, "bind", None) is not None
+            and self._db.bind.dialect.name == "postgresql"
         )
-        index = (last.index + 1) if last is not None else 0
-        prev_hash = last.this_hash if last is not None else None
-        this_hash = self._compute_hash(index, prev_hash, root_hash)
-        self._db.add(
-            AnchorBlock(
-                index=index,
-                prev_hash=prev_hash,
-                data_hash=root_hash,
-                this_hash=this_hash,
-            )
-        )
-        self._db.flush()
+        for attempt in range(3):
+            query = select(AnchorBlock).order_by(AnchorBlock.index.desc()).limit(1)
+            if is_pg:
+                query = query.with_for_update()
+            last = self._db.scalar(query)
+            index = (last.index + 1) if last is not None else 0
+            prev_hash = last.this_hash if last is not None else None
+            this_hash = self._compute_hash(index, prev_hash, root_hash)
+            try:
+                with self._db.begin_nested():
+                    self._db.add(
+                        AnchorBlock(
+                            index=index,
+                            prev_hash=prev_hash,
+                            data_hash=root_hash,
+                            this_hash=this_hash,
+                        )
+                    )
+                    self._db.flush()
+                break
+            except IntegrityError:
+                if attempt == 2:
+                    raise
         return AnchorRef(
             kind=self.kind,
             ref=this_hash,
@@ -288,13 +301,14 @@ class PolygonAmoyAnchor(Anchor):
             try:
                 nonce = w3.eth.get_transaction_count(account.address, "pending")
                 call = contract.functions.anchorRoot(root_bytes, batch_bytes, issuer_bytes)
+                gas_price = int(w3.eth.gas_price)
                 tx = call.build_transaction(
                     {
                         "from": account.address,
                         "nonce": nonce,
-                        "chainId": AMOY_CHAIN_ID,
+                        "chainId": int(settings.polygon_chain_id),
                         "gas": 160_000,
-                        "gasPrice": int(w3.eth.gas_price),
+                        "gasPrice": max(gas_price, int(gas_price * 115 // 100)),
                     }
                 )
                 signed = account.sign_transaction(tx)
@@ -609,4 +623,6 @@ def get_anchor(db: Session) -> Anchor:
     settings = get_settings()
     if settings.anchor == "polygon":
         return PolygonAmoyAnchor(db)
-    return LocalHashChainAnchor(db)
+    if settings.anchor == "local":
+        return LocalHashChainAnchor(db)
+    raise ValueError(f"Unsupported anchor mode: {settings.anchor!r}")

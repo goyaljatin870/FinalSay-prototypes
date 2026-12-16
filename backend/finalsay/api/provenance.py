@@ -115,6 +115,6 @@ def verify(
                 detail="Tamper simulation is disabled in production.",
             )
     result = provenance.verify_notice(db, notice_id, tamper=tamper)
-    if result.details.get("anchor_kind") == "polygon":
+    if db.dirty or result.details.get("anchor_kind") == "polygon":
         db.commit()
     return VerifyResponse(**result.as_dict())

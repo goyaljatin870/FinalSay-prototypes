@@ -8,7 +8,15 @@ from sqlalchemy.orm import Session, joinedload
 
 from finalsay.auth import require_role
 from finalsay.db import get_db
-from finalsay.models import Institution, MerkleRoot, Notice, ReviewCase, User
+from finalsay.models import (
+    Institution,
+    MerkleRoot,
+    Notice,
+    RelationEdge,
+    ReviewCase,
+    ScrapeRun,
+    User,
+)
 from finalsay.schemas import (
     AdminStatsOut,
     AdminUserOut,
@@ -132,6 +140,50 @@ def admin_stats(db: Session = Depends(get_db)) -> AdminStatsOut:
         )
     ).one()
 
+    latest_edge_subq = (
+        select(func.max(RelationEdge.id).label("edge_id"))
+        .join(Notice, Notice.id == RelationEdge.src_notice_id)
+        .where(Notice.kind == "submission")
+        .group_by(RelationEdge.src_notice_id)
+        .subquery()
+    )
+    review_and_edge = db.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (RelationEdge.label == "consistent", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            RelationEdge.label.in_(("contradictory", "cancelled", "corrected", "extended", "superseded")),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (RelationEdge.label == "unresolved", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+        .select_from(RelationEdge)
+        .join(latest_edge_subq, RelationEdge.id == latest_edge_subq.c.edge_id)
+    ).one()
+
     open_review_cases = db.scalar(
         select(func.count(ReviewCase.id)).where(ReviewCase.status == "open")
     ) or 0
@@ -147,11 +199,71 @@ def admin_stats(db: Session = Depends(get_db)) -> AdminStatsOut:
         archived_official_notices=int(notice_row[3] or 0),
         rejected_official_notices=int(notice_row[4] or 0),
         total_submissions=int(notice_row[5] or 0),
+        consistent_submissions=int(review_and_edge[0] or 0),
+        suspicious_submissions=int(review_and_edge[1] or 0),
+        unresolved_submissions=int(review_and_edge[2] or 0),
         open_review_cases=int(open_review_cases),
         active_sources=int(source_row[0] or 0),
         poll_enabled_sources=int(source_row[1] or 0),
         total_merkle_roots=int(total_merkle_roots),
     )
+
+
+@router.get("/activity")
+def admin_recent_activity(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Return real database-backed recent submissions and source poll runs."""
+    latest_edge_ids = (
+        select(
+            RelationEdge.src_notice_id,
+            func.max(RelationEdge.id).label("latest_edge_id"),
+        )
+        .group_by(RelationEdge.src_notice_id)
+        .subquery()
+    )
+    sub_rows = db.execute(
+        select(Notice, RelationEdge, Institution.name)
+        .outerjoin(latest_edge_ids, latest_edge_ids.c.src_notice_id == Notice.id)
+        .outerjoin(RelationEdge, RelationEdge.id == latest_edge_ids.c.latest_edge_id)
+        .outerjoin(Institution, Institution.id == Notice.institution_id)
+        .where(Notice.kind == "submission")
+        .order_by(Notice.created_at.desc(), Notice.id.desc())
+        .limit(8)
+    ).all()
+    recent_submissions = [
+        {
+            "id": notice.id,
+            "title": notice.title or ((notice.redacted_text or "")[:64] + ("…" if len(notice.redacted_text or "") > 64 else "")),
+            "institution_name": inst_name,
+            "label": edge.label if edge else "unresolved",
+            "verdict": edge.student_verdict if edge else "NEEDS_MANUAL_VERIFICATION",
+            "confidence": float(edge.confidence) if edge else 0.0,
+            "created_at": notice.created_at.isoformat() + "Z" if notice.created_at else None,
+        }
+        for notice, edge, inst_name in sub_rows
+    ]
+    run_rows = db.execute(
+        select(ScrapeRun, Institution.name)
+        .join(Institution, Institution.id == ScrapeRun.institution_id)
+        .order_by(ScrapeRun.started_at.desc(), ScrapeRun.id.desc())
+        .limit(6)
+    ).all()
+    recent_scrapes = [
+        {
+            "id": run.id,
+            "institution_name": inst_name,
+            "status": run.status,
+            "found": run.found,
+            "created": run.created,
+            "modified": run.modified,
+            "started_at": run.started_at.isoformat() + "Z" if run.started_at else None,
+            "completed_at": run.completed_at.isoformat() + "Z" if run.completed_at else None,
+        }
+        for run, inst_name in run_rows
+    ]
+    return {
+        "recent_submissions": recent_submissions,
+        "recent_scrapes": recent_scrapes,
+    }
 
 
 @router.get("/users", response_model=AdminUserPage)

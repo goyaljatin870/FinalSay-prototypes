@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from finalsay.auth import ensure_notice_access, get_current_user
+from finalsay.auth import enforce_heavy_rate_limit, ensure_notice_access, get_current_user
 from finalsay.db import get_db
 from finalsay.models import Institution, Notice, NoticeDocumentExtraction, RelationEdge, User
 from finalsay.schemas import (
@@ -314,14 +314,18 @@ def notice_versions(
         Notice.source_key == notice.source_key,
     )
     if notice.kind == "official" and current_user.role != "admin":
-        version_query = version_query.where(Notice.admin_status.notin_(("rejected", "flagged")))
+        version_query = version_query.where(Notice.admin_status.notin_(("rejected", "flagged", "archived")))
     versions = db.scalars(
         version_query.order_by(Notice.version_no.asc(), Notice.id.asc())
     ).all()
     return list(versions)
 
 
-@router.get("/{submission_id}/candidates", response_model=list[CandidateOut])
+@router.get(
+    "/{submission_id}/candidates",
+    response_model=list[CandidateOut],
+    dependencies=[Depends(enforce_heavy_rate_limit)],
+)
 def candidates(
     submission_id: int,
     db: Session = Depends(get_db),

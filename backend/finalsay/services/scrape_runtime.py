@@ -290,6 +290,21 @@ def is_scrape_running() -> bool:
     if not _SCRAPE_LOCK.acquire(blocking=False):
         return True
     try:
+        if engine.dialect.name == "postgresql":
+            with engine.connect() as connection:
+                acquired = connection.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_key)"),
+                    {"lock_key": _POSTGRES_ADVISORY_LOCK_KEY},
+                ).scalar_one()
+                if acquired:
+                    connection.execute(
+                        text("SELECT pg_advisory_unlock(:lock_key)"),
+                        {"lock_key": _POSTGRES_ADVISORY_LOCK_KEY},
+                    )
+                    connection.commit()
+                    return False
+                connection.commit()
+                return True
         if engine.dialect.name == "sqlite":
             database_path = engine.url.database
             if database_path and database_path != ":memory:":

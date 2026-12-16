@@ -17,7 +17,10 @@ export default function LoginPage() {
   }, [])
 
   const rawFrom = (location.state as { from?: string } | null)?.from || '/'
-  const from = rawFrom.startsWith('/login') ? '/' : rawFrom
+  const from =
+    rawFrom.startsWith('/') && !rawFrom.startsWith('//') && !rawFrom.startsWith('/login')
+      ? rawFrom
+      : '/'
 
   if (!loading && user) {
     return <Navigate to={from} replace />

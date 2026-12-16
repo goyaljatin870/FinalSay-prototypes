@@ -166,6 +166,7 @@ def clean() -> dict[str, int]:
             or_(
                 BenchmarkAnnotation.pair_id.in_(benchmark_pair_ids or {-1}),
                 BenchmarkAnnotation.user_id.is_(None),
+                BenchmarkAnnotation.user_id.in_(demo_user_ids or {-1}),
             )
         ).delete(synchronize_session=False)
         summary["benchmark_pairs"] = db.query(BenchmarkPair).filter(
@@ -265,6 +266,11 @@ def clean() -> dict[str, int]:
             summary["institutions"] = 0
 
         if demo_user_ids:
+            db.execute(
+                update(Notice)
+                .where(Notice.admin_reviewed_by.in_(demo_user_ids))
+                .values(admin_reviewed_by=None)
+            )
             db.query(CategoryFollow).filter(
                 CategoryFollow.user_id.in_(demo_user_ids)
             ).delete(synchronize_session=False)
