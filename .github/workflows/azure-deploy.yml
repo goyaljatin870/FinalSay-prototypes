@@ -255,6 +255,7 @@ jobs:
           APP_NAME: ${{ vars.AZURE_CONTAINER_APP_NAME }}
           RG_NAME: ${{ vars.AZURE_RESOURCE_GROUP }}
           IMAGE: ${{ steps.img.outputs.name }}
+          FORCE_DEPLOY_POLLER: "true"
         run: |
           if [ -z "$CRON_SECRET" ]; then
             echo "FINALSAY_CRON_SECRET not configured; skipping India poller execution."
