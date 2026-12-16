@@ -9,11 +9,13 @@ requests. Statements are intentionally explicit so they remain auditable.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import threading
 from sqlalchemy import Date, Engine, bindparam, inspect, text
 
 from finalsay.services.notice_dates import parse_publication_date
 
 _MIGRATION_ADVISORY_LOCK_KEY = 88421001
+_MIGRATION_LOCK_STATE = threading.local()
 
 
 @contextmanager
@@ -22,12 +24,22 @@ def migration_lock(engine: Engine):
     if engine.dialect.name != "postgresql":
         yield
         return
-    with engine.connect() as lock_conn:
-        lock_conn.exec_driver_sql(f"SELECT pg_advisory_lock({_MIGRATION_ADVISORY_LOCK_KEY})")
-        lock_conn.commit()
+    depth = getattr(_MIGRATION_LOCK_STATE, "depth", 0)
+    if depth > 0:
+        _MIGRATION_LOCK_STATE.depth = depth + 1
         try:
             yield
         finally:
+            _MIGRATION_LOCK_STATE.depth = depth
+        return
+    with engine.connect() as lock_conn:
+        lock_conn.exec_driver_sql(f"SELECT pg_advisory_lock({_MIGRATION_ADVISORY_LOCK_KEY})")
+        lock_conn.commit()
+        _MIGRATION_LOCK_STATE.depth = 1
+        try:
+            yield
+        finally:
+            _MIGRATION_LOCK_STATE.depth = 0
             try:
                 lock_conn.exec_driver_sql(f"SELECT pg_advisory_unlock({_MIGRATION_ADVISORY_LOCK_KEY})")
                 lock_conn.commit()
