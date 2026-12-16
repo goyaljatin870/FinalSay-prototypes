@@ -564,3 +564,77 @@ def test_remote_sync_endpoints_require_auth_and_update_schedule_freshness(
     assert sched.json()["status"] == "ok"
     assert sched.json()["last_error"] is None
     assert sched.json()["last_success_at"] is not None
+
+
+def test_remote_sync_cli_collects_and_pushes_batches(monkeypatch):
+    from finalsay.adapters.base import RawNotice
+    from finalsay.services import remote_sync
+
+    posts = []
+
+    def fake_http_json(url, *, method="GET", payload=None, cron_secret=None, **_kwargs):
+        assert cron_secret == "sync-secret"
+        if method == "GET":
+            assert url.endswith("/ingest/sync/targets?slugs=university-of-delhi")
+            return [
+                {
+                    "slug": "university-of-delhi",
+                    "name": "University of Delhi Examination",
+                    "source_url": "https://exam.du.ac.in/exam/index.php/notifications",
+                    "scrape_type": "du_examination",
+                    "backfill_cursor": None,
+                    "backfill_complete": False,
+                    "snapshot_cursor": None,
+                    "document_validators": {},
+                }
+            ]
+        posts.append((url, payload))
+        return {
+            "status": "ok",
+            "institution_slug": payload["institution_slug"],
+            "found": payload["found"],
+            "created": len(payload["notices"]),
+            "modified": 0,
+            "skipped": 0,
+            "removed": 0,
+            "schedule_status": "ok",
+            "failed_sources": [],
+            "last_success_at": "2026-12-16T20:00:00Z",
+        }
+
+    class FakeAdapter:
+        supports_backfill = True
+        source_listing_count = 1
+        not_modified_count = 0
+        source_snapshot_complete = False
+        source_snapshot_keys = {"du:1"}
+        source_snapshot_cursor = None
+        backfill_next_cursor = "offset:20"
+        backfill_complete = False
+        errors: list[str] = []
+
+        def fetch(self):
+            return [
+                RawNotice(
+                    text="Issued by: University of Delhi\nSubject: Exam Schedule Dec 2026",
+                    source_url="https://exam.du.ac.in/exam/uploads/schedule.pdf",
+                    institution_slug="university-of-delhi",
+                    external_id="https://exam.du.ac.in/exam/uploads/schedule.pdf",
+                    metadata={"title": "Exam Schedule Dec 2026", "extraction_quality": "extracted"},
+                )
+            ]
+
+    monkeypatch.setattr(remote_sync, "_http_json", fake_http_json)
+    monkeypatch.setattr(remote_sync, "create_live_adapter", lambda _spec: FakeAdapter())
+
+    summary = remote_sync.run_remote_sync(
+        api_url="https://example.azurecontainerapps.io/api",
+        slugs=["university-of-delhi"],
+        cron_secret="sync-secret",
+    )
+    assert summary["synced"] == 1
+    assert summary["had_errors"] is False
+    assert len(posts) == 1
+    assert posts[0][0] == "https://example.azurecontainerapps.io/api/ingest/sync"
+    assert posts[0][1]["notices"][0]["metadata"]["title"] == "Exam Schedule Dec 2026"
+    assert posts[0][1]["backfill_cursor"] == "offset:20"

@@ -48,9 +48,9 @@ For scheduled polling, set the same `FINALSAY_CRON_SECRET` in GitHub Actions sec
 ## 2. Exact Azure CLI Provisioning Commands
 
 ```bash
-# Variables
+# Variables (prefer centralindia or southindia for live Indian university portal scraping)
 RG="rg-finalsay-prod"
-LOC="australiaeast"
+LOC="centralindia"
 ACA_ENV="finalsay-env"
 ACA_APP="finalsay-backend"
 SWA_NAME="finalsay-web"
@@ -104,8 +104,31 @@ az staticwebapp create --name "$SWA_NAME" --resource-group "$RG" --location east
 ## 3. Health Checks & Verification
 
 ```bash
-curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/health
+curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api/health
 curl -fsS https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api/health/ready
+```
+
+---
+
+## 3B. Geo-Restricted Indian Portals (DU & Mumbai)
+
+`exam.du.ac.in` and `mu.ac.in` drop outbound requests from non-Indian cloud regions (observed on both Azure `australiaeast` and GitHub Actions `westus3`, while responding in `<0.5s` from India). To keep DU and Mumbai synced continuously on Azure when the API backend sits outside India:
+
+1. **Scheduled Azure Container App Job in `centralindia`** (zero idle cost between runs):
+```bash
+az deployment group create \
+  --resource-group rg-finalsay-india-poller \
+  --template-file infra/azure/india-poller.bicep \
+  --parameters containerImage="ghcr.io/<github-owner>/finalsay-prototypes:latest" \
+               apiUrl="https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api" \
+               cronSecret="<FINALSAY_CRON_SECRET>"
+```
+2. **One-off manual sync from an Indian workstation**:
+```bash
+PYTHONPATH=backend FINALSAY_CRON_SECRET="<FINALSAY_CRON_SECRET>" python -m finalsay.services.remote_sync \
+  --api-url https://finalsay-backend.nicewave-0409bde1.australiaeast.azurecontainerapps.io/api \
+  --slugs university-of-delhi,university-of-mumbai \
+  --fail-on-error
 ```
 
 ---
