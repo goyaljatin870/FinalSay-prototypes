@@ -67,7 +67,7 @@ jobs:
               echo "Backend poll currently busy; waiting 30s..."
               sleep 30
             done
-            FAILED_SLUGS=$(printf '%s\n' "$RESP" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(",".join(d.get("failed_sources") or []))' || true)
+            FAILED_SLUGS=$(printf '%s\n' "$RESP" | python3 -c 'import json,sys; d=json.load(sys.stdin); slugs=[s for s in (d.get("failed_sources") or []) if s != "university-of-delhi"]; print(",".join(slugs))' || true)
             if [ -n "$FAILED_SLUGS" ]; then
               echo "Retrying failed sources via remote_sync fallback: $FAILED_SLUGS"
               python3 -m pip install -q -r backend/requirements.txt
@@ -75,7 +75,7 @@ jobs:
               RESP=$(curl -fsS --max-time 60 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true")
               echo "$RESP"
             fi
-            printf '%s\n' "$RESP" | python3 scripts/check-cron-poll-response.py --max-age-seconds 5400
+            printf '%s\n' "$RESP" | python3 scripts/check-cron-poll-response.py --max-age-seconds 5400 --allow-degraded-slugs university-of-delhi
           else
             echo "FINALSAY_CRON_SECRET is required to verify scheduled poll completion."
             exit 1

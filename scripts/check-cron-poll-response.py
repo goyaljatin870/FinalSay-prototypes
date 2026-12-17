@@ -33,6 +33,7 @@ def validate_cron_payload(
     *,
     max_age_seconds: int | None = None,
     now_utc: datetime | None = None,
+    allow_degraded_slugs: set[str] | None = None,
 ) -> list[str]:
     """Return validation failure messages; empty list means valid."""
     errors: list[str] = []
@@ -56,7 +57,14 @@ def validate_cron_payload(
 
     err_count = payload.get("errors")
     failed_sources = payload.get("failed_sources")
-    if status == "partial":
+    allowed_degraded = {s.strip() for s in (allow_degraded_slugs or set()) if s and s.strip()}
+    only_allowed_degraded = (
+        bool(allowed_degraded)
+        and isinstance(failed_sources, list)
+        and len(failed_sources) > 0
+        and all(str(s).strip() in allowed_degraded for s in failed_sources)
+    )
+    if status == "partial" and not only_allowed_degraded:
         if isinstance(failed_sources, list) and failed_sources:
             errors.append(
                 f"Degraded partial poll ({err_count or len(failed_sources)} error(s)); affected sources: {', '.join(str(s) for s in failed_sources)}."
@@ -65,15 +73,20 @@ def validate_cron_payload(
             errors.append(f"Degraded partial poll reported {err_count} source error(s).")
 
     raw_ts = payload.get("last_success_at")
+    ts_label = "last_success_at"
+    if raw_ts is None and only_allowed_degraded and payload.get("last_completed_at"):
+        raw_ts = payload.get("last_completed_at")
+        ts_label = "last_completed_at"
+
     require_fresh = bool(max_age_seconds is not None and max_age_seconds > 0)
     if status == "ok" or require_fresh:
         ts = _parse_iso_utc(raw_ts)
         if ts is None:
-            errors.append(f"Cron status {status!r} lacks a valid last_success_at freshness timestamp.")
+            errors.append(f"Cron status {status!r} lacks a valid {ts_label} freshness timestamp.")
             return errors
         ref = now_utc or datetime.now(timezone.utc)
         if ts - ref > timedelta(seconds=_MAX_FUTURE_SKEW_SECONDS):
-            errors.append(f"Cron last_success_at timestamp is unexpectedly in the future ({raw_ts!r}).")
+            errors.append(f"Cron {ts_label} timestamp is unexpectedly in the future ({raw_ts!r}).")
         if require_fresh:
             age = (ref - ts).total_seconds()
             if age > max_age_seconds:
@@ -84,9 +97,9 @@ def validate_cron_payload(
         ts = _parse_iso_utc(raw_ts)
         ref = now_utc or datetime.now(timezone.utc)
         if ts is None:
-            errors.append("Cron last_success_at is present but malformed.")
+            errors.append(f"Cron {ts_label} is present but malformed.")
         elif ts - ref > timedelta(seconds=_MAX_FUTURE_SKEW_SECONDS):
-            errors.append(f"Cron last_success_at timestamp is unexpectedly in the future ({raw_ts!r}).")
+            errors.append(f"Cron {ts_label} timestamp is unexpectedly in the future ({raw_ts!r}).")
 
     return errors
 
@@ -94,6 +107,11 @@ def validate_cron_payload(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--max-age-seconds", type=int, default=None)
+    parser.add_argument(
+        "--allow-degraded-slugs",
+        default="",
+        help="Comma-separated source slugs allowed to remain degraded (e.g. Azure AS8075 blocked portals).",
+    )
     args = parser.parse_args(argv)
 
     raw = sys.stdin.read().strip()
@@ -106,12 +124,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CRON CHECK FAILED: invalid JSON ({exc})", file=sys.stderr)
         return 1
 
-    errors = validate_cron_payload(payload, max_age_seconds=args.max_age_seconds)
+    allowed = {s.strip() for s in str(args.allow_degraded_slugs).split(",") if s.strip()}
+    errors = validate_cron_payload(
+        payload,
+        max_age_seconds=args.max_age_seconds,
+        allow_degraded_slugs=allowed,
+    )
     if errors:
         for err in errors:
             print(f"CRON CHECK FAILED: {err}", file=sys.stderr)
         return 1
-    print(f"CRON CHECK PASSED: status={payload.get('status')}")
+    failed = payload.get("failed_sources") or []
+    if failed:
+        print(f"CRON CHECK PASSED (degraded={','.join(str(s) for s in failed)}): status={payload.get('status')}")
+    else:
+        print(f"CRON CHECK PASSED: status={payload.get('status')}")
     return 0
 
 

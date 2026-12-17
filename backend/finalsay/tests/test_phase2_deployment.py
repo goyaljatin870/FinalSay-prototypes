@@ -179,6 +179,30 @@ def test_check_cron_poll_response_helper(monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO('{"status": "ok", "checked_sources": 2, "last_success_at": "2026-12-16T11:59:00Z"}'))
     assert mod.main([]) == 0
 
+    # Allow explicitly degraded AS8075-blocked sources when last_completed_at is fresh
+    assert mod.validate_cron_payload(
+        {
+            "status": "not_due",
+            "failed_sources": ["university-of-delhi"],
+            "last_success_at": None,
+            "last_completed_at": "2026-12-16T11:55:00Z",
+        },
+        max_age_seconds=5400,
+        now_utc=now,
+        allow_degraded_slugs={"university-of-delhi"},
+    ) == []
+    assert mod.validate_cron_payload(
+        {
+            "status": "partial",
+            "failed_sources": ["university-of-delhi", "vtu"],
+            "last_success_at": None,
+            "last_completed_at": "2026-12-16T11:55:00Z",
+        },
+        max_age_seconds=5400,
+        now_utc=now,
+        allow_degraded_slugs={"university-of-delhi"},
+    )
+
 
 def test_verify_deploy_gate_validator():
     import importlib.util
