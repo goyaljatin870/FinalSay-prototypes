@@ -723,3 +723,137 @@ def test_remote_sync_only_slugs_requires_all_latest_runs_ok(
     assert res2["status"] == "ok"
     assert res2["failed_sources"] == []
     assert res2["last_success_at"] is not None
+
+
+def test_run_scheduled_poll_cycle_invokes_remote_poller_and_avoids_5min_loop(
+    db_session, monkeypatch
+):
+    from datetime import datetime, timezone
+    import logging
+    from finalsay.config import get_settings
+    from finalsay.models import Institution, ScrapeRun, ScrapeScheduleState
+    from finalsay.services import scrape_runtime
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "remote_sync_only_slugs", "university-of-delhi,university-of-mumbai")
+    monkeypatch.setattr(settings, "remote_poller_url", "https://india-poller.example.invalid")
+    monkeypatch.setattr(settings, "remote_poller_slugs", "university-of-mumbai")
+    monkeypatch.setattr(settings, "cron_secret", "test-cron-secret")
+
+    inst_vtu = Institution(
+        name="VTU",
+        slug="vtu",
+        source_url="https://vtu.ac.in/",
+        scrape_type="vtu_examination",
+        scrape_enabled=True,
+        active=True,
+    )
+    inst_mumbai = Institution(
+        name="Mumbai",
+        slug="university-of-mumbai",
+        source_url="https://mu.ac.in/circular.php",
+        scrape_type="mumbai_circulars",
+        scrape_enabled=True,
+        active=True,
+    )
+    inst_du = Institution(
+        name="DU",
+        slug="university-of-delhi",
+        source_url="https://exam.du.ac.in/exam/index.php/notifications",
+        scrape_type="du_examination",
+        scrape_enabled=True,
+        active=True,
+    )
+    db_session.add_all([inst_vtu, inst_mumbai, inst_du])
+    db_session.commit()
+
+    def fake_fetch_all(db, *, source_slugs=None, **_kwargs):
+        now = datetime.now(timezone.utc)
+        db.add(
+            ScrapeRun(
+                institution_id=inst_vtu.id,
+                status="ok",
+                found=2,
+                created=0,
+                modified=0,
+                unchanged=2,
+                started_at=now,
+                completed_at=now,
+            )
+        )
+        db.commit()
+        return {
+            "created": 0,
+            "modified": 0,
+            "skipped": 2,
+            "removed": 0,
+            "errors": 0,
+            "institutions": [{"institution_id": inst_vtu.id, "slug": "vtu", "status": "ok", "error": None}],
+        }
+
+    called: list[str] = []
+
+    def fake_remote_sync(logger, *, slugs=None, timeout=180.0):
+        called.append("polled")
+        now = datetime.now(timezone.utc)
+        db_session.add(
+            ScrapeRun(
+                institution_id=inst_mumbai.id,
+                status="ok",
+                found=5,
+                created=5,
+                modified=0,
+                unchanged=0,
+                started_at=now,
+                completed_at=now,
+            )
+        )
+        db_session.commit()
+        return {
+            "status": "ok",
+            "had_errors": False,
+            "results": [{"institution_slug": "university-of-mumbai", "created": 5, "modified": 0, "skipped": 0}],
+        }
+
+    monkeypatch.setattr(scrape_runtime, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(scrape_runtime, "_run_document_extraction_refresh", lambda *_a, **_kw: {"stored": 0, "errors": []})
+    monkeypatch.setattr(scrape_runtime, "_persist_document_extraction_errors", lambda *_a, **_kw: None)
+    monkeypatch.setattr(scrape_runtime, "trigger_remote_poller_sync", fake_remote_sync)
+
+    res = scrape_runtime.run_scheduled_poll_cycle(3600, logging.getLogger("test"), force=True)
+    assert called == ["polled"]
+    assert res["created"] == 5
+    assert res["skipped"] == 2
+    assert res["checked_sources"] == 2
+    assert res["status"] == "partial"
+    assert res["failed_sources"] == ["university-of-delhi"]
+
+    state = db_session.get(ScrapeScheduleState, 1)
+    assert state is not None
+    assert state.failure_streak == 0
+    assert (state.next_scheduled_at - state.last_completed_at).total_seconds() >= 3590
+
+
+def test_trigger_remote_poller_sync_handles_errors_cleanly(monkeypatch):
+    import logging
+    import urllib.request
+    from finalsay.config import get_settings
+    from finalsay.services import scrape_runtime
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "remote_poller_url", "https://india-poller.example.invalid")
+    monkeypatch.setattr(settings, "remote_poller_slugs", "university-of-mumbai")
+    monkeypatch.setattr(settings, "cron_secret", "test-cron-secret")
+
+    seen: list[tuple[str, str]] = []
+
+    def fake_urlopen(req, timeout=0):
+        seen.append((req.full_url, req.get_header("X-cron-secret") or ""))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = scrape_runtime.trigger_remote_poller_sync(logging.getLogger("test"))
+    assert seen == [("https://india-poller.example.invalid/sync?slugs=university-of-mumbai", "test-cron-secret")]
+    assert out is not None
+    assert out["had_errors"] is True
+    assert "TimeoutError" in out["error"]

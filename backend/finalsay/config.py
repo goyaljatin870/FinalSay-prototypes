@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     scrape_proxy_url: str | None = Field(default=None, repr=False)
     scrape_proxy_hosts: str = ""
     remote_sync_only_slugs: str = ""
+    remote_poller_url: str = ""
+    remote_poller_slugs: str = ""
 
     # Optional Google service-account file for official Delhi catalog PDFs
     # stored in Drive. The account needs read access to the linked files.

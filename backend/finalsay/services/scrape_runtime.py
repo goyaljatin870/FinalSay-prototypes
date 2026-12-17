@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread, local
+from urllib.parse import urlsplit
 
 if sys.platform == "win32":
     import msvcrt
@@ -544,6 +548,62 @@ def ensure_scheduler_started(
         return worker
 
 
+def trigger_remote_poller_sync(
+    logger: logging.Logger,
+    *,
+    slugs: list[str] | None = None,
+    timeout: float = 180.0,
+) -> dict | None:
+    """Invoke a configured region-reachable poller endpoint (e.g. Azure centralindia)."""
+    from finalsay.config import get_settings
+
+    settings = get_settings()
+    base_url = (settings.remote_poller_url or "").strip().rstrip("/")
+    cron_secret = (settings.cron_secret or "").strip()
+    if not base_url or not cron_secret:
+        return None
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        logger.warning("Ignoring invalid remote_poller_url %r", base_url)
+        return None
+
+    target_slugs = slugs or [
+        s.strip()
+        for s in (settings.remote_poller_slugs or "").split(",")
+        if s.strip()
+    ]
+    query = f"?slugs={','.join(target_slugs)}" if target_slugs else ""
+    req = urllib.request.Request(
+        f"{base_url}/sync{query}",
+        data=b"",
+        headers={"X-Cron-Secret": cron_secret, "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload if isinstance(payload, dict) else {"status": "ok"}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        logger.warning("Remote poller sync returned HTTP %s: %s", exc.code, body)
+        return {
+            "status": "error",
+            "had_errors": True,
+            "error": f"HTTP {exc.code}: {body}",
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Remote poller sync failed cleanly: %s: %s",
+            type(exc).__name__,
+            str(exc)[:200],
+        )
+        return {
+            "status": "error",
+            "had_errors": True,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+
+
 def run_scheduled_poll_cycle(
     interval_seconds: int,
     logger: logging.Logger,
@@ -622,24 +682,66 @@ def run_scheduled_poll_cycle(
         completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         from finalsay.config import get_settings
 
+        settings = get_settings()
         remote_only = {
             s.strip()
-            for s in (get_settings().remote_sync_only_slugs or "").split(",")
+            for s in (settings.remote_sync_only_slugs or "").split(",")
             if s.strip()
         }
-        if not local_has_errors and remote_only:
+        remote_poller_configured = bool(
+            (settings.remote_poller_url or "").strip()
+            and (settings.cron_secret or "").strip()
+        )
+        remote_summary: dict | None = None
+        if remote_poller_configured:
+            # Release any SQLite session lock before the India poller calls
+            # GET /ingest/sync/targets and POST /ingest/sync on this backend.
+            db.commit()
+            db.close()
+            remote_summary = trigger_remote_poller_sync(logger)
+            db = SessionLocal()
+            state = db.get(ScrapeScheduleState, 1)
+            if state is None:
+                state = ScrapeScheduleState(id=1, status="running", next_scheduled_at=completed_at)
+                db.add(state)
+                db.flush()
+            completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        remote_failed = bool(remote_summary and remote_summary.get("had_errors"))
+        remote_items = [
+            item
+            for item in ((remote_summary or {}).get("results") or [])
+            if isinstance(item, dict)
+        ]
+        for item in remote_items:
+            summary["created"] += int(item.get("created") or 0)
+            summary["modified"] += int(item.get("modified") or 0)
+            summary["skipped"] += int(item.get("skipped") or 0)
+        if remote_failed:
+            summary["errors"] = int(summary.get("errors") or 0) + 1
+
+        if not local_has_errors and (remote_only or remote_poller_configured):
             # Verify every active enabled institution (including remote-synced
             # sources skipped by fetch_all) before claiming overall status "ok".
             recomputed = recompute_schedule_state_from_latest_runs(db, interval_seconds)
             state = db.get(ScrapeScheduleState, 1)
             failed_sources = list(recomputed["failed_sources"])
-            if failed_sources:
+            if remote_failed:
                 failure_streak += 1
                 next_delay = _source_retry_delay(interval_seconds, failure_streak)
                 state.failure_streak = failure_streak
                 state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
+                remote_err = str((remote_summary or {}).get("error") or "Remote poller sync failed.")
+                if state.last_error:
+                    if remote_err not in state.last_error:
+                        state.last_error = f"{state.last_error} | {remote_err}"[:4_000]
+                else:
+                    state.last_error = remote_err[:4_000]
+            else:
+                state.failure_streak = 0
+                state.next_scheduled_at = completed_at + timedelta(seconds=interval_seconds)
         else:
-            state.status = "partial" if local_has_errors else "ok"
+            state.status = "partial" if (local_has_errors or remote_failed) else "ok"
             state.last_completed_at = completed_at
             if state.status == "ok" and summary.get("institutions"):
                 state.last_success_at = completed_at
@@ -651,6 +753,8 @@ def run_scheduled_poll_cycle(
                 if item.get("error")
             ]
             errors.extend(str(error) for error in extraction_refresh.get("errors", []))
+            if remote_failed and (remote_summary or {}).get("error"):
+                errors.append(str(remote_summary["error"]))
             state.last_error = " | ".join(errors)[:4_000] or None
         db.commit()
         logger.info(
@@ -664,7 +768,7 @@ def run_scheduled_poll_cycle(
             "modified": summary["modified"],
             "skipped": summary["skipped"],
             "errors": summary["errors"],
-            "checked_sources": len(summary.get("institutions") or ()),
+            "checked_sources": len(summary.get("institutions") or ()) + len(remote_items),
             "failed_sources": failed_sources,
             "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
             "next_scheduled_at": state.next_scheduled_at,

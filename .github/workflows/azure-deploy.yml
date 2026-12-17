@@ -265,11 +265,24 @@ jobs:
             exit 0
           fi
           bash scripts/run_azure_india_poller.sh
-          az containerapp update \
-            --name "$APP_NAME" \
-            --resource-group "$RG_NAME" \
-            --set-env-vars "FINALSAY_REMOTE_SYNC_ONLY_SLUGS=university-of-delhi,university-of-mumbai" \
-            --output none
+          POLLER_URL=$(cat /tmp/india-poller-url.txt 2>/dev/null || true)
+          if [ -n "$POLLER_URL" ]; then
+            az containerapp update \
+              --name "$APP_NAME" \
+              --resource-group "$RG_NAME" \
+              --set-env-vars \
+                "FINALSAY_REMOTE_SYNC_ONLY_SLUGS=university-of-delhi,university-of-mumbai" \
+                "FINALSAY_REMOTE_POLLER_URL=$POLLER_URL" \
+                "FINALSAY_REMOTE_POLLER_SLUGS=university-of-mumbai" \
+              --output none
+          else
+            az containerapp update \
+              --name "$APP_NAME" \
+              --resource-group "$RG_NAME" \
+              --set-env-vars \
+                "FINALSAY_REMOTE_SYNC_ONLY_SLUGS=university-of-delhi,university-of-mumbai" \
+              --output none
+          fi
           curl -fsS --retry 18 --retry-delay 5 --retry-all-errors --max-time 60 "$API_URL/health/ready"
           echo ""
           curl -fsS --max-time 240 -X POST -H "X-Cron-Secret: $CRON_SECRET" "$API_URL/ingest/cron?wait=true&force=true" || true

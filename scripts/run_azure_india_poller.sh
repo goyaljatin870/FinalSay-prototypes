@@ -121,6 +121,10 @@ if [ -z "$POLLER_HOST" ]; then
 fi
 
 echo "India poller Web App host: https://${POLLER_HOST}"
+printf 'https://%s\n' "${POLLER_HOST}" > /tmp/india-poller-url.txt
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "INDIA_POLLER_URL=https://${POLLER_HOST}" >> "$GITHUB_ENV"
+fi
 
 NEEDS_DEPLOY="$FORCE_DEPLOY_POLLER"
 if [ "$NEEDS_DEPLOY" != "true" ]; then
