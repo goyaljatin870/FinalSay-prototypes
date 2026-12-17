@@ -78,8 +78,16 @@ def validate_cron_payload(
         raw_ts = payload.get("last_completed_at")
         ts_label = "last_completed_at"
 
+    fresh_degraded_run = (
+        only_allowed_degraded
+        and raw_ts is None
+        and status == "partial"
+        and isinstance(checked_sources, int)
+        and checked_sources > 0
+    )
+
     require_fresh = bool(max_age_seconds is not None and max_age_seconds > 0)
-    if status == "ok" or require_fresh:
+    if (status == "ok" or require_fresh) and not fresh_degraded_run:
         ts = _parse_iso_utc(raw_ts)
         if ts is None:
             errors.append(f"Cron status {status!r} lacks a valid {ts_label} freshness timestamp.")
