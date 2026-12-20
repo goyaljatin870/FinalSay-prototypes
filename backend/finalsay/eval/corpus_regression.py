@@ -349,13 +349,13 @@ def run_corpus_regression(
         model = SemanticComparisonModel()
         try:
             vec = model.embed(["The examination starts on 10 March 2026."])
-            if vec.shape[0] != 1 or not all(math.isfinite(float(x)) for x in vec[0]):
+            if vec.ndim != 2 or vec.shape[0] != 1 or not any(vec[0]) or not all(math.isfinite(float(x)) for x in vec[0]):
                 raise SemanticModelUnavailable("Embedding preflight returned non-finite vector")
             p_lbl, p_conf, _p_rat, _p_ev = model.classify_with_evidence(
                 "The examination starts on 10 March 2026.",
                 "The examination starts on 24 March 2026.",
             )
-            if not math.isfinite(p_conf) or p_lbl == "consistent":
+            if not 0 <= p_conf <= 1 or p_lbl != "contradictory":
                 raise SemanticModelUnavailable(f"NLI preflight returned invalid outcome {(p_lbl, p_conf)!r}")
             semantic_preflight_ok = True
         except Exception as exc:  # noqa: BLE001
@@ -397,10 +397,7 @@ def run_corpus_regression(
                 semantic_classification_successes += 1
             elif out.semantic_classification_succeeded is False:
                 semantic_classification_failures += 1
-            if out.model_fallback_used or (
-                not out.used_exact_match_shortcut
-                and (out.model_used or out.model_version) != "semantic"
-            ):
+            if out.model_fallback_used or out.semantic_classification_succeeded is False:
                 model_fallback_count += 1
 
     all_slugs = sorted(corpus_by_slug)

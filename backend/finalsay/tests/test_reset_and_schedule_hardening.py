@@ -57,7 +57,7 @@ def test_record_schedule_result_separates_last_completed_from_last_success(db_se
     logger = logging.getLogger("finalsay.test.schedule")
     record_schedule_result(
         db_session,
-        {"errors": 0, "institutions": []},
+        {"errors": 0, "institutions": [{"slug": "test-u", "status": "ok"}]},
         {"stored": 1, "errors": []},
         3600,
         logger,

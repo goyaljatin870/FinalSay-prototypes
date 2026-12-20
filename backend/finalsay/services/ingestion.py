@@ -502,6 +502,8 @@ def sync_institution_batch(db: Session, payload) -> dict:
     institution = db.scalar(
         select(Institution).where(
             Institution.slug == payload.institution_slug,
+            Institution.active.is_(True),
+            Institution.scrape_enabled.is_(True),
             Institution.scrape_type != "fixture",
         )
     )
@@ -509,6 +511,7 @@ def sync_institution_batch(db: Session, payload) -> dict:
         raise ValueError(f"configured live institution {payload.institution_slug!r} not found")
 
     started_at = datetime.now(timezone.utc)
+    complete = payload.status == "ok" and not payload.error
     raw_notices = [
         RawNotice(
             text=item.text,
@@ -517,17 +520,17 @@ def sync_institution_batch(db: Session, payload) -> dict:
             external_id=item.external_id,
             metadata=dict(item.metadata or {}),
         )
-        for item in payload.notices
+        for item in payload.notices if payload.status != "error"
     ]
     created, modified, skipped, removed = _ingest_institution_notices(
         db,
         institution=institution,
         notices=raw_notices,
-        supports_backfill=bool(payload.supports_backfill),
+        supports_backfill=complete and bool(payload.supports_backfill),
         backfill_next_cursor=payload.backfill_cursor,
         backfill_complete=bool(payload.backfill_complete),
         source_snapshot_keys=set(payload.snapshot_keys),
-        source_snapshot_complete=bool(payload.snapshot_complete),
+        source_snapshot_complete=complete and bool(payload.snapshot_complete),
         source_snapshot_cursor=payload.snapshot_cursor,
         not_modified_count=int(payload.not_modified_count),
     )
@@ -536,6 +539,8 @@ def sync_institution_batch(db: Session, payload) -> dict:
     run_status = payload.status if payload.status in {"ok", "partial", "error"} else (
         ("partial" if found else "error") if error else "ok"
     )
+    if run_status == "ok" and error:
+        run_status = "partial" if found else "error"
     db.add(
         ScrapeRun(
             institution_id=institution.id,
@@ -710,7 +715,7 @@ def fetch_all(
                     backfill_next_cursor=getattr(adapter, "backfill_next_cursor", None),
                     backfill_complete=bool(getattr(adapter, "backfill_complete", False)),
                     source_snapshot_keys=set(getattr(adapter, "source_snapshot_keys", set())),
-                    source_snapshot_complete=bool(getattr(adapter, "source_snapshot_complete", False)),
+                    source_snapshot_complete=not error and bool(getattr(adapter, "source_snapshot_complete", False)),
                     source_snapshot_cursor=getattr(adapter, "source_snapshot_cursor", None),
                     not_modified_count=int(getattr(adapter, "not_modified_count", 0)),
                     provenance_days=provenance_days,

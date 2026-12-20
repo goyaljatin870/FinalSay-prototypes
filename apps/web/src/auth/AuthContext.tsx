@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -37,18 +38,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
   const [sessionNotice, setSessionNotice] = useState('')
 
+  const requestId = useRef(0)
+  const [offline, setOffline] = useState(false)
   const clearSessionNotice = useCallback(() => setSessionNotice(''), [])
 
   const loadMe = useCallback(async () => {
-    if (!getToken()) {
+    const id = ++requestId.current
+    const token = getToken()
+    setOffline(false)
+    if (!token) {
       setUser(null)
       setLoading(false)
       return
     }
+    setLoading(true)
     try {
       const res = await api.get<UserOut>('/auth/me')
+      if (id !== requestId.current || token !== getToken()) return
       setUser(res.data)
     } catch (err) {
+      if (id !== requestId.current || token !== getToken()) return
       // Only clear the session on explicit auth rejection; keep the token across
       // transient cold-start 502/503/504 or network blips.
       const status = err instanceof AxiosError ? err.response?.status : undefined
@@ -56,9 +65,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setToken(null)
         clearResultCache()
         setUser(null)
+      } else {
+        setOffline(true)
       }
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
   }, [])
 
@@ -68,6 +79,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onExpired = () => {
+      requestId.current++
+      setOffline(false)
+      setLoading(false)
       setToken(null)
       clearResultCache()
       setUser(null)
@@ -76,8 +90,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const onStorage = (ev: StorageEvent) => {
       if (ev.key !== 'finalsay_token') return
       clearResultCache()
+      requestId.current++
+      setUser(null)
+      setOffline(false)
+      setLoading(false)
       if (!ev.newValue) {
-        setUser(null)
         setSessionNotice('Signed out in another tab.')
       } else {
         void loadMe()
@@ -92,6 +109,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [loadMe])
 
   const login = useCallback(async (email: string, password: string) => {
+    const id = ++requestId.current
     setSessionNotice('')
     try {
       sessionStorage.removeItem('finalsay_logged_out')
@@ -115,11 +133,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await api.get('/health/ready')
       res = await postLogin()
     }
+    if (requestId.current !== id) return
     setToken(res.data.access_token)
     clearResultCache()
-    const me = await api.get<UserOut>('/auth/me')
-    setUser(me.data)
-  }, [])
+    await loadMe()
+  }, [loadMe])
 
   const register = useCallback(
     async (email: string, password: string, displayName?: string, institutionId?: number) => {
@@ -187,6 +205,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const logout = useCallback(() => {
+    requestId.current++
+    setLoading(false)
+    setOffline(false)
     const activeToken = getToken()
     if (activeToken) {
       void api
@@ -200,6 +221,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSessionNotice('')
     setUser(null)
   }, [])
+
+  useEffect(() => {
+    if (!offline) return
+    const retry = () => void loadMe()
+    window.addEventListener('online', retry)
+    return () => window.removeEventListener('online', retry)
+  }, [offline, loadMe])
 
   const value = useMemo<AuthState>(
     () => ({
@@ -215,6 +243,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       logout,
     }),
     [user, loading, sessionNotice, clearSessionNotice, login, register, updateInstitution, updateProfile, changePassword, logout],
+  )
+
+  if (offline) return (
+    <main className="narrow">
+      <div className="card">
+        <h1>Could not reconnect</h1>
+        <p role="status">The server may still be starting. Your session has been kept.</p>
+        <button onClick={() => void loadMe()}>Retry connection</button>
+        <button onClick={logout}>Sign out</button>
+      </div>
+    </main>
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

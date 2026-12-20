@@ -79,9 +79,9 @@ jobs:
         working-directory: apps/web
         run: npm run test:unit
 
-      - name: Audit production frontend dependencies
+      - name: Audit frontend runtime and build dependencies
         working-directory: apps/web
-        run: npm audit --omit=dev
+        run: npm audit
 
       - name: Build frontend
         working-directory: apps/web

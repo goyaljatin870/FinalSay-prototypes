@@ -277,10 +277,14 @@ def run_migrations(engine: Engine) -> None:
                 dup_block = connection.exec_driver_sql(
                     'SELECT "index", COUNT(*) FROM anchor_block GROUP BY "index" HAVING COUNT(*) > 1 LIMIT 1'
                 ).first()
-                if dup_block is None:
-                    connection.exec_driver_sql(
-                        'CREATE UNIQUE INDEX IF NOT EXISTS uq_anchor_block_index ON anchor_block ("index")'
+                if dup_block is not None:
+                    raise RuntimeError(
+                        f"Duplicate anchor block index {dup_block[0]} ({dup_block[1]} rows). "
+                        "Reconcile the historical records before upgrading."
                     )
+                connection.exec_driver_sql(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS uq_anchor_block_index ON anchor_block ("index")'
+                )
             if "benchmark_annotation" in existing_tables:
                 duplicate_annotation = connection.exec_driver_sql(
                     """

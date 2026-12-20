@@ -12,11 +12,13 @@ export interface CachedResultEntry {
 type Cache = Record<string, CachedResultEntry>
 
 function storageKey(userId?: number | null): string {
-  return userId ? `${KEY_PREFIX}_u${userId}` : KEY_PREFIX
+  return userId ? `${KEY_PREFIX}_v2_u${userId}` : `${KEY_PREFIX}_v2`
 }
 
 function read(userId?: number | null): Cache {
   try {
+    const legacyKey = userId ? `${KEY_PREFIX}_u${userId}` : KEY_PREFIX
+    sessionStorage.removeItem(legacyKey)
     return JSON.parse(sessionStorage.getItem(storageKey(userId)) || '{}') as Cache
   } catch {
     return {}
@@ -28,21 +30,21 @@ export function saveResult(result: ComparisonResponse, userId?: number | null): 
     const cache = read(userId)
     const key = String(result.submission_id)
     delete cache[key]
-    // Minimize stored payload in sessionStorage (exclude bulky extracted bodies).
+    // Persist only a small offline summary, never source bodies or extractions.
+    const { submission_id, candidate_id, edge_id, label, confidence, rationale, model,
+      status, gated, review_case_id, student_summary, student_verdict, model_version,
+      evidence_status, verified_at, limitations } = result
     const minimized: ComparisonResponse = {
-      ...result,
-      candidate_text: null,
-      candidate_supplemental_extractions: undefined,
+      submission_id, candidate_id, edge_id, label, confidence, rationale, model,
+      status, gated, review_case_id, student_summary, student_verdict, model_version,
+      evidence_status, verified_at, limitations, candidate_text: null,
     }
+    const keys = Object.keys(cache).sort((a, b) =>
+      Date.parse(cache[a].cachedAt) - Date.parse(cache[b].cachedAt))
+    while (keys.length >= MAX_CACHED_RESULTS) delete cache[keys.shift()!]
     cache[key] = {
       data: minimized,
       cachedAt: new Date().toISOString(),
-    }
-    const keys = Object.keys(cache)
-    if (keys.length > MAX_CACHED_RESULTS) {
-      for (const oldest of keys.slice(0, keys.length - MAX_CACHED_RESULTS)) {
-        delete cache[oldest]
-      }
     }
     sessionStorage.setItem(storageKey(userId), JSON.stringify(cache))
   } catch {

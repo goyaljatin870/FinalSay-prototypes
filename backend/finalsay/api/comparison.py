@@ -203,6 +203,10 @@ def build_comparison_response(
                 ]
         model_version = resolved_edge.model or ""
         limitations = []
+        if not used_persisted_diffs and detected_differences:
+            limitations.append("These differences were recalculated against the current source because the original comparison is unavailable.")
+        if historical_official_text and len(historical_official_text) >= 40_000:
+            limitations.append("The stored snapshot is limited to the first 40,000 characters.")
         if resolved_candidate is None:
             limitations.append("No matching official notice was found in the synced institutional corpus.")
         elif comparison._has_listing_only_evidence(resolved_candidate):
@@ -222,7 +226,9 @@ def build_comparison_response(
                 "this submission requires re-verification before confirmation."
             )
             limitations.append("Confirmation withheld because detected differences conflict with a confirmed verdict.")
-        if model_version == "mock":
+        if model_version == "exact-match":
+            limitations.append("The text matched directly. No NLI classification was performed.")
+        elif model_version == "mock":
             limitations.append("Evaluated with the deterministic rule-based engine rather than the semantic NLI model.")
         else:
             limitations.append("Similarity and NLI scores are model ranking evidence, not calibrated authenticity probabilities.")

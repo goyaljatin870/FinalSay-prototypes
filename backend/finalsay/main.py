@@ -237,7 +237,11 @@ def create_app() -> FastAPI:
     def health_ready(db: Session = Depends(get_db)) -> HealthResponse | JSONResponse:
         """Readiness probe: fails while the database is unreachable."""
         try:
-            db.execute(text("SELECT 1"))
+            db.execute(text(
+                "SELECT r.candidate_text_snapshot, r.candidate_sha256, r.extraction_sha256, "
+                "r.detected_differences_json, s.last_success_at, a.bucket_key "
+                "FROM relation_edge r, scrape_schedule_state s, auth_rate_limit_event a WHERE 1=0"
+            ))
         except SQLAlchemyError as exc:
             logger.warning("Readiness check failed: %s", exc)
             return JSONResponse(status_code=503, content={"status": "unavailable"})
@@ -277,7 +281,7 @@ def create_app() -> FastAPI:
             "available": True,
             "cached": "not-applicable",
             "loaded": model_name == "mock",
-            "inference_verified": model_name == "mock",
+            "inference_verified": False,
             "error_code": None,
             "detail": f"Configured model '{model_name}'.",
             "release_sha": release_sha,
@@ -294,7 +298,7 @@ def create_app() -> FastAPI:
         from finalsay.services.extraction import _tesseract_available
         from finalsay.services.scrape_runtime import is_scrape_running
 
-        if get_settings().environment == "production":
+        if get_settings().environment == "production" or os.getenv("CONTAINER_APP_NAME"):
             auth_header = request.headers.get("Authorization") or ""
             if not auth_header.lower().startswith("bearer "):
                 raise HTTPException(

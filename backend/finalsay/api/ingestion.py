@@ -427,11 +427,9 @@ def fetch(db: Session = Depends(get_db)) -> FetchResponse:
     from finalsay.services.scrape_runtime import (
         _configured_interval_seconds,
         acquire_scrape_slot,
-        recompute_schedule_state_from_latest_runs,
-        record_schedule_result,
+        finish_poll,
         record_schedule_running,
         release_scrape_slot,
-        trigger_remote_poller_sync,
     )
 
     try:
@@ -449,23 +447,8 @@ def fetch(db: Session = Depends(get_db)) -> FetchResponse:
         summary = ingestion.fetch_all(db, include_fixtures=False)
         settings = get_settings()
         interval = _configured_interval_seconds(settings.scrape_interval_seconds)
-        record_schedule_result(db, summary, None, interval, logger)
+        finish_poll(db, summary, None, interval, logger)
         db.commit()
-        if (settings.remote_poller_url or "").strip() and (settings.cron_secret or "").strip():
-            # Transaction was just committed above so SQLite holds no write lock
-            # while the India poller posts back to /api/ingest/sync.
-            db.expire_all()
-            remote_summary = trigger_remote_poller_sync(logger)
-            if isinstance(remote_summary, dict):
-                for item in remote_summary.get("results") or []:
-                    if isinstance(item, dict):
-                        summary["created"] += int(item.get("created") or 0)
-                        summary["modified"] += int(item.get("modified") or 0)
-                        summary["skipped"] += int(item.get("skipped") or 0)
-                if remote_summary.get("had_errors"):
-                    summary["errors"] = int(summary.get("errors") or 0) + 1
-            recompute_schedule_state_from_latest_runs(db, interval)
-            db.commit()
         return FetchResponse(**summary)
     except Exception as exc:
         db.rollback()

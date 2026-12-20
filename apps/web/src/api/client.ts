@@ -167,6 +167,7 @@ api.interceptors.response.use(
       status === 401 &&
       !urlPath.includes('/auth/login') &&
       getToken() !== null &&
+      config.headers?.Authorization === `Bearer ${getToken()}` &&
       typeof window !== 'undefined'
     ) {
       window.dispatchEvent(new CustomEvent('finalsay-auth-expired'))

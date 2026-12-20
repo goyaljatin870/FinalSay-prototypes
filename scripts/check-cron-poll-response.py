@@ -51,43 +51,30 @@ def validate_cron_payload(
         errors.append(f"Unexpected cron poll status {status!r}; expected one of {sorted(ALLOWED_STATUSES)}.")
         return errors
 
-    checked_sources = payload.get("checked_sources")
-    if status == "ok" and isinstance(checked_sources, int) and checked_sources <= 0:
-        errors.append("Cron poll reported status='ok' without checking any eligible institutional source.")
-
-    err_count = payload.get("errors")
-    failed_sources = payload.get("failed_sources")
-    allowed_degraded = {s.strip() for s in (allow_degraded_slugs or set()) if s and s.strip()}
-    only_allowed_degraded = (
-        bool(allowed_degraded)
-        and isinstance(failed_sources, list)
-        and len(failed_sources) > 0
-        and all(str(s).strip() in allowed_degraded for s in failed_sources)
-    )
-    if status == "partial" and not only_allowed_degraded:
-        if isinstance(failed_sources, list) and failed_sources:
-            errors.append(
-                f"Degraded partial poll ({err_count or len(failed_sources)} error(s)); affected sources: {', '.join(str(s) for s in failed_sources)}."
-            )
-        elif isinstance(err_count, int) and err_count > 0:
-            errors.append(f"Degraded partial poll reported {err_count} source error(s).")
-
-    raw_ts = payload.get("last_success_at")
-    ts_label = "last_success_at"
-    if raw_ts is None and only_allowed_degraded and payload.get("last_completed_at"):
-        raw_ts = payload.get("last_completed_at")
-        ts_label = "last_completed_at"
-
-    fresh_degraded_run = (
-        only_allowed_degraded
-        and raw_ts is None
-        and status == "partial"
-        and isinstance(checked_sources, int)
-        and checked_sources > 0
-    )
+    checked = payload.get("checked_sources")
+    count = payload.get("errors", 0)
+    failed = payload.get("failed_sources", [])
+    if not isinstance(failed, list) or not all(isinstance(x, str) and x for x in failed):
+        return ["Invalid failed_sources"]
+    if type(count) is not int or count < 0:
+        return ["Invalid error count"]
+    if status in {"ok", "partial"} and (type(checked) is not int or checked <= 0):
+        return ["No checked sources"]
+    if status == "ok" and (failed or count):
+        return ["Successful cycle reported failures"]
+    if set(failed) - (allow_degraded_slugs or set()):
+        return ["Required sources failed: " + ", ".join(failed)]
+    if status == "partial" and (not failed or checked <= count or count > len(failed)):
+        return ["Partial cycle lacks successful coverage or has unexplained errors"]
+    if status == "not_due" and payload.get("has_successful_coverage") is False:
+        return ["No successful source coverage"]
+    if status in {"busy", "not_due"} and count:
+        return ["Unexpected errors on skipped cycle"]
+    ts_label = "last_completed_at" if failed else "last_success_at"
+    raw_ts = payload.get(ts_label)
 
     require_fresh = bool(max_age_seconds is not None and max_age_seconds > 0)
-    if (status == "ok" or require_fresh) and not fresh_degraded_run:
+    if status in {"ok", "partial"} or require_fresh:
         ts = _parse_iso_utc(raw_ts)
         if ts is None:
             errors.append(f"Cron status {status!r} lacks a valid {ts_label} freshness timestamp.")

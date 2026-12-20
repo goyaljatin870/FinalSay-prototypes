@@ -315,3 +315,33 @@ def test_claim_extraction_drops_notice_boilerplate_and_preserves_academic_policy
     assert claims == [
         "The revised promotion rule shall now apply to students admitted in 2025-2026"
     ]
+
+def test_runtime_probe_rejects_invalid_outputs(monkeypatch):
+    from finalsay.models_iface import semantic_model as module
+
+    model = SimpleNamespace()
+    monkeypatch.setattr(module, "get_semantic_model", lambda: model)
+    monkeypatch.setattr(module, "_RUNTIME_CANARY", {})
+    for vec, label, score in [
+        (np.zeros((1, 0)), "contradictory", 1.0),
+        (np.ones((1, 4)), "unknown", 0.6),
+        (np.ones((1, 4)), "contradictory", 2.0),
+    ]:
+        model.embed = lambda _: vec
+        model.classify_with_evidence = lambda *_: (label, score, "", [])
+        assert not module.verify_semantic_runtime()
+
+def test_invalid_nli_distribution_cannot_be_cached():
+    import pytest
+    from finalsay.models_iface.semantic_model import SemanticModelUnavailable
+
+    model = SemanticComparisonModel()
+    encoder = SimpleNamespace(
+        model=SimpleNamespace(config=SimpleNamespace(
+            id2label={0: "entailment", 1: "neutral", 2: "contradiction"})),
+        predict=lambda *args, **kwargs: [[0.4, 0.6, 0.9]],
+    )
+    model._models = lambda: (None, encoder)
+    with pytest.raises(SemanticModelUnavailable):
+        model._pair_probabilities("Test", "Different")
+    assert not model._pair_score_cache

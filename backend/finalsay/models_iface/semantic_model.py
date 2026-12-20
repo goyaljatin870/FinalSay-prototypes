@@ -161,6 +161,7 @@ class SemanticComparisonModel(ComparisonModel):
     score gate is applied by the comparison service.
     """
 
+    family = "semantic"
     name = "semantic-nli-deberta-v3-small"
 
     def __init__(self, embedding_model: str | None = None, nli_model: str | None = None):
@@ -332,7 +333,13 @@ class SemanticComparisonModel(ComparisonModel):
             )[0]
         config = cross_encoder.model.config
         labels = {int(index): str(label).lower() for index, label in config.id2label.items()}
+        if len(scores) != 3 or {labels.get(i) for i in range(3)} != {"entailment", "neutral", "contradiction"}:
+            raise SemanticModelUnavailable("Unexpected NLI output labels.")
         result = {labels[i]: float(scores[i]) for i in range(len(scores))}
+        if not all(0 <= score <= 1 for score in result.values()) or not math.isclose(
+            sum(result.values()), 1.0, abs_tol=1e-4
+        ):
+            raise SemanticModelUnavailable("Invalid NLI probability distribution.")
         with _PAIR_CACHE_LOCK:
             self._pair_score_cache[key] = result
             self._pair_score_cache.move_to_end(key)
@@ -493,13 +500,13 @@ def verify_semantic_runtime() -> bool:
     try:
         model = get_semantic_model()
         vec = model.embed(["The examination starts on 10 March 2026."])
-        if vec.shape[0] != 1 or not all(math.isfinite(float(x)) for x in vec[0]):
+        if vec.ndim != 2 or vec.shape[0] != 1 or not np.isfinite(vec).all() or not np.any(vec):
             raise SemanticModelUnavailable("Embedding canary produced non-finite values.")
         lbl, conf, _rat, _ev = model.classify_with_evidence(
             "The examination starts on 10 March 2026.",
             "The examination starts on 24 March 2026.",
         )
-        if not math.isfinite(conf) or lbl == "consistent":
+        if not 0 <= conf <= 1 or lbl != "contradictory":
             raise SemanticModelUnavailable(f"NLI canary produced unexpected result {(lbl, conf)!r}.")
         _RUNTIME_CANARY = {
             "verified": True,
@@ -556,9 +563,10 @@ def semantic_model_status() -> dict[str, object]:
         details["embedding_cached"] = emb_ok
         details["nli_cached"] = nli_ok
         details["cached"] = cached
-        details["available"] = cached
-        details["status"] = "ok" if cached else "degraded"
-        details["error_code"] = None if cached else "cache_missing"
+        ready = cached and bool(details["loaded"]) and bool(details["inference_verified"])
+        details["available"] = ready
+        details["status"] = "ok" if ready else "degraded"
+        details["error_code"] = None if ready else ("runtime_unverified" if cached else "cache_missing")
         details["detail"] = (
             "Semantic embedding and NLI weights are cached locally."
             if cached

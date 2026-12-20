@@ -366,7 +366,7 @@ def record_schedule_result(
         db.flush()
 
     failure_streak = state.failure_streak or 0
-    if interval_seconds > 0 and _has_transient_source_errors(summary, extraction_summary):
+    if interval_seconds > 0 and (summary.get("remote_failed") or _has_transient_source_errors(summary, extraction_summary)):
         failure_streak += 1
         next_delay = _source_retry_delay(interval_seconds, failure_streak)
         logger.warning(
@@ -378,7 +378,10 @@ def record_schedule_result(
         failure_streak = 0
         next_delay = interval_seconds
 
-    has_errors = bool(summary.get("errors") or extraction_summary.get("errors"))
+    has_errors = bool(
+        summary.get("errors") or extraction_summary.get("errors")
+        or summary.get("failed_sources") or not (summary.get("institutions") or summary.get("remote_count"))
+    )
     state.status = "partial" if has_errors else "ok"
     state.last_completed_at = now
     if not has_errors:
@@ -393,13 +396,19 @@ def record_schedule_result(
         if item.get("error")
     ]
     errors.extend(str(error) for error in extraction_summary.get("errors", []))
+    if summary.get("remote_error"):
+        errors.append(summary["remote_error"])
+    if summary.get("failed_sources"):
+        errors.append("Missing or failed sources: " + ", ".join(summary["failed_sources"]))
     state.last_error = " | ".join(errors)[:4_000] or None
     db.flush()
     return state
 
 
-def _latest_failed_sources(db: Session) -> tuple[list[str], list[str]]:
-    """Return ``(failed_slugs, errors)`` from the latest run of each active source."""
+def _latest_failed_sources(
+    db: Session, interval_seconds: int = 3600,
+) -> tuple[list[str], list[str], datetime | None]:
+    """Return failed sources, diagnostics and the oldest successful coverage timestamp."""
     enabled_sources = list(
         db.scalars(
             select(Institution)
@@ -413,6 +422,9 @@ def _latest_failed_sources(db: Session) -> tuple[list[str], list[str]]:
     )
     failed_sources: list[str] = []
     errors: list[str] = []
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    cutoff = now - timedelta(seconds=max(interval_seconds, 1) + 1800)
+    oldest = None
     for source in enabled_sources:
         latest = db.scalar(
             select(ScrapeRun)
@@ -420,11 +432,17 @@ def _latest_failed_sources(db: Session) -> tuple[list[str], list[str]]:
             .order_by(ScrapeRun.id.desc())
             .limit(1)
         )
-        if latest is None or latest.status != "ok" or latest.error:
+        completed = latest.completed_at if latest else None
+        if completed and completed.tzinfo:
+            completed = completed.astimezone(timezone.utc).replace(tzinfo=None)
+        if (not completed or not cutoff <= completed <= now + timedelta(minutes=2)
+                or latest.status != "ok" or latest.error):
             failed_sources.append(source.slug)
             if latest is not None and latest.error:
                 errors.append(f"{source.name}: {latest.error}")
-    return failed_sources, errors
+        else:
+            oldest = min(oldest, completed) if oldest else completed
+    return failed_sources, errors, oldest
 
 
 def recompute_schedule_state_from_latest_runs(
@@ -439,25 +457,18 @@ def recompute_schedule_state_from_latest_runs(
         db.add(state)
         db.flush()
 
-    has_enabled = db.scalar(
-        select(Institution.id)
-        .where(
-            Institution.active.is_(True),
-            Institution.scrape_enabled.is_(True),
-            Institution.scrape_type != "fixture",
-        )
-        .limit(1)
-    ) is not None
-    failed_sources, errors = _latest_failed_sources(db)
+    failed_sources, errors, oldest = _latest_failed_sources(db, interval_seconds)
+    # A callback during a poll cannot certify the entire cycle.
+    if state.status == "running":
+        return {"status": state.status, "failed_sources": failed_sources, "last_success_at": state.last_success_at}
 
     state.last_completed_at = now
-    if has_enabled and not failed_sources:
+    if oldest and not failed_sources:
         state.status = "ok"
-        state.last_success_at = now
+        state.last_success_at = oldest
         state.failure_streak = 0
         state.last_error = None
-        if interval_seconds > 0:
-            state.next_scheduled_at = now + timedelta(seconds=interval_seconds)
+        # Independent uploads must not postpone the next local cycle.
     else:
         state.status = "partial"
         state.last_error = " | ".join(errors)[:4_000] or state.last_error
@@ -495,7 +506,7 @@ def start_background_scrape(interval_seconds: int, logger: logging.Logger) -> bo
             extraction_refresh = _run_document_extraction_refresh(db, summary)
             _persist_document_extraction_errors(db, extraction_refresh, logger)
             configured = _configured_interval_seconds(interval_seconds)
-            record_schedule_result(db, summary, extraction_refresh, configured, logger)
+            finish_poll(db, summary, extraction_refresh, configured, logger)
             db.commit()
             logger.info(
                 "Manual background poll completed: created=%d modified=%d unchanged=%d errors=%d",
@@ -582,7 +593,9 @@ def trigger_remote_poller_sync(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-            return payload if isinstance(payload, dict) else {"status": "ok"}
+            if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+                return {"had_errors": True, "error": "Invalid poller response"}
+            return payload
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:300]
         logger.warning("Remote poller sync returned HTTP %s: %s", exc.code, body)
@@ -602,6 +615,46 @@ def trigger_remote_poller_sync(
             "had_errors": True,
             "error": f"{type(exc).__name__}: {str(exc)[:200]}",
         }
+
+
+def finish_poll(
+    db: Session, summary: dict, extraction: dict | None,
+    interval_seconds: int, logger: logging.Logger,
+) -> ScrapeScheduleState:
+    """Combine local and regional results before changing success or retry state."""
+    from finalsay.config import get_settings
+
+    settings = get_settings()
+    configured = bool(settings.remote_poller_url and settings.cron_secret)
+    failed = {item["slug"] for item in summary.get("institutions", [])
+              if item.get("error") and item.get("slug")}
+    for item in (extraction or {}).get("institutions", []):
+        if item.get("errors") and item.get("slug"):
+            failed.add(item["slug"])
+    if configured:
+        db.commit()
+        remote = trigger_remote_poller_sync(logger) or {}
+        items = [row for row in remote.get("results") or [] if isinstance(row, dict)]
+        expected = {slug.strip() for slug in (settings.remote_poller_slugs or "").split(",") if slug.strip()}
+        received = {row.get("institution_slug") for row in items if row.get("institution_slug")}
+        missing = expected - received
+        failed.update(missing)
+        summary["remote_count"] = len(received)
+        for row in items:
+            for field in ("created", "modified", "skipped"):
+                summary[field] += int(row.get(field) or 0)
+        if (remote.get("had_errors") or remote.get("status") != "ok" or missing
+                or not received or len(received) != len(items)
+                or any(row.get("status", "ok") != "ok" for row in items)):
+            summary["remote_failed"] = True
+            summary["remote_error"] = str(remote.get("error") or "Remote poll failed")
+            summary["errors"] += 1
+            failed.update(expected or {"remote-poller"})
+    if configured or settings.remote_sync_only_slugs:
+        unavailable, _, _ = _latest_failed_sources(db, interval_seconds)
+        failed.update(unavailable)
+    summary["failed_sources"] = sorted(failed)
+    return record_schedule_result(db, summary, extraction, interval_seconds, logger)
 
 
 def run_scheduled_poll_cycle(
@@ -640,17 +693,17 @@ def run_scheduled_poll_cycle(
             if due.tzinfo is not None:
                 due = due.astimezone(timezone.utc).replace(tzinfo=None)
             if due > now:
-                failed_sources, _errors = _latest_failed_sources(db)
+                failed_sources, _, oldest = _latest_failed_sources(db, interval_seconds)
                 db.rollback()
                 return {
                     "status": "not_due",
+                    "has_successful_coverage": oldest is not None,
                     "next_scheduled_at": state.next_scheduled_at,
                     "failed_sources": failed_sources,
                     "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
                     "last_attempted_at": state.last_attempted_at.isoformat() if state.last_attempted_at else None,
                     "last_completed_at": state.last_completed_at.isoformat() if state.last_completed_at else None,
                 }
-        failure_streak = state.failure_streak or 0
         state.status = "running"
         state.last_attempted_at = now
         state.last_error = None
@@ -660,102 +713,7 @@ def run_scheduled_poll_cycle(
         extraction_refresh = _run_document_extraction_refresh(db, summary)
         _persist_document_extraction_errors(db, extraction_refresh, logger)
         interval_seconds = _configured_interval_seconds(interval_seconds)
-        if _has_transient_source_errors(summary, extraction_refresh):
-            failure_streak += 1
-            next_delay = _source_retry_delay(interval_seconds, failure_streak)
-            logger.warning(
-                "Source poll had transient errors; retrying in %d seconds (failure streak %d)",
-                next_delay,
-                failure_streak,
-            )
-        else:
-            failure_streak = 0
-            next_delay = interval_seconds
-
-        state = db.get(ScrapeScheduleState, 1)
-        local_has_errors = bool(summary.get("errors") or extraction_refresh.get("errors"))
-        failed_sources: list[str] = [
-            str(item.get("slug") or item.get("name") or "unknown")
-            for item in summary.get("institutions", [])
-            if item.get("error")
-        ]
-        completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        from finalsay.config import get_settings
-
-        settings = get_settings()
-        remote_only = {
-            s.strip()
-            for s in (settings.remote_sync_only_slugs or "").split(",")
-            if s.strip()
-        }
-        remote_poller_configured = bool(
-            (settings.remote_poller_url or "").strip()
-            and (settings.cron_secret or "").strip()
-        )
-        remote_summary: dict | None = None
-        if remote_poller_configured:
-            # Release any SQLite session lock before the India poller calls
-            # GET /ingest/sync/targets and POST /ingest/sync on this backend.
-            db.commit()
-            db.close()
-            remote_summary = trigger_remote_poller_sync(logger)
-            db = SessionLocal()
-            state = db.get(ScrapeScheduleState, 1)
-            if state is None:
-                state = ScrapeScheduleState(id=1, status="running", next_scheduled_at=completed_at)
-                db.add(state)
-                db.flush()
-            completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-
-        remote_failed = bool(remote_summary and remote_summary.get("had_errors"))
-        remote_items = [
-            item
-            for item in ((remote_summary or {}).get("results") or [])
-            if isinstance(item, dict)
-        ]
-        for item in remote_items:
-            summary["created"] += int(item.get("created") or 0)
-            summary["modified"] += int(item.get("modified") or 0)
-            summary["skipped"] += int(item.get("skipped") or 0)
-        if remote_failed:
-            summary["errors"] = int(summary.get("errors") or 0) + 1
-
-        if not local_has_errors and (remote_only or remote_poller_configured):
-            # Verify every active enabled institution (including remote-synced
-            # sources skipped by fetch_all) before claiming overall status "ok".
-            recomputed = recompute_schedule_state_from_latest_runs(db, interval_seconds)
-            state = db.get(ScrapeScheduleState, 1)
-            failed_sources = list(recomputed["failed_sources"])
-            if remote_failed:
-                failure_streak += 1
-                next_delay = _source_retry_delay(interval_seconds, failure_streak)
-                state.failure_streak = failure_streak
-                state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
-                remote_err = str((remote_summary or {}).get("error") or "Remote poller sync failed.")
-                if state.last_error:
-                    if remote_err not in state.last_error:
-                        state.last_error = f"{state.last_error} | {remote_err}"[:4_000]
-                else:
-                    state.last_error = remote_err[:4_000]
-            else:
-                state.failure_streak = 0
-                state.next_scheduled_at = completed_at + timedelta(seconds=interval_seconds)
-        else:
-            state.status = "partial" if (local_has_errors or remote_failed) else "ok"
-            state.last_completed_at = completed_at
-            if state.status == "ok" and summary.get("institutions"):
-                state.last_success_at = completed_at
-            state.failure_streak = failure_streak
-            state.next_scheduled_at = completed_at + timedelta(seconds=next_delay)
-            errors = [
-                f"{item.get('name') or item.get('slug')}: {item['error']}"
-                for item in summary.get("institutions", [])
-                if item.get("error")
-            ]
-            errors.extend(str(error) for error in extraction_refresh.get("errors", []))
-            if remote_failed and (remote_summary or {}).get("error"):
-                errors.append(str(remote_summary["error"]))
-            state.last_error = " | ".join(errors)[:4_000] or None
+        state = finish_poll(db, summary, extraction_refresh, interval_seconds, logger)
         db.commit()
         logger.info(
             "Scheduled notice poll completed: created=%d modified=%d unchanged=%d errors=%d extractions=%d extraction_errors=%d",
@@ -767,9 +725,10 @@ def run_scheduled_poll_cycle(
             "created": summary["created"],
             "modified": summary["modified"],
             "skipped": summary["skipped"],
-            "errors": summary["errors"],
-            "checked_sources": len(summary.get("institutions") or ()) + len(remote_items),
-            "failed_sources": failed_sources,
+            "errors": summary["errors"] + len(extraction_refresh.get("errors", [])),
+            "checked_sources": len(summary.get("institutions") or ()) + summary.get("remote_count", 0),
+            "failed_sources": summary["failed_sources"],
+            "last_completed_at": state.last_completed_at.isoformat(),
             "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
             "next_scheduled_at": state.next_scheduled_at,
         }

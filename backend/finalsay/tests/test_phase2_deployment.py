@@ -195,6 +195,7 @@ def test_check_cron_poll_response_helper(monkeypatch):
         {
             "status": "partial",
             "checked_sources": 2,
+            "last_completed_at": "2026-12-16T11:55:00Z",
             "errors": 0,
             "failed_sources": ["university-of-delhi"],
             "last_success_at": None,

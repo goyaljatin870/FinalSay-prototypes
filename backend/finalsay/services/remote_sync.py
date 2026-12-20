@@ -75,10 +75,15 @@ def run_remote_sync(
         raise RuntimeError("Unexpected response from /ingest/sync/targets")
 
     results: list[dict[str, object]] = []
-    any_error = False
+    requested = set(slugs or [])
+    seen: set[str] = set()
+    any_error = not targets
     for item in targets:
-        if not isinstance(item, dict):
+        slug = item.get("slug") if isinstance(item, dict) else None
+        if not isinstance(slug, str) or not slug or slug in seen or (requested and slug not in requested):
+            any_error = True
             continue
+        seen.add(slug)
         spec = _TargetSpec(
             slug=str(item["slug"]),
             name=str(item["name"]),
@@ -154,13 +159,16 @@ def run_remote_sync(
         item_summary: dict[str, object] = (
             dict(batch_resp) if isinstance(batch_resp, dict) else {"institution_slug": spec.slug}
         )
+        if item_summary.get("status") != "ok" or item_summary.get("institution_slug") != spec.slug:
+            any_error = True
         if error:
             item_summary["adapter_error"] = error
         results.append(item_summary)
 
     return {
         "synced": len(results),
-        "had_errors": any_error,
+        "had_errors": any_error or bool(requested - seen),
+        "missing_sources": sorted(requested - seen),
         "results": results,
     }
 

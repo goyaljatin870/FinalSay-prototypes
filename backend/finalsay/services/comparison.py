@@ -1119,7 +1119,7 @@ def classify_submission(
     evidence: list[str] = []
     student_summary: str | None = None
     student_verdict = "NEEDS_MANUAL_VERIFICATION"
-    model_requested = model.name
+    model_requested = getattr(model, "family", model.name)
     outcome_model_name = model.name
     semantic_ranking_succeeded: bool | None = True if model_requested == "semantic" else None
     semantic_classification_succeeded: bool | None = None
@@ -1257,6 +1257,7 @@ def classify_submission(
 
             if is_verbatim_match:
                 used_exact_match_shortcut = True
+                outcome_model_name = "exact-match"
                 label, confidence, rationale = (
                     "consistent",
                     0.99,
@@ -1535,7 +1536,11 @@ def classify_submission(
         limitations.append("No matching official notice was found in the synced institutional corpus.")
     elif _has_listing_only_evidence(best):
         limitations.append("The matched official record is a portal listing without retrieved full-document text.")
-    if outcome_model_name == "mock":
+    if snapshot_text and len(snapshot_text) > 40_000:
+        limitations.append("The stored snapshot is limited to the first 40,000 characters.")
+    if used_exact_match_shortcut:
+        limitations.append("The text matched directly. No NLI classification was performed.")
+    elif outcome_model_name == "mock":
         limitations.append("Evaluated with the deterministic rule-based engine rather than the semantic NLI model.")
     else:
         limitations.append("Similarity and NLI scores are model ranking evidence, not calibrated authenticity probabilities.")

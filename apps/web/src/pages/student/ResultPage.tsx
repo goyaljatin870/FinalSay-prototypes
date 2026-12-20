@@ -599,12 +599,14 @@ export default function ResultPage() {
         {outcome?.evidence && outcome.evidence.length > 0 && <ul>{outcome.evidence.map((item, index) => <li key={index}>{item}</li>)}</ul>}
         {outcome?.model === 'claim-schedule-evidence' ? (
           <p className="muted">This verdict comes from the matched schedule row; no model score was used.</p>
-        ) : outcome?.confidence != null && outcome.model !== 'claim-manual-review' ? (
+        ) : outcome?.confidence != null && outcome.model !== 'claim-manual-review' && outcome.model !== 'exact-match' ? (
           <p className="muted">Technical model score: {outcome.confidence.toFixed(3)} (not a probability).</p>
         ) : null}
         <p className="muted">
           Comparison engine:{' '}
-          {outcome?.model_version === 'semantic'
+          {outcome?.model_version === 'exact-match'
+            ? 'Exact text match'
+            : outcome?.model_version === 'semantic' || outcome?.model_version?.startsWith('semantic-nli-')
             ? 'Semantic NLI (active)'
             : outcome?.model_version === 'mock'
               ? 'Deterministic rule-based (offline/demo)'

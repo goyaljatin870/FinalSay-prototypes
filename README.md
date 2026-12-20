@@ -39,7 +39,7 @@ Press Ctrl+C in the launcher window to stop both services.
 ### Requirements
 
 - Python 3.11
-- Node.js 18 or later and npm
+- Node.js 22.20 or later in the 22.x line and npm (CI uses Node 22)
 - Internet access for live university sources; the semantic models must already
   be cached, or downloaded once on first use
 
@@ -123,7 +123,7 @@ For test evidence and environment-specific limitations, see the
      anchor opt-in). Public verification reads the contract; local integrity is
      labeled separately from public-chain verification.
   4. **Comparison** — candidate retrieval + a pluggable `ComparisonModel`
-     (`SemanticComparisonModel` default, with mock and legacy HF options) and
+     (mock by default locally, semantic in ML images, with a legacy HF option) and
      confidence gating.
   5. **Reviewer console** — unresolved-case queue, resolve/correct, plus a
      two-annotator benchmark with Cohen's kappa.
@@ -300,7 +300,7 @@ Most application settings use the `FINALSAY_` prefix (pydantic-settings; a
 | Variable | Default | Effect |
 |---|---|---|
 | `FINALSAY_DATABASE_URL` | `sqlite:///./finalsay.db` | SQLAlchemy URL. Set to your PostgreSQL URL to use Postgres. |
-| `FINALSAY_COMPARISON_MODEL` | `mock` (`semantic` in ML builds) | `mock` (rule engine), `semantic` (local embedding retrieval + NLI), or `hf` (legacy BART zero-shot). Production mode requires a non-mock engine unless configured otherwise. |
+| `FINALSAY_COMPARISON_MODEL` | `mock` (`semantic` in ML builds) | `mock` (rule engine), `semantic` (local embedding retrieval + NLI), or `hf` (legacy BART zero-shot). Production mode requires a non-mock engine. |
 | `FINALSAY_SEMANTIC_EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Local semantic candidate retrieval model. |
 | `FINALSAY_SEMANTIC_NLI_MODEL` | `cross-encoder/nli-deberta-v3-small` | Local pairwise entailment model. |
 | `FINALSAY_SEMANTIC_CANDIDATE_THRESHOLD` | `0.55` | Minimum embedding cosine for a candidate to be compared. |

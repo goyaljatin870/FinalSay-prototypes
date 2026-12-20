@@ -333,3 +333,26 @@ def test_semantic_integrity_ranking_only_nli_only_and_zero_predictions(monkeypat
         semantic_classification_successes=0,
     )
     assert any("zero genuine NLI" in f for f in evaluate_gates(zero_nli))
+
+def test_versioned_semantic_engine_tracks_actual_classification(monkeypatch):
+    from finalsay.models_iface.semantic_model import SemanticComparisonModel
+
+    model = SemanticComparisonModel()
+    monkeypatch.setattr(model, "rank_candidates", lambda sub, rows: [(row, .99, .99) for row in rows])
+    monkeypatch.setattr(model, "classify_with_evidence", lambda *args: ("contradictory", .95, "Test", []))
+    db, official = _setup_library_db()
+    try:
+        for exact in (True, False):
+            text = LIBRARY_NOTICE if exact else LIBRARY_NOTICE.replace("05:00 PM", "06:00 PM")
+            sub = Notice(kind="submission", institution_id=official.institution_id,
+                         redacted_text=text, sha256=hashlib.sha256(text.encode()).hexdigest(),
+                         extraction_quality="extracted")
+            db.add(sub)
+            db.commit()
+            out = comparison.classify_submission(db, sub, model=model, threshold=.20)
+            assert out.model_requested == "semantic"
+            assert out.semantic_ranking_succeeded
+            assert out.model_used == ("exact-match" if exact else model.name)
+            assert out.semantic_classification_succeeded is (None if exact else True)
+    finally:
+        db.close()
