@@ -314,6 +314,14 @@ def run_migrations(engine: Engine) -> None:
                 connection.exec_driver_sql(
                     """
                     UPDATE institution
+                    SET source_url = 'https://www.thapar.edu/students/pages/student-notices'
+                    WHERE slug = 'thapar-institute' AND scrape_type = 'thapar_html'
+                      AND source_url = 'https://www.thapar.edu/students/pages/dean-academics-notice-board'
+                    """
+                )
+                connection.exec_driver_sql(
+                    """
+                    UPDATE institution
                     SET source_url = 'https://www.nitj.ac.in/api/notice/get/all'
                     WHERE scrape_type = 'nitj_api'
                       AND source_url = 'https://www.nitj.ac.in/api/academicnotices/get/all'

@@ -77,8 +77,8 @@ to browse notices for that institution.
 
 Official sources configured in this local DB:
 
-- Thapar Dean Academics notice board:
-  <https://www.thapar.edu/students/pages/dean-academics-notice-board>
+- Thapar Student Notices:
+  <https://www.thapar.edu/students/pages/student-notices>
 - IIT Bombay Academic Office circulars:
   <https://acad.iitb.ac.in/circulars>
 - NIT Jalandhar academic notices feed:

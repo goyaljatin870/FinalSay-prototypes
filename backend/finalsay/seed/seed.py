@@ -129,7 +129,7 @@ def _seed_institutions(db: Session) -> dict[str, Institution]:
         {
             "slug": "thapar-institute",
             "name": "Thapar Institute of Engineering and Technology",
-            "source_url": "https://www.thapar.edu/students/pages/dean-academics-notice-board",
+            "source_url": "https://www.thapar.edu/students/pages/student-notices",
             "scrape_type": "thapar_html",
             "scrape_enabled": True,
         },
