@@ -78,6 +78,7 @@ export interface NoticeSummary {
 }
 
 export interface StudentNoticeFeed {
+  board_first?: boolean
   institution_id: number
   institution_name: string
   items: StudentNoticeItem[]

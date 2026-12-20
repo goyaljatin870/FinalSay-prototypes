@@ -354,6 +354,7 @@ class StudentFollowsOut(BaseModel):
 
 
 class StudentNoticeFeed(BaseModel):
+    board_first: bool = False
     institution_id: int
     institution_name: str
     items: list[StudentNoticeItem]
@@ -592,6 +593,7 @@ class SyncInstitutionBatchRequest(BaseModel):
     not_modified_count: int = Field(default=0, ge=0)
     snapshot_complete: bool = False
     snapshot_keys: list[str] = Field(default_factory=list)
+    student_board_keys: list[str] = Field(default_factory=list, max_length=250)
     snapshot_cursor: str | None = Field(default=None, max_length=500)
     backfill_cursor: str | None = Field(default=None, max_length=500)
     backfill_complete: bool = False

@@ -233,3 +233,30 @@ def test_student_submission_cannot_select_a_different_college(client, db_session
         headers=_auth(token),
     )
     assert accepted.status_code == 200, accepted.text
+
+def test_thapar_board_order_survives_unchanged_documents(client, db_session):
+    from finalsay.schemas import SyncInstitutionBatchRequest
+    from finalsay.services.ingestion import sync_institution_batch
+
+    school = _institution(db_session, "thapar-institute", "Thapar")
+    school.scrape_type = "thapar_html"
+    school.scrape_enabled = True
+    tejas = _notice(db_session, school, "Tejas", None, None)
+    tejas.source_key = "tejas"
+    tejas.redacted_text = 'Date: 10" Dec 2026'
+    face = _notice(db_session, school, "Registration", None, None)
+    face.source_key = "face"
+    _notice(db_session, school, "Other board", "15 Dec 2026", date(2026, 12, 15))
+    db_session.commit()
+    sync_institution_batch(db_session, SyncInstitutionBatchRequest(
+        institution_slug=school.slug, found=2, not_modified_count=2,
+        student_board_keys=["tejas", "face"]))
+    db_session.commit()
+    assert tejas.published_on == date(2026, 12, 10)
+    token = _register(client, "board@example.com", school.id)
+    url = "/api/notices/student/feed?page_size=2"
+    feed = client.get(url, headers=_auth(token)).json()
+    assert feed["board_first"]
+    assert [item["title"] for item in feed["items"]] == ["Tejas", "Registration"]
+    assert client.get(url + "&page=2", headers=_auth(token)).json()["items"][0]["title"] == "Other board"
+    assert client.get(url + "&month=undated", headers=_auth(token)).json()["total"] == 1

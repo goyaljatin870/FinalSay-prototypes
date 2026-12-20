@@ -164,6 +164,7 @@ class Notice(Base):
     title: Mapped[str | None] = mapped_column(String(500))
     published_date: Mapped[str | None] = mapped_column(String(80))
     published_on: Mapped[date | None] = mapped_column(Date)
+    student_board_position: Mapped[int | None] = mapped_column(Integer)
     issuer: Mapped[str | None] = mapped_column(String(300))
     notice_date: Mapped[str | None] = mapped_column(String(64))
     deadline: Mapped[str | None] = mapped_column(Text)

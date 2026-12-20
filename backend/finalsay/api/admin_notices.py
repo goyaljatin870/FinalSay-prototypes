@@ -73,6 +73,10 @@ def _safe_csv_cell(value: object) -> str:
 
 
 def _apply_admin_notice_sort(query, sort: str):
+    if sort == "student":
+        from finalsay.api.notices import student_feed_order
+
+        return query.order_by(*student_feed_order())
     if sort == "oldest":
         return query.order_by(Notice.created_at.asc(), Notice.id.asc())
     if sort == "title_asc":
@@ -85,12 +89,15 @@ def list_admin_notices(
     institution_id: int | None = Query(default=None, ge=1),
     status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
     q: str | None = Query(default=None, max_length=120),
-    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc)$"),
+    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc|student)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> AdminNoticePage:
     query = _filtered_official_notices_query(institution_id, status, q)
+    if sort == "student":
+        query = query.where(Notice.is_current.is_(True), Notice.source_state == "active",
+                            Notice.admin_status == "active")
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) or 0
     ordered = _apply_admin_notice_sort(query, sort)
     notices = db.scalars(ordered.offset((page - 1) * page_size).limit(page_size)).all()
@@ -107,11 +114,15 @@ def export_admin_notices_csv(
     institution_id: int | None = Query(default=None, ge=1),
     status: str | None = Query(default=None, pattern="^(active|flagged|archived|rejected)$"),
     q: str | None = Query(default=None, max_length=120),
-    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc)$"),
+    sort: str = Query(default="newest", pattern="^(newest|oldest|title_asc|student)$"),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
     """Stream all filtered official notices to sanitized CSV (formula-injection safe)."""
-    ordered = _apply_admin_notice_sort(_filtered_official_notices_query(institution_id, status, q), sort)
+    query = _filtered_official_notices_query(institution_id, status, q)
+    if sort == "student":
+        query = query.where(Notice.is_current.is_(True), Notice.source_state == "active",
+                            Notice.admin_status == "active")
+    ordered = _apply_admin_notice_sort(query, sort)
 
     def _generate():
         buf = io.StringIO()

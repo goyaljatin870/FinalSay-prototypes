@@ -14,7 +14,7 @@ export default function AdminNoticesPage() {
   const [total, setTotal] = useState(0)
   const [institutionId, setInstitutionId] = useState(initialInstitutionId)
   const [status, setStatus] = useState('active')
-  const [sort, setSort] = useState<'newest' | 'oldest' | 'title_asc'>('newest')
+  const [sort, setSort] = useState<'newest' | 'oldest' | 'title_asc' | 'student'>('newest')
   const [searchInput, setSearchInput] = useState('')
   const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(true)
@@ -297,11 +297,12 @@ export default function AdminNoticesPage() {
             <select
               value={sort}
               onChange={(event) => {
-                setSort(event.target.value as 'newest' | 'oldest' | 'title_asc')
+                setSort(event.target.value as 'newest' | 'oldest' | 'title_asc' | 'student')
                 setPage(1)
               }}
             >
               <option value="newest">Newest first</option>
+              <option value="student">Student feed (current and active)</option>
               <option value="oldest">Oldest first</option>
               <option value="title_asc">Title A–Z</option>
             </select>

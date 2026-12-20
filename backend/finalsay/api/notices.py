@@ -70,6 +70,11 @@ def list_notices(
     return list(db.scalars(query).all())
 
 
+def student_feed_order():
+    return (Notice.student_board_position.asc().nullslast(),
+            Notice.published_on.desc().nullslast(), Notice.id.desc())
+
+
 @router.get("/student/feed", response_model=StudentNoticeFeed)
 def student_notice_feed(
     month: str | None = Query(default=None, max_length=7),
@@ -149,7 +154,7 @@ def student_notice_feed(
     page_count = math.ceil(total / page_size) if total else 0
     items = list(
         db.scalars(
-            query.order_by(Notice.published_on.desc().nullslast(), Notice.id.desc())
+            query.order_by(*student_feed_order())
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
@@ -166,6 +171,7 @@ def student_notice_feed(
         )
 
     return StudentNoticeFeed(
+        board_first=institution.scrape_type == "thapar_html",
         institution_id=institution.id,
         institution_name=institution.name,
         items=feed_items,

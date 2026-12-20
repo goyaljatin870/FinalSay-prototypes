@@ -232,7 +232,7 @@ export default function NoticesPage() {
           <p className="eyebrow">Your campus bulletin</p>
           <h1>{feed?.institution_name ? `Notices from ${feed.institution_name}` : 'My college notices'}</h1>
           <p className="muted">
-            Official updates from your selected college, arranged by publication date.
+            Official updates from your selected college.
           </p>
         </div>
         <Link className="button-link" to="/submit">Check a notice</Link>
@@ -253,7 +253,7 @@ export default function NoticesPage() {
           <div className="feed-stat">
             <span>Date unavailable</span>
             <strong>{feed.undated_count.toLocaleString()}</strong>
-            <small>kept separate from dated notices</small>
+            <small>without a published date</small>
           </div>
         </section>
       )}
@@ -264,7 +264,7 @@ export default function NoticesPage() {
             <p className="eyebrow">The official record</p>
             <h2>Browse notices</h2>
           </div>
-          <span className="notice-order-note">Newest publication dates first</span>
+          <span className="notice-order-note">{feed?.board_first ? 'Student Notices in official board order, then other updates by date' : 'Newest publication dates first'}</span>
         </div>
 
         <div className="notice-filters">

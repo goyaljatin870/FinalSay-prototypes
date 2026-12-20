@@ -146,6 +146,7 @@ def run_remote_sync(
                 "not_modified_count": not_modified_count,
                 "snapshot_complete": snapshot_complete,
                 "snapshot_keys": snapshot_keys,
+                "student_board_keys": getattr(adapter, "student_board_keys", []) if not error else [],
                 "snapshot_cursor": snapshot_cursor,
                 "backfill_cursor": backfill_cursor,
                 "backfill_complete": backfill_complete,

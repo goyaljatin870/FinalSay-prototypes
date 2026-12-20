@@ -72,6 +72,7 @@ _COLUMNS: dict[str, dict[str, str]] = {
         "title": "VARCHAR(500)",
         "published_date": "VARCHAR(80)",
         "published_on": "DATE",
+        "student_board_position": "INTEGER",
         "source_key": "VARCHAR(500)",
         "source_document_url": "VARCHAR(1000)",
         "source_etag": "VARCHAR(500)",

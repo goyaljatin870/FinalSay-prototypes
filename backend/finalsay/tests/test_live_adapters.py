@@ -1541,3 +1541,15 @@ def test_public_site_client_decompresses_gzip_and_enforces_uncompressed_cap():
     bomb_payload = gzip.compress(b"A" * 5000)
     with pytest.raises(SourceFetchError, match="exceeded 1000 bytes"):
         _read_bounded_response(FakeResp(bomb_payload), 1000)
+
+def test_thapar_repairs_broken_auxiliary_attachment_without_changing_record_key(monkeypatch):
+    url = "https://www.thapar.edu/students/pages/student-notices"
+    adapter = ThaparNoticeAdapter("thapar", "Thapar", url, {"www.thapar.edu"})
+    page = b'<p>NOTICE</p><ul><li><a href="/upload/files/Auxiliary Examinations August 2025.pdf">Auxiliary Examination (August 2025)</a></li></ul>'
+    adapter.client = _FakeClient(url, page)
+    monkeypatch.setattr("finalsay.adapters.live._pdf_text", lambda _: "Dated: July 22, 2025")
+    notice = adapter.fetch()[0]
+    assert notice.source_url.endswith("/AuxiliaryExamAugust%202025.pdf")
+    assert notice.external_id.endswith("/Auxiliary%20Examinations%20August%202025.pdf")
+    assert adapter.student_board_keys == [notice.external_id]
+    assert notice.metadata["extraction_quality"] == "extracted"

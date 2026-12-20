@@ -428,6 +428,7 @@ def _ingest_institution_notices(
     source_snapshot_complete: bool,
     source_snapshot_cursor: str | None,
     not_modified_count: int = 0,
+    student_board_keys: list[str] | None = None,
     provenance_days: set[str] | None = None,
 ) -> tuple[int, int, int, int]:
     """Upsert notices, snapshot removals, and backfill cursors for one institution."""
@@ -451,6 +452,22 @@ def _ingest_institution_notices(
         else:
             skipped += 1
     skipped += int(not_modified_count)
+
+    if student_board_keys and institution.scrape_type == "thapar_html":
+        # A 304 skips the PDF, not its position on the live board.
+        from finalsay.adapters.live import _publication_date
+
+        positions = {key: i for i, key in enumerate(student_board_keys)}
+        db.flush()
+        for row in db.scalars(select(Notice).where(
+            Notice.institution_id == institution.id, Notice.kind == "official",
+            Notice.is_current.is_(True),
+        )):
+            row.student_board_position = positions.get(row.source_key)
+            if row.student_board_position is not None and not row.published_on:
+                label = _publication_date(row.redacted_text or "")
+                if label and parse_publication_date(label):
+                    _set_publication_date(row, label)
 
     progress = None
     merged_keys = set(source_snapshot_keys)
@@ -530,6 +547,7 @@ def sync_institution_batch(db: Session, payload) -> dict:
         backfill_next_cursor=payload.backfill_cursor,
         backfill_complete=bool(payload.backfill_complete),
         source_snapshot_keys=set(payload.snapshot_keys),
+        student_board_keys=payload.student_board_keys if complete else None,
         source_snapshot_complete=complete and bool(payload.snapshot_complete),
         source_snapshot_cursor=payload.snapshot_cursor,
         not_modified_count=int(payload.not_modified_count),
@@ -718,6 +736,7 @@ def fetch_all(
                     source_snapshot_complete=not error and bool(getattr(adapter, "source_snapshot_complete", False)),
                     source_snapshot_cursor=getattr(adapter, "source_snapshot_cursor", None),
                     not_modified_count=int(getattr(adapter, "not_modified_count", 0)),
+                    student_board_keys=getattr(adapter, "student_board_keys", None),
                     provenance_days=provenance_days,
                 )
                 if savepoint is not None:

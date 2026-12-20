@@ -937,7 +937,9 @@ def _pdf_text(data: bytes) -> str:
 
 def _publication_date(text: str) -> str | None:
     """Extract an explicitly labelled publication/issue date, not event dates."""
-    match = _PUBLICATION_DATE_RE.search(text[:2_000])
+    # OCR can render the superscript ordinal in a labelled date as a quote.
+    header = re.sub(r'(\b\d{1,2})["”](?=\s+[A-Za-z]{3,9}\s+\d{4}\b)', r'\1', text[:2_000])
+    match = _PUBLICATION_DATE_RE.search(header)
     return " ".join(match.group(1).split()) if match else None
 
 
@@ -1439,6 +1441,7 @@ class ThaparNoticeAdapter(_LiveAdapter):
         self.source_snapshot_keys = set()
         self.source_snapshot_complete = False
 
+        self.student_board_keys: list[str] = []
         # Gather notice board pages: poll configured source_url first, then companion boards.
         target_urls = [self.source_url]
         for board in THAPAR_NOTICE_BOARDS:
@@ -1449,6 +1452,7 @@ class ThaparNoticeAdapter(_LiveAdapter):
         seen_pdf_urls: set[str] = set()
         companion_failed = False
 
+        student_urls: set[str] = set()
         for board_url in target_urls:
             try:
                 final_url, headers, body = self.client.get(board_url, MAX_HTML_BYTES)
@@ -1482,6 +1486,8 @@ class ThaparNoticeAdapter(_LiveAdapter):
                 for href, title in board_links:
                     href = quote(html.unescape(href).strip(), safe="/%:@?&=+#")
                     url = urljoin(final_url, href)
+                    if urlsplit(board_url).path.rstrip("/") == "/students/pages/student-notices":
+                        student_urls.add(url)
                     if url not in seen_pdf_urls:
                         seen_pdf_urls.add(url)
                         discovered_links.append((url, title, body_parser.last_updated if not notice_parser.links else None))
@@ -1511,7 +1517,14 @@ class ThaparNoticeAdapter(_LiveAdapter):
                 continue
             self.source_listing_count += 1
             self.source_snapshot_keys.add(url)
-            notice = self._document(url, title, date=date_hint, external_id=url)
+            if url in student_urls:
+                self.student_board_keys.append(url)
+            # Thapar lists an obsolete filename for circular AS/AUX/425-B.
+            # Keep its listing key stable, even when retrieving the corrected PDF.
+            document_url = url
+            if url == "https://www.thapar.edu/upload/files/Auxiliary%20Examinations%20August%202025.pdf":
+                document_url = "https://www.thapar.edu/upload/files/AuxiliaryExamAugust%202025.pdf"
+            notice = self._document(document_url, title, date=date_hint, external_id=url)
             if notice is not None:
                 notices.append(notice)
         self.source_snapshot_complete = (
